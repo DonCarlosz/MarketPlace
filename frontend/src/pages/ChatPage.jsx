@@ -1,4 +1,4 @@
-import React, { useState, useEffect, useRef } from 'react';
+import React, { useState, useEffect, useRef, useMemo, useCallback } from 'react';
 import { useSearchParams, Link } from 'react-router-dom';
 import API, { resolveMediaUrl } from '../services/api';
 import { getSocket } from '../services/socket';
@@ -11,59 +11,136 @@ import { formatPrice } from '../utils/format';
 import ConfirmModal from '../components/ConfirmModal';
 import VoiceMessageBubble from '../components/VoiceMessageBubble';
 import ResponsiveSheet from '../components/ResponsiveSheet';
+import MessageTicks from '../components/chat/MessageTicks';
+import MessageActionSheet from '../components/chat/MessageActionSheet';
+import {
+  QUICK_REACTIONS,
+  formatBubbleTime,
+  formatDateSeparator,
+  formatInboxTime,
+  formatLastSeen,
+  formatVoiceDuration,
+  isSameCalendarDay,
+  getMessagePreview,
+  getMessageTickStatus,
+  sortConversations,
+  groupReactions,
+  getQuickStarters,
+  normalizeWaveformBars,
+} from '../components/chat/chatUtils';
 import { hapticTap, hapticMedium, hapticLongPress, hapticSuccess } from '../utils/haptics';
 import {
- Send,
- ShieldCheck,
- MessageSquare,
- ExternalLink,
- MoreVertical,
- Ban,
- CheckCircle2,
- XCircle,
- AlertTriangle,
- Inbox,
- UserX,
- ChevronLeft,
- Tag,
- MapPin,
- Check,
- X,
- RotateCcw,
- Sparkles,
- CheckCircle,
- Star,
- ThumbsUp,
- ThumbsDown,
- Minus,
- Compass,
- Loader2,
- Search,
- ShieldAlert,
- Mic,
- Trash2,
+  Send,
+  ShieldCheck,
+  MessageSquare,
+  ExternalLink,
+  MoreVertical,
+  Ban,
+  CheckCircle2,
+  XCircle,
+  AlertTriangle,
+  Inbox,
+  UserX,
+  ChevronLeft,
+  ChevronUp,
+  ChevronDown,
+  Tag,
+  MapPin,
+  Check,
+  X,
+  RotateCcw,
+  Sparkles,
+  CheckCircle,
+  Star,
+  ThumbsUp,
+  ThumbsDown,
+  Minus,
+  Compass,
+  Loader2,
+  Search,
+  ShieldAlert,
+  Mic,
+  Trash2,
+  Pin,
+  PinOff,
+  Mail,
+  MailOpen,
+  Reply,
+  Smile,
+  Pencil,
+  ArrowDown,
+  Pause,
+  Play,
 } from 'lucide-react';
 
-export default function ChatPage() {
- const { user, openAuthModal } = useAuth();
- const [searchParams, setSearchParams] = useSearchParams();
- const initialConversationId = searchParams.get('conversationId');
- const currentUserId = (user?._id || user?.id)?.toString();
- const cachedInbox = chatInboxCache.get(currentUserId);
- const startingConvId = initialConversationId || cachedInbox?.lastActiveConvId || null;
- const cachedInitialMsgs = chatMessagesCache.get(startingConvId);
+const DRAFTS_STORAGE_KEY = 'obuy_chat_drafts_v1';
 
- const [conversations, setConversations] = useState(() => cachedInbox?.conversations || []);
- const [inboxTab, setInboxTab] = useState('primary'); // 'primary' | 'requests'
- const [activeConvId, setActiveConvId] = useState(startingConvId);
- const [messages, setMessages] = useState(() => cachedInitialMsgs || []);
- const [messageText, setMessageText] = useState('');
- const [loadingConvs, setLoadingConvs] = useState(() => !cachedInbox);
- const [loadingMessages, setLoadingMessages] = useState(() => Boolean(startingConvId && !cachedInitialMsgs));
- const [partnerTyping, setPartnerTyping] = useState(false);
- const [blockedUsers, setBlockedUsers] = useState(() => cachedInbox?.blockedUsers || []);
- const [moreMenuOpen, setMoreMenuOpen] = useState(false);
- const [actionLoading, setActionLoading] = useState(false);
+const loadSavedDrafts = () => {
+  try {
+    const raw = sessionStorage.getItem(DRAFTS_STORAGE_KEY);
+    return raw ? JSON.parse(raw) : {};
+  } catch {
+    return {};
+  }
+};
+
+const saveDraftsMap = (map) => {
+  try {
+    sessionStorage.setItem(DRAFTS_STORAGE_KEY, JSON.stringify(map));
+  } catch {
+    // Ignore storage quota issues
+  }
+};
+
+export default function ChatPage() {
+  const { user, openAuthModal } = useAuth();
+  const [searchParams, setSearchParams] = useSearchParams();
+  const initialConversationId = searchParams.get('conversationId');
+  const currentUserId = (user?._id || user?.id)?.toString();
+  const cachedInbox = chatInboxCache.get(currentUserId);
+  const startingConvId = initialConversationId || cachedInbox?.lastActiveConvId || null;
+  const cachedInitialMsgs = chatMessagesCache.get(startingConvId);
+
+  const [conversations, setConversations] = useState(() =>
+    sortConversations(cachedInbox?.conversations || [])
+  );
+  const [inboxTab, setInboxTab] = useState('primary'); // 'primary' | 'requests'
+  const [inboxSearch, setInboxSearch] = useState('');
+  const [inboxFilter, setInboxFilter] = useState('all'); // 'all' | 'unread' | 'buying' | 'selling'
+  const [activeConvId, setActiveConvId] = useState(startingConvId);
+  const [messages, setMessages] = useState(() => cachedInitialMsgs || []);
+  const [drafts, setDrafts] = useState(() => loadSavedDrafts());
+  const [messageText, setMessageText] = useState(() =>
+    startingConvId ? loadSavedDrafts()[startingConvId] || '' : ''
+  );
+  const [loadingConvs, setLoadingConvs] = useState(() => !cachedInbox);
+  const [loadingMessages, setLoadingMessages] = useState(() =>
+    Boolean(startingConvId && !cachedInitialMsgs)
+  );
+  const [partnerTyping, setPartnerTyping] = useState(false);
+  const [partnerRecording, setPartnerRecording] = useState(false);
+  const [presenceMap, setPresenceMap] = useState({});
+  const [blockedUsers, setBlockedUsers] = useState(() => cachedInbox?.blockedUsers || []);
+  const [moreMenuOpen, setMoreMenuOpen] = useState(false);
+  const [actionLoading, setActionLoading] = useState(false);
+
+  // WhatsApp Phase 1 & 2 Thread Interaction State
+  const [replyTarget, setReplyTarget] = useState(null);
+  const [editingMessage, setEditingMessage] = useState(null);
+  const [activeMessageAction, setActiveMessageAction] = useState(null);
+  const [unreadDividerMsgId, setUnreadDividerMsgId] = useState(null);
+  const [unreadDividerCount, setUnreadDividerCount] = useState(0);
+  const [highlightedMsgId, setHighlightedMsgId] = useState(null);
+  const [showScrollDown, setShowScrollDown] = useState(false);
+  const [newMessagesBelow, setNewMessagesBelow] = useState(0);
+  const [inChatSearchOpen, setInChatSearchOpen] = useState(false);
+  const [inChatSearchQuery, setInChatSearchQuery] = useState('');
+  const [inChatMatchIdx, setInChatMatchIdx] = useState(0);
+  const [safetyExpanded, setSafetyExpanded] = useState(false);
+
+  // Swipe-to-Reply Touch State
+  const [swipingMsgId, setSwipingMsgId] = useState(null);
+  const [swipeOffset, setSwipeOffset] = useState(0);
 
  // In-Chat Offer State
  const [makeOfferModalOpen, setMakeOfferModalOpen] = useState(false);
@@ -109,567 +186,1634 @@ export default function ChatPage() {
  onConfirm: () => {},
  });
 
- const messagesContainerRef = useRef(null);
- const messagesEndRef = useRef(null);
- const textareaRef = useRef(null);
- const socketRef = useRef(null);
- const activeConvIdRef = useRef(activeConvId);
- const typingTimeoutRef = useRef(null);
- const mediaRecorderRef = useRef(null);
- const audioChunksRef = useRef([]);
- const recordingStreamRef = useRef(null);
- const recordingTimerRef = useRef(null);
- const recordingStartRef = useRef(0);
- const shouldSendRecordingRef = useRef(false);
- const wakeLockRef = useRef(null);
+  const messagesContainerRef = useRef(null);
+  const messagesEndRef = useRef(null);
+  const textareaRef = useRef(null);
+  const socketRef = useRef(null);
+  const activeConvIdRef = useRef(activeConvId);
+  const currentUserIdRef = useRef(currentUserId);
+  const typingTimeoutRef = useRef(null);
+  const isNearBottomRef = useRef(true);
+  const forceScrollNextRef = useRef(true);
+  const messageRefsMap = useRef(new Map());
+  const highlightTimerRef = useRef(null);
 
- const [isRecording, setIsRecording] = useState(false);
- const [recordingSeconds, setRecordingSeconds] = useState(0);
- const [uploadingVoice, setUploadingVoice] = useState(false);
+  // Voice Recorder Refs (Phase 3: Live Waveform + Pause/Resume + Preview)
+  const mediaRecorderRef = useRef(null);
+  const audioChunksRef = useRef([]);
+  const recordingStreamRef = useRef(null);
+  const recordingTimerRef = useRef(null);
+  const recordingSecondsRef = useRef(0);
+  const recordingActionRef = useRef('cancel'); // 'cancel' | 'send' | 'preview'
+  const wakeLockRef = useRef(null);
+  const audioCtxRef = useRef(null);
+  const analyserIntervalRef = useRef(null);
+  const allWaveformSamplesRef = useRef([]);
+  const previewAudioRef = useRef(null);
 
- // WhatsApp-style Long-Press Chat Action Sheet State (Primary & Requests)
- const [chatActionSheetConv, setChatActionSheetConv] = useState(null);
- const longPressTimerRef = useRef(null);
- const longPressOriginRef = useRef({ x: 0, y: 0 });
- const longPressTriggeredRef = useRef(false);
+  const [isRecording, setIsRecording] = useState(false);
+  const [isRecordingPaused, setIsRecordingPaused] = useState(false);
+  const [recordingSeconds, setRecordingSeconds] = useState(0);
+  const [liveWaveform, setLiveWaveform] = useState([]);
+  const [recordedPreview, setRecordedPreview] = useState(null); // { blob, url, duration, mimeType, waveform }
+  const [previewPlaying, setPreviewPlaying] = useState(false);
+  const [uploadingVoice, setUploadingVoice] = useState(false);
 
- const { showToast } = useToast();
- const { setActiveConversationId, refreshUnreadCount, requestNotificationPermission } = useNotifications();
- const { ensurePermission, openRecoveryGuide } = usePermissions();
+  // WhatsApp-style Long-Press Chat Action Sheet State (Primary & Requests)
+  const [chatActionSheetConv, setChatActionSheetConv] = useState(null);
+  const longPressTimerRef = useRef(null);
+  const longPressOriginRef = useRef({ x: 0, y: 0 });
+  const longPressTriggeredRef = useRef(false);
 
- useEffect(() => {
- activeConvIdRef.current = activeConvId;
- setActiveConversationId(activeConvId);
- return () => {
- setActiveConversationId(null);
- };
- }, [activeConvId, setActiveConversationId]);
+  // Bubble Long-Press & Swipe-to-Reply Refs
+  const msgLongPressTimerRef = useRef(null);
+  const msgTouchOriginRef = useRef({ x: 0, y: 0, msg: null, lockedHorizontal: false });
 
- // Cleanup timers, wake lock, and microphone tracks on unmount
- useEffect(() => {
- return () => {
- if (typingTimeoutRef.current) clearTimeout(typingTimeoutRef.current);
- if (recordingTimerRef.current) clearInterval(recordingTimerRef.current);
- if (longPressTimerRef.current) clearTimeout(longPressTimerRef.current);
- if (wakeLockRef.current) {
- wakeLockRef.current.release().catch(() => {});
- wakeLockRef.current = null;
- }
- if (recordingStreamRef.current) {
- recordingStreamRef.current.getTracks().forEach((t) => t.stop());
- }
- };
- }, []);
+  const { showToast } = useToast();
+  const { setActiveConversationId, refreshUnreadCount, requestNotificationPermission } = useNotifications();
+  const { ensurePermission, openRecoveryGuide } = usePermissions();
 
- // Fetch blocked users
- const fetchBlockedUsers = async () => {
- try {
- const res = await API.get('/chat/blocked-users');
- if (res.data?.success) {
- setBlockedUsers(res.data.blockedUsers || []);
- }
- } catch {
- // Ignore
- }
- };
+  useEffect(() => {
+    currentUserIdRef.current = currentUserId;
+  }, [currentUserId]);
 
- // Register Socket.IO listeners once with full cleanup (prevents listener duplication & room leaks)
- useEffect(() => {
- const socket = getSocket();
- socketRef.current = socket;
+  useEffect(() => {
+    activeConvIdRef.current = activeConvId;
+    setActiveConversationId(activeConvId);
+    return () => {
+      setActiveConversationId(null);
+    };
+  }, [activeConvId, setActiveConversationId]);
 
- const handleReceiveMessage = (newMsg) => {
- if (!newMsg) return;
- const msgConvId = String(newMsg.conversation?._id || newMsg.conversation || '');
+  // Helper to scroll messages pane smoothly to bottom
+  const scrollToBottom = useCallback((smooth = false) => {
+    const el = messagesContainerRef.current;
+    if (!el) return;
+    requestAnimationFrame(() => {
+      if (smooth) {
+        el.scrollTo({ top: el.scrollHeight, behavior: 'smooth' });
+      } else {
+        el.scrollTop = el.scrollHeight;
+      }
+      isNearBottomRef.current = true;
+      setShowScrollDown(false);
+      setNewMessagesBelow(0);
+    });
+  }, []);
 
- if (msgConvId && msgConvId === String(activeConvIdRef.current || '')) {
- setMessages((prev) => {
- if (prev.some((m) => m._id === newMsg._id)) return prev;
- return [...prev, newMsg];
- });
- }
+  // Scroll to a specific message & pulse-highlight it (used by Reply quote tap & In-Chat Search)
+  const jumpToMessage = useCallback((msgId) => {
+    if (!msgId) return;
+    const node = messageRefsMap.current.get(String(msgId));
+    if (!node) {
+      showToast('Original message is not loaded in this view.', 'info');
+      return;
+    }
+    node.scrollIntoView({ behavior: 'smooth', block: 'center' });
+    setHighlightedMsgId(String(msgId));
+    if (highlightTimerRef.current) clearTimeout(highlightTimerRef.current);
+    highlightTimerRef.current = setTimeout(() => {
+      setHighlightedMsgId(null);
+    }, 1700);
+  }, [showToast]);
 
- setConversations((prev) =>
- prev.map((c) =>
- String(c._id) === msgConvId
- ? { ...c, lastMessage: newMsg, lastMessageAt: newMsg.createdAt || new Date().toISOString() }
- : c
- )
- );
- };
+  // Track whether user is near bottom of the chat pane
+  const handleMessagesScroll = useCallback(() => {
+    const el = messagesContainerRef.current;
+    if (!el) return;
+    const distanceFromBottom = el.scrollHeight - el.scrollTop - el.clientHeight;
+    const nearBottom = distanceFromBottom < 90;
+    isNearBottomRef.current = nearBottom;
+    setShowScrollDown(!nearBottom);
+    if (nearBottom) {
+      setNewMessagesBelow(0);
+    }
+  }, []);
 
- const handleOfferUpdated = (updatedMsg) => {
- if (!updatedMsg) return;
- const msgConvId = String(updatedMsg.conversation?._id || updatedMsg.conversation || '');
- if (msgConvId && msgConvId !== String(activeConvIdRef.current || '')) return;
+  // Cleanup timers, wake lock, audio contexts, and microphone tracks on unmount
+  useEffect(() => {
+    return () => {
+      if (typingTimeoutRef.current) clearTimeout(typingTimeoutRef.current);
+      if (recordingTimerRef.current) clearInterval(recordingTimerRef.current);
+      if (analyserIntervalRef.current) clearInterval(analyserIntervalRef.current);
+      if (longPressTimerRef.current) clearTimeout(longPressTimerRef.current);
+      if (msgLongPressTimerRef.current) clearTimeout(msgLongPressTimerRef.current);
+      if (highlightTimerRef.current) clearTimeout(highlightTimerRef.current);
+      if (audioCtxRef.current) {
+        audioCtxRef.current.close().catch(() => {});
+        audioCtxRef.current = null;
+      }
+      if (wakeLockRef.current) {
+        wakeLockRef.current.release().catch(() => {});
+        wakeLockRef.current = null;
+      }
+      if (recordingStreamRef.current) {
+        recordingStreamRef.current.getTracks().forEach((t) => t.stop());
+      }
+    };
+  }, []);
 
- setMessages((prev) =>
- prev.map((m) => (m._id === updatedMsg._id ? updatedMsg : m))
- );
- };
+  // Revoke preview blob URL on replacement/unmount
+  useEffect(() => {
+    return () => {
+      if (recordedPreview?.url) {
+        URL.revokeObjectURL(recordedPreview.url);
+      }
+    };
+  }, [recordedPreview]);
 
- const handleConversationAccepted = ({ conversationId }) => {
- setConversations((prev) =>
- prev.map((c) => (String(c._id) === String(conversationId) ? { ...c, status: 'accepted' } : c))
- );
- };
+  // Fetch blocked users
+  const fetchBlockedUsers = async () => {
+    try {
+      const res = await API.get('/chat/blocked-users');
+      if (res.data?.success) {
+        setBlockedUsers(res.data.blockedUsers || []);
+      }
+    } catch {
+      // Ignore
+    }
+  };
 
- const handleConversationDeclined = ({ conversationId }) => {
- setConversations((prev) =>
- prev.map((c) => (String(c._id) === String(conversationId) ? { ...c, status: 'declined' } : c))
- );
- };
+  // Fetch all user conversations (shared helper for initial mount & new-thread live sync)
+  const fetchConversationsList = useCallback(async (silent = false) => {
+    try {
+      const res = await API.get('/chat/conversations');
+      if (res.data?.success) {
+        const list = sortConversations(res.data.conversations || []);
+        setConversations(list);
 
- const handleUserTyping = (payload) => {
- if (!payload?.conversationId || String(payload.conversationId) === String(activeConvIdRef.current || '')) {
- setPartnerTyping(true);
- }
- };
+        // Hydrate initial presenceMap from server payload
+        const initialPresence = {};
+        const partnerIds = [];
+        list.forEach((c) => {
+          const partner = (c.participants || []).find(
+            (p) => (p?._id || p?.id || p)?.toString() !== currentUserIdRef.current
+          );
+          const pid = (partner?._id || partner?.id || partner)?.toString();
+          if (pid) {
+            partnerIds.push(pid);
+            if (c.partnerPresence) {
+              initialPresence[pid] = c.partnerPresence;
+            }
+          }
+        });
+        if (Object.keys(initialPresence).length > 0) {
+          setPresenceMap((prev) => ({ ...prev, ...initialPresence }));
+        }
+        if (partnerIds.length > 0 && socketRef.current) {
+          socketRef.current.emit('presence_query', { userIds: partnerIds });
+        }
 
- const handleUserStopTyping = (payload) => {
- if (!payload?.conversationId || String(payload.conversationId) === String(activeConvIdRef.current || '')) {
- setPartnerTyping(false);
- }
- };
+        if (!silent && !activeConvIdRef.current && list.length > 0 && window.innerWidth >= 768) {
+          setActiveConvId(list[0]._id);
+        }
+      }
+    } catch (err) {
+      console.error('Error fetching conversations:', err);
+    } finally {
+      if (!silent) setLoadingConvs(false);
+    }
+  }, []);
 
- socket.on('receive_message', handleReceiveMessage);
- socket.on('offer_updated', handleOfferUpdated);
- socket.on('conversation_accepted', handleConversationAccepted);
- socket.on('conversation_declined', handleConversationDeclined);
- socket.on('user_typing', handleUserTyping);
- socket.on('user_stop_typing', handleUserStopTyping);
+  // Register Socket.IO listeners once with full cleanup (prevents listener duplication & room leaks)
+  useEffect(() => {
+    const socket = getSocket();
+    socketRef.current = socket;
 
- return () => {
- socket.off('receive_message', handleReceiveMessage);
- socket.off('offer_updated', handleOfferUpdated);
- socket.off('conversation_accepted', handleConversationAccepted);
- socket.off('conversation_declined', handleConversationDeclined);
- socket.off('user_typing', handleUserTyping);
- socket.off('user_stop_typing', handleUserStopTyping);
- };
- }, []);
+    const handleReceiveMessage = (newMsg) => {
+      if (!newMsg) return;
+      const msgConvId = String(newMsg.conversation?._id || newMsg.conversation || '');
+      const senderId = String(newMsg.sender?._id || newMsg.sender?.id || newMsg.sender || '');
+      const isFromMe = Boolean(currentUserIdRef.current && senderId === currentUserIdRef.current);
 
- // Keep inbox & active thread synced in SWR cache for instant route returns
- useEffect(() => {
- if (!currentUserId || loadingConvs) return;
- chatInboxCache.set(currentUserId, {
- conversations,
- blockedUsers,
- lastActiveConvId: activeConvId,
- });
- }, [currentUserId, conversations, blockedUsers, activeConvId, loadingConvs]);
+      if (msgConvId && msgConvId === String(activeConvIdRef.current || '')) {
+        setPartnerTyping(false);
+        setPartnerRecording(false);
+        setMessages((prev) => {
+          // Reconcile optimistic message by clientTempId or _id
+          if (newMsg.clientTempId) {
+            const optIdx = prev.findIndex((m) => m.clientTempId === newMsg.clientTempId || m._id === newMsg.clientTempId);
+            if (optIdx >= 0) {
+              const next = [...prev];
+              next[optIdx] = newMsg;
+              return next;
+            }
+          }
+          if (prev.some((m) => m._id === newMsg._id)) return prev;
+          return [...prev, newMsg];
+        });
 
- useEffect(() => {
- if (!activeConvId || loadingMessages) return;
- chatMessagesCache.set(activeConvId, messages);
- }, [activeConvId, messages, loadingMessages]);
+        if (isFromMe || isNearBottomRef.current) {
+          forceScrollNextRef.current = true;
+        } else {
+          setNewMessagesBelow((n) => n + 1);
+          setShowScrollDown(true);
+        }
 
- // Fetch all user conversations (Stale-While-Revalidate)
- useEffect(() => {
- const fetchConversations = async () => {
- try {
- const res = await API.get('/chat/conversations');
- if (res.data?.success) {
- const list = res.data.conversations || [];
- setConversations(list);
- if (!activeConvIdRef.current && list.length > 0 && window.innerWidth >= 768) {
- setActiveConvId(list[0]._id);
- }
- }
- } catch (err) {
- console.error('Error fetching conversations:', err);
- } finally {
- setLoadingConvs(false);
- }
- };
- if (user) {
- fetchConversations();
- fetchBlockedUsers();
- }
- }, [user]);
+        // Immediately mark incoming message as read when viewing this thread in foreground
+        if (!isFromMe && !document.hidden) {
+          socket.emit('mark_read', { conversationId: msgConvId });
+        }
+      }
 
- // Join socket room and load messages when active conversation changes (Stale-While-Revalidate)
- useEffect(() => {
- if (!activeConvId) return;
+      setConversations((prev) =>
+        sortConversations(
+          prev.map((c) =>
+            String(c._id) === msgConvId
+              ? {
+                  ...c,
+                  lastMessage: newMsg,
+                  lastMessageAt: newMsg.createdAt || new Date().toISOString(),
+                  unreadCount:
+                    msgConvId === String(activeConvIdRef.current || '') && !document.hidden
+                      ? 0
+                      : isFromMe
+                        ? c.unreadCount || 0
+                        : (c.unreadCount || 0) + 1,
+                }
+              : c
+          )
+        )
+      );
+    };
 
- let cancelled = false;
- setPartnerTyping(false);
+    // Keep ALL non-active inbox rows live-updating and auto-sorting to top on new incoming messages
+    const handleNewNotificationForInbox = (payload) => {
+      if (!payload?.conversationId) return;
+      const targetId = String(payload.conversationId);
+      const isActive = targetId === String(activeConvIdRef.current || '');
+      const senderId = String(payload.senderId || '');
+      const isFromMe = Boolean(currentUserIdRef.current && senderId === currentUserIdRef.current);
 
- const cachedMsgs = chatMessagesCache.get(activeConvId);
- if (cachedMsgs) {
- setMessages(cachedMsgs);
- setLoadingMessages(false);
- } else {
- setLoadingMessages(true);
- }
+      setConversations((prev) => {
+        const exists = prev.some((c) => String(c._id) === targetId);
+        if (!exists) {
+          // Brand-new conversation started by another user: sync silently
+          fetchConversationsList(true);
+          return prev;
+        }
+        return sortConversations(
+          prev.map((c) => {
+            if (String(c._id) !== targetId) return c;
+            // If it's already the active room, handleReceiveMessage handles exact count
+            if (isActive) {
+              return {
+                ...c,
+                lastMessage: payload.message || c.lastMessage,
+                lastMessageAt: payload.createdAt || new Date().toISOString(),
+              };
+            }
+            return {
+              ...c,
+              lastMessage: payload.message || c.lastMessage,
+              lastMessageAt: payload.createdAt || new Date().toISOString(),
+              unreadCount: isFromMe ? c.unreadCount || 0 : (c.unreadCount || 0) + 1,
+            };
+          })
+        );
+      });
+    };
 
- const socket = socketRef.current || getSocket();
- socketRef.current = socket;
- socket.emit('join_conversation', { conversationId: activeConvId });
+    const handleMessagesRead = ({ conversationId, readerId }) => {
+      if (!conversationId || !readerId) return;
+      const cid = String(conversationId);
+      const rid = String(readerId);
 
- const fetchMessages = async () => {
- try {
- const res = await API.get(`/chat/conversations/${activeConvId}/messages`);
- if (!cancelled && res.data?.success) {
- const freshMsgs = res.data.messages || [];
- setMessages(freshMsgs);
- chatMessagesCache.set(activeConvId, freshMsgs);
- if (res.data.conversation) {
- setConversations((prev) =>
- prev.map((c) =>
- c._id === activeConvId ? { ...c, ...res.data.conversation, unreadCount: 0 } : c
- )
- );
- } else {
- setConversations((prev) =>
- prev.map((c) => (c._id === activeConvId ? { ...c, unreadCount: 0 } : c))
- );
- }
- refreshUnreadCount();
- }
- } catch (err) {
- console.error('Error fetching messages:', err);
- } finally {
- if (!cancelled) setLoadingMessages(false);
- }
- };
+      if (cid === String(activeConvIdRef.current || '')) {
+        setMessages((prev) =>
+          prev.map((m) => {
+            const readBy = Array.isArray(m.readBy) ? m.readBy : [];
+            const deliveredTo = Array.isArray(m.deliveredTo) ? m.deliveredTo : [];
+            const alreadyRead = readBy.some((id) => String(id?._id || id) === rid);
+            if (alreadyRead) return m;
+            return {
+              ...m,
+              readBy: [...readBy, rid],
+              deliveredTo: deliveredTo.some((id) => String(id?._id || id) === rid)
+                ? deliveredTo
+                : [...deliveredTo, rid],
+            };
+          })
+        );
+      }
 
- fetchMessages();
+      setConversations((prev) =>
+        prev.map((c) => {
+          if (String(c._id) !== cid || !c.lastMessage) return c;
+          const readBy = Array.isArray(c.lastMessage.readBy) ? c.lastMessage.readBy : [];
+          if (readBy.some((id) => String(id?._id || id) === rid)) return c;
+          const deliveredTo = Array.isArray(c.lastMessage.deliveredTo) ? c.lastMessage.deliveredTo : [];
+          return {
+            ...c,
+            lastMessage: {
+              ...c.lastMessage,
+              readBy: [...readBy, rid],
+              deliveredTo: deliveredTo.some((id) => String(id?._id || id) === rid)
+                ? deliveredTo
+                : [...deliveredTo, rid],
+            },
+          };
+        })
+      );
+    };
 
- return () => {
- cancelled = true;
- socket.emit('stop_typing', { conversationId: activeConvId });
- socket.emit('leave_conversation', { conversationId: activeConvId });
- };
- }, [activeConvId, refreshUnreadCount]);
+    const handleMessagesDelivered = ({ conversationId, recipientId }) => {
+      if (!conversationId || !recipientId) return;
+      const cid = String(conversationId);
+      const rid = String(recipientId);
 
- // Scroll ONLY the internal messages pane (never scroll the outer window, which pushes Navbar off-screen)
- useEffect(() => {
- const el = messagesContainerRef.current;
- if (!el) return;
- requestAnimationFrame(() => {
- el.scrollTop = el.scrollHeight;
- });
- }, [messages, activeConvId]);
+      if (cid === String(activeConvIdRef.current || '')) {
+        setMessages((prev) =>
+          prev.map((m) => {
+            const deliveredTo = Array.isArray(m.deliveredTo) ? m.deliveredTo : [];
+            if (deliveredTo.some((id) => String(id?._id || id) === rid)) return m;
+            return { ...m, deliveredTo: [...deliveredTo, rid] };
+          })
+        );
+      }
 
- useEffect(() => {
- window.scrollTo(0, 0);
- }, [activeConvId]);
+      setConversations((prev) =>
+        prev.map((c) => {
+          if (String(c._id) !== cid || !c.lastMessage) return c;
+          const deliveredTo = Array.isArray(c.lastMessage.deliveredTo) ? c.lastMessage.deliveredTo : [];
+          if (deliveredTo.some((id) => String(id?._id || id) === rid)) return c;
+          return {
+            ...c,
+            lastMessage: {
+              ...c.lastMessage,
+              deliveredTo: [...deliveredTo, rid],
+            },
+          };
+        })
+      );
+    };
 
- const getOtherParticipant = (conv) => {
- if (!conv?.participants || !user) return null;
- return (
- conv.participants.find((p) => (p?._id || p?.id || p)?.toString() !== currentUserId) || null
- );
- };
+    const handleMessageUpdated = (updatedMsg) => {
+      if (!updatedMsg?._id) return;
+      const msgConvId = String(updatedMsg.conversation?._id || updatedMsg.conversation || '');
+      if (msgConvId === String(activeConvIdRef.current || '')) {
+        setMessages((prev) => prev.map((m) => (m._id === updatedMsg._id ? updatedMsg : m)));
+      }
+      setConversations((prev) =>
+        prev.map((c) =>
+          String(c._id) === msgConvId && c.lastMessage?._id === updatedMsg._id
+            ? { ...c, lastMessage: updatedMsg }
+            : c
+        )
+      );
+    };
 
- // Strict frontend filter: never surface or allow messaging in any self-conversation
- const validConversations = conversations.filter((c) => {
- const partner = getOtherParticipant(c);
- const pId = (partner?._id || partner?.id || partner)?.toString();
- return Boolean(pId && currentUserId && pId !== currentUserId);
- });
+    const handleMessageDeleted = ({ conversationId, message: deletedMsg }) => {
+      if (!deletedMsg?._id) return;
+      const cid = String(conversationId || deletedMsg.conversation || '');
+      if (cid === String(activeConvIdRef.current || '')) {
+        setMessages((prev) => prev.map((m) => (m._id === deletedMsg._id ? deletedMsg : m)));
+      }
+      setConversations((prev) =>
+        prev.map((c) =>
+          String(c._id) === cid && c.lastMessage?._id === deletedMsg._id
+            ? { ...c, lastMessage: deletedMsg }
+            : c
+        )
+      );
+    };
 
- const activeConversation = validConversations.find((c) => c._id === activeConvId);
- const otherUser = getOtherParticipant(activeConversation) || { name: 'Seller' };
- const otherUserId = (otherUser?._id || otherUser?.id)?.toString();
- const isSelfConversation = Boolean(!otherUserId || otherUserId === currentUserId);
- const isOtherUserBlocked = blockedUsers.some(
- (b) => (b._id || b.id || b)?.toString() === otherUserId
- );
+    const handleUserPresence = ({ userId: uid, isOnline, lastSeenAt }) => {
+      if (!uid) return;
+      setPresenceMap((prev) => ({
+        ...prev,
+        [String(uid)]: { isOnline: Boolean(isOnline), lastSeenAt: lastSeenAt || prev[String(uid)]?.lastSeenAt || null },
+      }));
+    };
 
- // Seller vs Buyer Context
- const isListingSeller =
- activeConversation?.listing?.seller?.toString() === currentUserId ||
- (activeConversation?.listing?.seller?._id &&
- activeConversation.listing.seller._id.toString() === currentUserId) ||
- ((activeConversation?.receiver?._id || activeConversation?.receiver)?.toString() === currentUserId &&
- (activeConversation?.initiator?._id || activeConversation?.initiator)?.toString() !== currentUserId);
+    const handlePresenceSnapshot = (snapshot) => {
+      if (!snapshot || typeof snapshot !== 'object') return;
+      setPresenceMap((prev) => ({ ...prev, ...snapshot }));
+    };
 
- // TikTok Message Request Logic
- const isPending = activeConversation?.status === 'pending';
- const amIReceiver =
- (activeConversation?.receiver?._id || activeConversation?.receiver)?.toString() === currentUserId;
- const amIInitiator =
- (activeConversation?.initiator?._id || activeConversation?.initiator)?.toString() === currentUserId;
+    const handleOfferUpdated = (updatedMsg) => {
+      if (!updatedMsg) return;
+      const msgConvId = String(updatedMsg.conversation?._id || updatedMsg.conversation || '');
+      if (msgConvId && msgConvId !== String(activeConvIdRef.current || '')) return;
+      setMessages((prev) => prev.map((m) => (m._id === updatedMsg._id ? updatedMsg : m)));
+    };
 
- const senderMessageCount =
- activeConversation?.senderMessageCount ||
- messages.filter(
- (m) => (m.sender?._id || m.sender?.id || m.sender)?.toString() === currentUserId
- ).length;
- const isSenderLimitReached = isPending && amIInitiator && senderMessageCount >= 5;
+    const handleConversationAccepted = ({ conversationId }) => {
+      setConversations((prev) =>
+        prev.map((c) => (String(c._id) === String(conversationId) ? { ...c, status: 'accepted' } : c))
+      );
+    };
 
- // Split valid (non-self) conversations into Primary vs Requests
- const requestsConversations = validConversations.filter((c) => {
- const receiverId = (c.receiver?._id || c.receiver)?.toString();
- return c.status === 'pending' && receiverId === currentUserId;
- });
+    const handleConversationDeclined = ({ conversationId }) => {
+      setConversations((prev) =>
+        prev.map((c) => (String(c._id) === String(conversationId) ? { ...c, status: 'declined' } : c))
+      );
+    };
 
- const primaryConversations = validConversations.filter((c) => {
- const receiverId = (c.receiver?._id || c.receiver)?.toString();
- return c.status === 'accepted' || receiverId !== currentUserId;
- });
+    const handleUserTyping = (payload) => {
+      if (!payload?.conversationId || String(payload.conversationId) === String(activeConvIdRef.current || '')) {
+        setPartnerTyping(true);
+      }
+    };
 
- const displayedConversations =
- inboxTab === 'requests' ? requestsConversations : primaryConversations;
+    const handleUserStopTyping = (payload) => {
+      if (!payload?.conversationId || String(payload.conversationId) === String(activeConvIdRef.current || '')) {
+        setPartnerTyping(false);
+      }
+    };
 
- // Handle Standard Message Send
- const handleSendMessage = async (e) => {
- e.preventDefault();
- if (
- !messageText.trim() ||
- !activeConvId ||
- !user ||
- isSelfConversation ||
- isSenderLimitReached ||
- isOtherUserBlocked
- ) {
- return;
- }
+    const handleUserRecording = (payload) => {
+      if (!payload?.conversationId || String(payload.conversationId) === String(activeConvIdRef.current || '')) {
+        setPartnerRecording(true);
+      }
+    };
 
- const text = messageText.trim();
- hapticTap();
- setMessageText('');
- if (textareaRef.current) {
- textareaRef.current.style.height = 'auto';
- }
- if (socketRef.current && activeConvId) {
- socketRef.current.emit('stop_typing', { conversationId: activeConvId });
- }
- requestNotificationPermission();
+    const handleUserStopRecording = (payload) => {
+      if (!payload?.conversationId || String(payload.conversationId) === String(activeConvIdRef.current || '')) {
+        setPartnerRecording(false);
+      }
+    };
 
- try {
- const res = await API.post(`/chat/conversations/${activeConvId}/messages`, { content: text });
- if (res.data?.success && res.data.message) {
- setMessages((prev) => {
- if (prev.some((m) => m._id === res.data.message._id)) return prev;
- return [...prev, res.data.message];
- });
+    socket.on('receive_message', handleReceiveMessage);
+    socket.on('new_message_notification', handleNewNotificationForInbox);
+    socket.on('messages_read', handleMessagesRead);
+    socket.on('messages_delivered', handleMessagesDelivered);
+    socket.on('message_updated', handleMessageUpdated);
+    socket.on('message_deleted', handleMessageDeleted);
+    socket.on('user_presence', handleUserPresence);
+    socket.on('presence_snapshot', handlePresenceSnapshot);
+    socket.on('offer_updated', handleOfferUpdated);
+    socket.on('conversation_accepted', handleConversationAccepted);
+    socket.on('conversation_declined', handleConversationDeclined);
+    socket.on('user_typing', handleUserTyping);
+    socket.on('user_stop_typing', handleUserStopTyping);
+    socket.on('user_recording', handleUserRecording);
+    socket.on('user_stop_recording', handleUserStopRecording);
 
- setConversations((prev) =>
- prev.map((c) =>
- c._id === activeConvId
- ? {
- ...c,
- status: res.data.conversationStatus || c.status,
- senderMessageCount: res.data.senderMessageCount ?? (c.senderMessageCount || 0) + 1,
- lastMessage: res.data.message,
- lastMessageAt: new Date().toISOString(),
- }
- : c
- )
- );
- }
- } catch (err) {
- showToast(err.response?.data?.message || 'Failed to send message', 'error');
- }
- };
+    return () => {
+      socket.off('receive_message', handleReceiveMessage);
+      socket.off('new_message_notification', handleNewNotificationForInbox);
+      socket.off('messages_read', handleMessagesRead);
+      socket.off('messages_delivered', handleMessagesDelivered);
+      socket.off('message_updated', handleMessageUpdated);
+      socket.off('message_deleted', handleMessageDeleted);
+      socket.off('user_presence', handleUserPresence);
+      socket.off('presence_snapshot', handlePresenceSnapshot);
+      socket.off('offer_updated', handleOfferUpdated);
+      socket.off('conversation_accepted', handleConversationAccepted);
+      socket.off('conversation_declined', handleConversationDeclined);
+      socket.off('user_typing', handleUserTyping);
+      socket.off('user_stop_typing', handleUserStopTyping);
+      socket.off('user_recording', handleUserRecording);
+      socket.off('user_stop_recording', handleUserStopRecording);
+    };
+  }, [fetchConversationsList]);
 
- const handleMessageInputChange = (e) => {
- const val = e.target.value;
- setMessageText(val);
- // Auto-grow textarea up to ~120px cleanly so Enter starts a new paragraph smoothly
- if (textareaRef.current) {
- textareaRef.current.style.height = 'auto';
- textareaRef.current.style.height = `${Math.min(textareaRef.current.scrollHeight, 120)}px`;
- }
- if (!socketRef.current || !activeConvId) return;
- if (val.trim()) {
- socketRef.current.emit('typing', { conversationId: activeConvId });
- if (typingTimeoutRef.current) clearTimeout(typingTimeoutRef.current);
- typingTimeoutRef.current = setTimeout(() => {
- socketRef.current?.emit('stop_typing', { conversationId: activeConvId });
- }, 1800);
- } else {
- socketRef.current.emit('stop_typing', { conversationId: activeConvId });
- }
- };
+  // Mark active thread read immediately when user returns to browser tab
+  useEffect(() => {
+    const onVisibilityChange = () => {
+      if (!document.hidden && activeConvIdRef.current && socketRef.current) {
+        socketRef.current.emit('mark_read', { conversationId: activeConvIdRef.current });
+      }
+    };
+    document.addEventListener('visibilitychange', onVisibilityChange);
+    return () => document.removeEventListener('visibilitychange', onVisibilityChange);
+  }, []);
 
- // Screen Wake Lock helpers (keeps phone screen awake while recording voice notes)
- const acquireWakeLock = async () => {
- try {
- if (typeof navigator !== 'undefined' && 'wakeLock' in navigator && !wakeLockRef.current) {
- wakeLockRef.current = await navigator.wakeLock.request('screen');
- wakeLockRef.current.addEventListener?.('release', () => {
- wakeLockRef.current = null;
- });
- }
- } catch {
- // Non-blocking if Wake Lock is unsupported or battery saver blocks it
- }
- };
+  // Keep inbox & active thread synced in SWR cache for instant route returns
+  useEffect(() => {
+    if (!currentUserId || loadingConvs) return;
+    chatInboxCache.set(currentUserId, {
+      conversations,
+      blockedUsers,
+      lastActiveConvId: activeConvId,
+    });
+  }, [currentUserId, conversations, blockedUsers, activeConvId, loadingConvs]);
 
- const releaseWakeLock = () => {
- if (wakeLockRef.current) {
- wakeLockRef.current.release().catch(() => {});
- wakeLockRef.current = null;
- }
- };
+  useEffect(() => {
+    if (!activeConvId || loadingMessages) return;
+    // Never cache optimistic/failed placeholders
+    const persistedOnly = messages.filter((m) => !m._optimisticStatus);
+    chatMessagesCache.set(activeConvId, persistedOnly);
+  }, [activeConvId, messages, loadingMessages]);
 
- // WhatsApp-Style Voice Recording Handlers
- const cleanupRecording = () => {
- releaseWakeLock();
- if (recordingTimerRef.current) {
- clearInterval(recordingTimerRef.current);
- recordingTimerRef.current = null;
- }
- if (recordingStreamRef.current) {
- recordingStreamRef.current.getTracks().forEach((t) => t.stop());
- recordingStreamRef.current = null;
- }
- mediaRecorderRef.current = null;
- audioChunksRef.current = [];
- setIsRecording(false);
- setRecordingSeconds(0);
- };
+  // Fetch all user conversations on login
+  useEffect(() => {
+    if (user) {
+      fetchConversationsList(false);
+      fetchBlockedUsers();
+    }
+  }, [user, fetchConversationsList]);
 
- const startVoiceRecording = async () => {
- if (!activeConvId || !user || isSelfConversation || isSenderLimitReached || isOtherUserBlocked || uploadingVoice) return;
- if (!navigator.mediaDevices?.getUserMedia || typeof MediaRecorder === 'undefined') {
- showToast('Voice recording is not supported in this browser.', 'error');
- return;
- }
+  // Restore saved draft & reset transient UI state when switching active conversation
+  useEffect(() => {
+    setReplyTarget(null);
+    setEditingMessage(null);
+    setActiveMessageAction(null);
+    setInChatSearchOpen(false);
+    setInChatSearchQuery('');
+    setInChatMatchIdx(0);
+    setUnreadDividerMsgId(null);
+    setUnreadDividerCount(0);
+    setShowScrollDown(false);
+    setNewMessagesBelow(0);
+    setSafetyExpanded(false);
+    setRecordedPreview(null);
+    setPreviewPlaying(false);
+    isNearBottomRef.current = true;
+    forceScrollNextRef.current = true;
 
- // 3-Layer Permission Flow: warm ask before raw browser prompt, or OS-aware recovery sheet if previously blocked
- const micStatus = await ensurePermission('microphone', {
- customReason:
- 'Allow microphone access so you can record and send quick voice notes inside this conversation.',
- });
- if (micStatus !== 'granted') return;
+    if (activeConvId) {
+      const savedDraft = drafts[activeConvId] || '';
+      setMessageText(savedDraft);
+      requestAnimationFrame(() => {
+        if (textareaRef.current) {
+          textareaRef.current.style.height = 'auto';
+          if (savedDraft) {
+            textareaRef.current.style.height = `${Math.min(textareaRef.current.scrollHeight, 120)}px`;
+          }
+        }
+      });
+    } else {
+      setMessageText('');
+    }
+  }, [activeConvId]);
 
- try {
- const stream = await navigator.mediaDevices.getUserMedia({ audio: true });
- recordingStreamRef.current = stream;
- acquireWakeLock();
+  // Join socket room and load messages when active conversation changes (Stale-While-Revalidate)
+  useEffect(() => {
+    if (!activeConvId) return;
 
- const preferredMimes = ['audio/webm;codecs=opus', 'audio/webm', 'audio/mp4', 'audio/ogg'];
- const supportedMime = preferredMimes.find((m) => MediaRecorder.isTypeSupported?.(m)) || '';
- const recorder = supportedMime
- ? new MediaRecorder(stream, { mimeType: supportedMime })
- : new MediaRecorder(stream);
+    let cancelled = false;
+    setPartnerTyping(false);
+    setPartnerRecording(false);
 
- audioChunksRef.current = [];
- shouldSendRecordingRef.current = false;
- recordingStartRef.current = Date.now();
+    const cachedMsgs = chatMessagesCache.get(activeConvId);
+    if (cachedMsgs) {
+      setMessages(cachedMsgs);
+      setLoadingMessages(false);
+    } else {
+      setLoadingMessages(true);
+    }
 
- recorder.ondataavailable = (ev) => {
- if (ev.data && ev.data.size > 0) {
- audioChunksRef.current.push(ev.data);
- }
- };
+    const socket = socketRef.current || getSocket();
+    socketRef.current = socket;
+    socket.emit('join_conversation', { conversationId: activeConvId });
 
- recorder.onstop = async () => {
- const shouldSend = shouldSendRecordingRef.current;
- const chunks = [...audioChunksRef.current];
- const mimeType = (recorder.mimeType || supportedMime || 'audio/webm').split(';')[0];
- const elapsedSec = Math.max(1, Math.round((Date.now() - recordingStartRef.current) / 1000));
- cleanupRecording();
+    const fetchMessages = async () => {
+      try {
+        const res = await API.get(`/chat/conversations/${activeConvId}/messages`);
+        if (!cancelled && res.data?.success) {
+          const freshMsgs = res.data.messages || [];
+          setMessages(freshMsgs);
+          chatMessagesCache.set(activeConvId, freshMsgs);
 
- if (!shouldSend || chunks.length === 0) return;
+          // Set "X Unread Messages" divider if opening a thread with unread incoming texts
+          const unreadIds = Array.isArray(res.data.unreadMessageIds) ? res.data.unreadMessageIds : [];
+          if (unreadIds.length > 0) {
+            setUnreadDividerMsgId(unreadIds[0]);
+            setUnreadDividerCount(unreadIds.length);
+          }
 
- const blob = new Blob(chunks, { type: mimeType });
- if (blob.size < 300) {
- showToast('Voice note was too short.', 'info');
- return;
- }
+          if (res.data.partnerPresence && res.data.conversation) {
+            const partner = (res.data.conversation.participants || []).find(
+              (p) => (p?._id || p?.id || p)?.toString() !== currentUserIdRef.current
+            );
+            const pid = (partner?._id || partner?.id || partner)?.toString();
+            if (pid) {
+              setPresenceMap((prev) => ({ ...prev, [pid]: res.data.partnerPresence }));
+            }
+          }
 
- setUploadingVoice(true);
- try {
- const ext = mimeType.includes('mp4') ? 'm4a' : mimeType.includes('ogg') ? 'ogg' : 'webm';
- const formData = new FormData();
- formData.append('audio', blob, `voice.${ext}`);
- formData.append('duration', String(elapsedSec));
+          if (res.data.conversation) {
+            setConversations((prev) =>
+              sortConversations(
+                prev.map((c) =>
+                  c._id === activeConvId
+                    ? { ...c, ...res.data.conversation, unreadCount: 0, isMarkedUnread: false }
+                    : c
+                )
+              )
+            );
+          } else {
+            setConversations((prev) =>
+              prev.map((c) =>
+                c._id === activeConvId ? { ...c, unreadCount: 0, isMarkedUnread: false } : c
+              )
+            );
+          }
+          refreshUnreadCount();
+        }
+      } catch (err) {
+        console.error('Error fetching messages:', err);
+      } finally {
+        if (!cancelled) setLoadingMessages(false);
+      }
+    };
 
- const upRes = await API.post('/upload/audio', formData, {
- headers: { 'Content-Type': 'multipart/form-data' },
- });
+    fetchMessages();
 
- if (upRes.data?.success && upRes.data.audio?.url) {
- const msgRes = await API.post(`/chat/conversations/${activeConvId}/messages`, {
- messageType: 'voice',
- voice: {
- url: upRes.data.audio.url,
- duration: upRes.data.audio.duration || elapsedSec,
- mimeType: upRes.data.audio.mimeType || mimeType,
- },
- });
- if (msgRes.data?.success && msgRes.data.message) {
- setMessages((prev) =>
- prev.some((m) => m._id === msgRes.data.message._id) ? prev : [...prev, msgRes.data.message]
- );
- setConversations((prev) =>
- prev.map((c) =>
- c._id === activeConvId
- ? {
- ...c,
- status: msgRes.data.conversationStatus || c.status,
- senderMessageCount: msgRes.data.senderMessageCount ?? (c.senderMessageCount || 0) + 1,
- lastMessage: msgRes.data.message,
- lastMessageAt: new Date().toISOString(),
- }
- : c
- )
- );
- }
- } else {
- showToast('Failed to upload voice note.', 'error');
- }
- } catch (err) {
- showToast(err.response?.data?.message || 'Failed to send voice message.', 'error');
- } finally {
- setUploadingVoice(false);
- }
- };
+    return () => {
+      cancelled = true;
+      socket.emit('stop_typing', { conversationId: activeConvId });
+      socket.emit('stop_recording_voice', { conversationId: activeConvId });
+      socket.emit('leave_conversation', { conversationId: activeConvId });
+    };
+  }, [activeConvId, refreshUnreadCount]);
 
- mediaRecorderRef.current = recorder;
- // iOS Safari MP4 MediaRecorder works reliably without timeslice chunking
- if (supportedMime.includes('mp4')) {
- recorder.start();
- } else {
- recorder.start(250);
- }
- hapticMedium();
- setIsRecording(true);
- setRecordingSeconds(0);
- recordingTimerRef.current = setInterval(() => {
- setRecordingSeconds((prev) => {
- if (prev >= 180) {
- stopAndSendRecording();
- return prev;
- }
- return prev + 1;
- });
- }, 1000);
- } catch (err) {
- cleanupRecording();
- if (err?.name === 'NotAllowedError' || err?.name === 'PermissionDeniedError') {
- openRecoveryGuide('microphone');
- } else {
- showToast('Could not start voice recording. Check that no other app is using your microphone.', 'error');
- }
- }
- };
+  // Smart Scroll: auto-scroll ONLY when opening a thread, sending a message, or already near bottom
+  useEffect(() => {
+    if (forceScrollNextRef.current || isNearBottomRef.current) {
+      forceScrollNextRef.current = false;
+      scrollToBottom(false);
+    }
+  }, [messages, activeConvId, scrollToBottom]);
 
- const cancelVoiceRecording = () => {
- hapticTap();
- shouldSendRecordingRef.current = false;
- if (mediaRecorderRef.current && mediaRecorderRef.current.state !== 'inactive') {
- mediaRecorderRef.current.stop();
- } else {
- cleanupRecording();
- }
- };
+  useEffect(() => {
+    window.scrollTo(0, 0);
+  }, [activeConvId]);
 
- const stopAndSendRecording = () => {
- hapticSuccess();
- shouldSendRecordingRef.current = true;
- if (mediaRecorderRef.current && mediaRecorderRef.current.state !== 'inactive') {
- mediaRecorderRef.current.stop();
- } else {
- cleanupRecording();
- }
- };
+  const getOtherParticipant = useCallback(
+    (conv) => {
+      if (!conv?.participants || !user) return null;
+      return (
+        conv.participants.find((p) => (p?._id || p?.id || p)?.toString() !== currentUserId) || null
+      );
+    },
+    [user, currentUserId]
+  );
+
+  // Strict frontend filter: never surface or allow messaging in any self-conversation
+  const validConversations = useMemo(
+    () =>
+      sortConversations(
+        conversations.filter((c) => {
+          const partner = getOtherParticipant(c);
+          const pId = (partner?._id || partner?.id || partner)?.toString();
+          return Boolean(pId && currentUserId && pId !== currentUserId);
+        })
+      ),
+    [conversations, getOtherParticipant, currentUserId]
+  );
+
+  const activeConversation = validConversations.find((c) => c._id === activeConvId);
+  const otherUser = getOtherParticipant(activeConversation) || { name: 'Seller' };
+  const otherUserId = (otherUser?._id || otherUser?.id)?.toString();
+  const isSelfConversation = Boolean(!otherUserId || otherUserId === currentUserId);
+  const isOtherUserBlocked = blockedUsers.some(
+    (b) => (b._id || b.id || b)?.toString() === otherUserId
+  );
+
+  const activePartnerPresence = otherUserId
+    ? presenceMap[otherUserId] || activeConversation?.partnerPresence || {
+        isOnline: false,
+        lastSeenAt: otherUser?.lastSeenAt || null,
+      }
+    : { isOnline: false, lastSeenAt: null };
+
+  // Seller vs Buyer Context
+  const isConvSeller = useCallback(
+    (conv) => {
+      if (!conv || !currentUserId) return false;
+      const sellerId = (conv.listing?.seller?._id || conv.listing?.seller)?.toString();
+      if (sellerId) return sellerId === currentUserId;
+      return (
+        (conv.receiver?._id || conv.receiver)?.toString() === currentUserId &&
+        (conv.initiator?._id || conv.initiator)?.toString() !== currentUserId
+      );
+    },
+    [currentUserId]
+  );
+
+  const isListingSeller = isConvSeller(activeConversation);
+
+  // TikTok Message Request Logic
+  const isPending = activeConversation?.status === 'pending';
+  const amIReceiver =
+    (activeConversation?.receiver?._id || activeConversation?.receiver)?.toString() === currentUserId;
+  const amIInitiator =
+    (activeConversation?.initiator?._id || activeConversation?.initiator)?.toString() === currentUserId;
+
+  const senderMessageCount =
+    activeConversation?.senderMessageCount ||
+    messages.filter(
+      (m) => (m.sender?._id || m.sender?.id || m.sender)?.toString() === currentUserId
+    ).length;
+  const isSenderLimitReached = isPending && amIInitiator && senderMessageCount >= 5;
+
+  // Split valid (non-self) conversations into Primary vs Requests
+  const requestsConversations = useMemo(
+    () =>
+      validConversations.filter((c) => {
+        const receiverId = (c.receiver?._id || c.receiver)?.toString();
+        return c.status === 'pending' && receiverId === currentUserId;
+      }),
+    [validConversations, currentUserId]
+  );
+
+  const primaryConversations = useMemo(
+    () =>
+      validConversations.filter((c) => {
+        const receiverId = (c.receiver?._id || c.receiver)?.toString();
+        return c.status === 'accepted' || receiverId !== currentUserId;
+      }),
+    [validConversations, currentUserId]
+  );
+
+  // Apply WhatsApp-style Inbox Search & Filter Pills (All / Unread / Buying / Selling)
+  const displayedConversations = useMemo(() => {
+    const base = inboxTab === 'requests' ? requestsConversations : primaryConversations;
+    const q = inboxSearch.trim().toLowerCase();
+
+    return base.filter((conv) => {
+      if (inboxFilter === 'unread') {
+        const hasUnread = (conv.unreadCount || 0) > 0 || Boolean(conv.isMarkedUnread);
+        if (!hasUnread) return false;
+      } else if (inboxFilter === 'selling') {
+        if (!isConvSeller(conv)) return false;
+      } else if (inboxFilter === 'buying') {
+        if (isConvSeller(conv)) return false;
+      }
+
+      if (!q) return true;
+      const partner = getOtherParticipant(conv);
+      const haystack = [
+        partner?.name || '',
+        conv.listing?.title || '',
+        conv.lastMessage?.content || '',
+      ]
+        .join(' ')
+        .toLowerCase();
+      return haystack.includes(q);
+    });
+  }, [
+    inboxTab,
+    requestsConversations,
+    primaryConversations,
+    inboxFilter,
+    inboxSearch,
+    isConvSeller,
+    getOtherParticipant,
+  ]);
+
+  // In-Chat Search Matches
+  const inChatMatches = useMemo(() => {
+    const q = inChatSearchQuery.trim().toLowerCase();
+    if (!q) return [];
+    return messages
+      .filter((m) => !m.deletedForEveryone && m.content && m.content.toLowerCase().includes(q))
+      .map((m) => String(m._id));
+  }, [messages, inChatSearchQuery]);
+
+  const navigateInChatMatch = (direction) => {
+    if (inChatMatches.length === 0) return;
+    const nextIdx =
+      direction === 'prev'
+        ? (inChatMatchIdx - 1 + inChatMatches.length) % inChatMatches.length
+        : (inChatMatchIdx + 1) % inChatMatches.length;
+    setInChatMatchIdx(nextIdx);
+    jumpToMessage(inChatMatches[nextIdx]);
+  };
+
+  // Persist draft for a specific conversation
+  const updateConversationDraft = useCallback((convId, text) => {
+    if (!convId) return;
+    setDrafts((prev) => {
+      const next = { ...prev };
+      if (text && text.trim()) {
+        next[convId] = text;
+      } else {
+        delete next[convId];
+      }
+      saveDraftsMap(next);
+      return next;
+    });
+  }, []);
+
+  // Phase 1 & 2: Optimistic Instant Send + Edit + Reply + Retry
+  const dispatchTextMessage = async (rawText, { retryTempId = null, customReplyTarget = undefined } = {}) => {
+    const text = String(rawText || '').trim();
+    if (!text || !activeConvId || !user || isSelfConversation || isSenderLimitReached || isOtherUserBlocked) {
+      return;
+    }
+
+    const convId = activeConvId;
+
+    // 1. Inline Edit Mode
+    if (editingMessage && !retryTempId) {
+      const targetEdit = editingMessage;
+      setEditingMessage(null);
+      setMessageText('');
+      updateConversationDraft(convId, '');
+      if (textareaRef.current) textareaRef.current.style.height = 'auto';
+
+      // Optimistic edit update
+      setMessages((prev) =>
+        prev.map((m) =>
+          m._id === targetEdit._id
+            ? { ...m, content: text, editedAt: new Date().toISOString() }
+            : m
+        )
+      );
+
+      try {
+        const res = await API.patch(`/chat/messages/${targetEdit._id}`, { content: text });
+        if (res.data?.success && res.data.message) {
+          setMessages((prev) =>
+            prev.map((m) => (m._id === targetEdit._id ? res.data.message : m))
+          );
+        }
+      } catch (err) {
+        // Rollback on error
+        setMessages((prev) => prev.map((m) => (m._id === targetEdit._id ? targetEdit : m)));
+        showToast(err.response?.data?.message || 'Could not edit message.', 'error');
+      }
+      return;
+    }
+
+    // 2. Optimistic Instant New Message (zero network wait!)
+    const activeReply = customReplyTarget !== undefined ? customReplyTarget : replyTarget;
+    const tempId = retryTempId || `temp_${Date.now()}_${Math.random().toString(36).slice(2, 8)}`;
+
+    const optimisticReplyTo = activeReply
+      ? {
+          messageId: activeReply._id,
+          senderId: activeReply.sender?._id || activeReply.sender?.id || activeReply.sender || null,
+          senderName:
+            (activeReply.sender?._id || activeReply.sender)?.toString() === currentUserId
+              ? 'You'
+              : activeReply.sender?.name || otherUser?.name || 'Member',
+          content: getMessagePreview(activeReply).label.slice(0, 160),
+          messageType: activeReply.messageType || 'text',
+        }
+      : undefined;
+
+    const optimisticMsg = {
+      _id: tempId,
+      clientTempId: tempId,
+      conversation: convId,
+      sender: { _id: currentUserId, name: user.name, avatar: user.avatar || '' },
+      content: text,
+      messageType: 'text',
+      replyTo: optimisticReplyTo,
+      reactions: [],
+      deliveredTo: [currentUserId],
+      readBy: [currentUserId],
+      createdAt: new Date().toISOString(),
+      _optimisticStatus: 'sending',
+      _retryReplyTarget: activeReply || null,
+    };
+
+    hapticTap();
+    forceScrollNextRef.current = true;
+    setUnreadDividerMsgId(null);
+
+    if (!retryTempId) {
+      setMessageText('');
+      updateConversationDraft(convId, '');
+      setReplyTarget(null);
+      if (textareaRef.current) {
+        textareaRef.current.style.height = 'auto';
+      }
+      setMessages((prev) => [...prev, optimisticMsg]);
+    } else {
+      setMessages((prev) =>
+        prev.map((m) =>
+          m._id === retryTempId ? { ...m, _optimisticStatus: 'sending' } : m
+        )
+      );
+    }
+
+    // Immediately bump thread to top of inbox optimistically
+    setConversations((prev) =>
+      sortConversations(
+        prev.map((c) =>
+          c._id === convId
+            ? { ...c, lastMessage: optimisticMsg, lastMessageAt: optimisticMsg.createdAt }
+            : c
+        )
+      )
+    );
+
+    if (socketRef.current && convId) {
+      socketRef.current.emit('stop_typing', { conversationId: convId });
+    }
+    requestNotificationPermission();
+
+    try {
+      const payload = {
+        content: text,
+        clientTempId: tempId,
+      };
+      if (activeReply?._id && !String(activeReply._id).startsWith('temp_')) {
+        payload.replyToId = activeReply._id;
+      }
+
+      const res = await API.post(`/chat/conversations/${convId}/messages`, payload);
+      if (res.data?.success && res.data.message) {
+        const realMsg = res.data.message;
+        setMessages((prev) => {
+          const hasTemp = prev.some((m) => m._id === tempId || m.clientTempId === tempId);
+          const alreadyHasReal = prev.some((m) => m._id === realMsg._id);
+          if (hasTemp && alreadyHasReal) {
+            return prev.filter((m) => m._id !== tempId);
+          }
+          if (hasTemp) {
+            return prev.map((m) => (m._id === tempId || m.clientTempId === tempId ? realMsg : m));
+          }
+          return alreadyHasReal ? prev : [...prev, realMsg];
+        });
+
+        setConversations((prev) =>
+          sortConversations(
+            prev.map((c) =>
+              c._id === convId
+                ? {
+                    ...c,
+                    status: res.data.conversationStatus || c.status,
+                    senderMessageCount: res.data.senderMessageCount ?? (c.senderMessageCount || 0) + 1,
+                    lastMessage: realMsg,
+                    lastMessageAt: realMsg.createdAt || new Date().toISOString(),
+                  }
+                : c
+            )
+          )
+        );
+      }
+    } catch (err) {
+      setMessages((prev) =>
+        prev.map((m) => (m._id === tempId ? { ...m, _optimisticStatus: 'failed' } : m))
+      );
+      showToast(err.response?.data?.message || 'Failed to send message. Tap to retry.', 'error');
+    }
+  };
+
+  const handleSendMessage = async (e) => {
+    e?.preventDefault?.();
+    await dispatchTextMessage(messageText);
+  };
+
+  const handleMessageInputChange = (e) => {
+    const val = e.target.value;
+    setMessageText(val);
+    if (!editingMessage && activeConvId) {
+      updateConversationDraft(activeConvId, val);
+    }
+    if (textareaRef.current) {
+      textareaRef.current.style.height = 'auto';
+      textareaRef.current.style.height = `${Math.min(textareaRef.current.scrollHeight, 120)}px`;
+    }
+    if (!socketRef.current || !activeConvId) return;
+    if (val.trim()) {
+      socketRef.current.emit('typing', { conversationId: activeConvId, userName: user?.name });
+      if (typingTimeoutRef.current) clearTimeout(typingTimeoutRef.current);
+      typingTimeoutRef.current = setTimeout(() => {
+        socketRef.current?.emit('stop_typing', { conversationId: activeConvId });
+      }, 1800);
+    } else {
+      socketRef.current.emit('stop_typing', { conversationId: activeConvId });
+    }
+  };
+
+  // Desktop: Enter = send, Shift+Enter = newline. Mobile touch: Enter = newline cleanly.
+  const handleComposerKeyDown = (e) => {
+    if (e.key === 'Escape' && (replyTarget || editingMessage)) {
+      setReplyTarget(null);
+      setEditingMessage(null);
+      setMessageText('');
+      return;
+    }
+    if (e.key === 'Enter' && !e.shiftKey) {
+      const isDesktopPointer =
+        typeof window !== 'undefined' &&
+        window.matchMedia?.('(hover: hover) and (pointer: fine)').matches;
+      if (isDesktopPointer) {
+        e.preventDefault();
+        if (messageText.trim()) {
+          dispatchTextMessage(messageText);
+        }
+      }
+    }
+  };
+
+  // Phase 2: Message Action Handlers (React, Reply, Copy, Edit, Delete, Voice Played)
+  const handleToggleReaction = async (msg, emoji) => {
+    if (!msg?._id || String(msg._id).startsWith('temp_')) return;
+    hapticTap();
+
+    // Optimistic reaction update
+    setMessages((prev) =>
+      prev.map((m) => {
+        if (m._id !== msg._id) return m;
+        const existing = Array.isArray(m.reactions) ? [...m.reactions] : [];
+        const idx = existing.findIndex((r) => String(r.user?._id || r.user) === currentUserId);
+        if (idx >= 0) {
+          if (existing[idx].emoji === emoji) existing.splice(idx, 1);
+          else existing[idx] = { ...existing[idx], emoji };
+        } else {
+          existing.push({ user: currentUserId, emoji });
+        }
+        return { ...m, reactions: existing };
+      })
+    );
+
+    try {
+      const res = await API.post(`/chat/messages/${msg._id}/react`, { emoji });
+      if (res.data?.success && res.data.message) {
+        setMessages((prev) => prev.map((m) => (m._id === msg._id ? res.data.message : m)));
+      }
+    } catch {
+      // Non-blocking fallback
+    }
+  };
+
+  const handleStartReply = (msg) => {
+    if (!msg || msg.deletedForEveryone) return;
+    hapticTap();
+    setEditingMessage(null);
+    setReplyTarget(msg);
+    textareaRef.current?.focus();
+  };
+
+  const handleStartEdit = (msg) => {
+    if (!msg || msg.deletedForEveryone) return;
+    hapticTap();
+    setReplyTarget(null);
+    setEditingMessage(msg);
+    setMessageText(msg.content || '');
+    requestAnimationFrame(() => {
+      if (textareaRef.current) {
+        textareaRef.current.focus();
+        textareaRef.current.style.height = 'auto';
+        textareaRef.current.style.height = `${Math.min(textareaRef.current.scrollHeight, 120)}px`;
+      }
+    });
+  };
+
+  const handleCopyMessageText = async (msg) => {
+    if (!msg?.content) return;
+    try {
+      await navigator.clipboard.writeText(msg.content);
+      showToast('Message copied.', 'success');
+    } catch {
+      showToast('Could not copy message.', 'error');
+    }
+  };
+
+  const handleDeleteMessageForMe = async (msg) => {
+    if (!msg?._id) return;
+    try {
+      const res = await API.delete(`/chat/messages/${msg._id}?scope=me`);
+      if (res.data?.success) {
+        setMessages((prev) => prev.filter((m) => m._id !== msg._id));
+        showToast('Message removed for you.', 'info');
+      }
+    } catch (err) {
+      showToast(err.response?.data?.message || 'Failed to delete message.', 'error');
+    }
+  };
+
+  const handleDeleteMessageForEveryone = async (msg) => {
+    if (!msg?._id) return;
+    try {
+      const res = await API.delete(`/chat/messages/${msg._id}?scope=everyone`);
+      if (res.data?.success && res.data.message) {
+        setMessages((prev) => prev.map((m) => (m._id === msg._id ? res.data.message : m)));
+        setConversations((prev) =>
+          prev.map((c) =>
+            c.lastMessage?._id === msg._id ? { ...c, lastMessage: res.data.message } : c
+          )
+        );
+        showToast('Message unsent for everyone.', 'info');
+      }
+    } catch (err) {
+      showToast(err.response?.data?.message || 'Failed to unsend message.', 'error');
+    }
+  };
+
+  const handleMarkVoicePlayed = useCallback(async (msg) => {
+    if (!msg?._id || String(msg._id).startsWith('temp_')) return;
+    try {
+      const res = await API.patch(`/chat/messages/${msg._id}/played`);
+      if (res.data?.success && res.data.message) {
+        setMessages((prev) => prev.map((m) => (m._id === msg._id ? res.data.message : m)));
+      }
+    } catch {
+      // Ignore silent playback ack error
+    }
+  }, []);
+
+  // Phase 1: Pin & Mark-as-Unread Handlers (Inbox Action Sheet)
+  const handleTogglePinChat = async (conv) => {
+    if (!conv?._id) return;
+    setChatActionSheetConv(null);
+    hapticTap();
+    const nextPinned = !Boolean(conv.isPinned);
+
+    // Optimistic update for instant WhatsApp responsiveness
+    setConversations((prev) =>
+      sortConversations(
+        prev.map((c) => (c._id === conv._id ? { ...c, isPinned: nextPinned } : c))
+      )
+    );
+
+    try {
+      const res = await API.patch(`/chat/conversations/${conv._id}/pin`, { pinned: nextPinned });
+      if (res.data?.success) {
+        setConversations((prev) =>
+          sortConversations(
+            prev.map((c) =>
+              c._id === conv._id ? { ...c, isPinned: res.data.isPinned } : c
+            )
+          )
+        );
+        showToast(res.data.isPinned ? 'Chat pinned to top.' : 'Chat unpinned.', 'info');
+      }
+    } catch {
+      // Rollback on error
+      setConversations((prev) =>
+        sortConversations(
+          prev.map((c) => (c._id === conv._id ? { ...c, isPinned: !nextPinned } : c))
+        )
+      );
+      showToast('Failed to update pin.', 'error');
+    }
+  };
+
+  const handleToggleMarkUnread = async (conv) => {
+    if (!conv?._id) return;
+    setChatActionSheetConv(null);
+    hapticTap();
+    const currentlyUnread = (conv.unreadCount || 0) > 0 || Boolean(conv.isMarkedUnread);
+    try {
+      const res = await API.patch(`/chat/conversations/${conv._id}/unread`, {
+        unread: !currentlyUnread,
+      });
+      if (res.data?.success) {
+        setConversations((prev) =>
+          prev.map((c) =>
+            c._id === conv._id
+              ? {
+                  ...c,
+                  isMarkedUnread: res.data.isMarkedUnread,
+                  unreadCount: res.data.isMarkedUnread ? c.unreadCount || 0 : 0,
+                }
+              : c
+          )
+        );
+        refreshUnreadCount();
+        showToast(res.data.isMarkedUnread ? 'Marked as unread.' : 'Marked as read.', 'info');
+      }
+    } catch {
+      showToast('Failed to update read status.', 'error');
+    }
+  };
+
+  // Bubble Touch Handlers: Swipe-Right to Reply + Long-Press for Actions
+  const cancelMsgLongPress = () => {
+    if (msgLongPressTimerRef.current) {
+      clearTimeout(msgLongPressTimerRef.current);
+      msgLongPressTimerRef.current = null;
+    }
+  };
+
+  const handleBubbleTouchStart = (e, msg) => {
+    if (msg.messageType === 'system') return;
+    const touch = e.touches?.[0];
+    if (!touch) return;
+    msgTouchOriginRef.current = {
+      x: touch.clientX,
+      y: touch.clientY,
+      msg,
+      lockedHorizontal: false,
+    };
+    cancelMsgLongPress();
+    msgLongPressTimerRef.current = setTimeout(() => {
+      hapticLongPress();
+      setActiveMessageAction(msg);
+      setSwipingMsgId(null);
+      setSwipeOffset(0);
+    }, 460);
+  };
+
+  const handleBubbleTouchMove = (e, msg) => {
+    const touch = e.touches?.[0];
+    const origin = msgTouchOriginRef.current;
+    if (!touch || !origin.msg || origin.msg._id !== msg._id) return;
+
+    const dx = touch.clientX - origin.x;
+    const dy = touch.clientY - origin.y;
+
+    if (Math.abs(dx) > 8 || Math.abs(dy) > 8) {
+      cancelMsgLongPress();
+    }
+
+    if (msg.deletedForEveryone) return;
+
+    // Engage horizontal swipe-right-to-reply only when clearly moving right
+    if (!origin.lockedHorizontal) {
+      if (dx > 14 && Math.abs(dx) > Math.abs(dy) * 1.4) {
+        origin.lockedHorizontal = true;
+        setSwipingMsgId(msg._id);
+      } else {
+        return;
+      }
+    }
+
+    const clamped = Math.max(0, Math.min(64, dx));
+    setSwipeOffset(clamped);
+  };
+
+  const handleBubbleTouchEnd = (msg) => {
+    cancelMsgLongPress();
+    if (swipingMsgId === msg._id && swipeOffset >= 46) {
+      handleStartReply(msg);
+    }
+    setSwipingMsgId(null);
+    setSwipeOffset(0);
+    msgTouchOriginRef.current = { x: 0, y: 0, msg: null, lockedHorizontal: false };
+  };
+
+  // Screen Wake Lock helpers (keeps phone screen awake while recording voice notes)
+  const acquireWakeLock = async () => {
+    try {
+      if (typeof navigator !== 'undefined' && 'wakeLock' in navigator && !wakeLockRef.current) {
+        wakeLockRef.current = await navigator.wakeLock.request('screen');
+        wakeLockRef.current.addEventListener?.('release', () => {
+          wakeLockRef.current = null;
+        });
+      }
+    } catch {
+      // Non-blocking if Wake Lock is unsupported or battery saver blocks it
+    }
+  };
+
+  const releaseWakeLock = () => {
+    if (wakeLockRef.current) {
+      wakeLockRef.current.release().catch(() => {});
+      wakeLockRef.current = null;
+    }
+  };
+
+  // Phase 3: WhatsApp-Style Voice Recording Handlers (Live Waveform + Pause/Resume + Preview + Optimistic Upload)
+  const stopWaveformAnalyser = () => {
+    if (analyserIntervalRef.current) {
+      clearInterval(analyserIntervalRef.current);
+      analyserIntervalRef.current = null;
+    }
+    if (audioCtxRef.current) {
+      audioCtxRef.current.close().catch(() => {});
+      audioCtxRef.current = null;
+    }
+  };
+
+  const cleanupRecording = () => {
+    releaseWakeLock();
+    stopWaveformAnalyser();
+    if (recordingTimerRef.current) {
+      clearInterval(recordingTimerRef.current);
+      recordingTimerRef.current = null;
+    }
+    if (recordingStreamRef.current) {
+      recordingStreamRef.current.getTracks().forEach((t) => t.stop());
+      recordingStreamRef.current = null;
+    }
+    if (socketRef.current && activeConvIdRef.current) {
+      socketRef.current.emit('stop_recording_voice', { conversationId: activeConvIdRef.current });
+    }
+    mediaRecorderRef.current = null;
+    audioChunksRef.current = [];
+    recordingSecondsRef.current = 0;
+    allWaveformSamplesRef.current = [];
+    setIsRecording(false);
+    setIsRecordingPaused(false);
+    setRecordingSeconds(0);
+    setLiveWaveform([]);
+  };
+
+  const uploadAndSendVoiceBlob = async ({ blob, duration, mimeType, waveform }) => {
+    const convId = activeConvIdRef.current;
+    if (!convId || !blob) return;
+
+    const tempId = `temp_voice_${Date.now()}_${Math.random().toString(36).slice(2, 7)}`;
+    const localBlobUrl = URL.createObjectURL(blob);
+    const activeReply = replyTarget;
+    const normWaveform = normalizeWaveformBars(waveform, tempId, 28);
+
+    const optimisticVoiceMsg = {
+      _id: tempId,
+      clientTempId: tempId,
+      conversation: convId,
+      sender: { _id: currentUserId, name: user.name, avatar: user.avatar || '' },
+      content: `Voice message (${formatVoiceDuration(duration)})`,
+      messageType: 'voice',
+      voice: {
+        url: localBlobUrl,
+        duration,
+        mimeType,
+        waveform: normWaveform,
+        playedBy: [],
+      },
+      replyTo: activeReply
+        ? {
+            messageId: activeReply._id,
+            senderId: activeReply.sender?._id || activeReply.sender || null,
+            senderName: activeReply.sender?.name || 'Member',
+            content: getMessagePreview(activeReply).label.slice(0, 160),
+            messageType: activeReply.messageType || 'text',
+          }
+        : undefined,
+      deliveredTo: [currentUserId],
+      readBy: [currentUserId],
+      createdAt: new Date().toISOString(),
+      _optimisticStatus: 'sending',
+    };
+
+    forceScrollNextRef.current = true;
+    setReplyTarget(null);
+    setMessages((prev) => [...prev, optimisticVoiceMsg]);
+    setConversations((prev) =>
+      sortConversations(
+        prev.map((c) =>
+          c._id === convId
+            ? { ...c, lastMessage: optimisticVoiceMsg, lastMessageAt: optimisticVoiceMsg.createdAt }
+            : c
+        )
+      )
+    );
+
+    setUploadingVoice(true);
+    try {
+      const ext = mimeType.includes('mp4') ? 'm4a' : mimeType.includes('ogg') ? 'ogg' : 'webm';
+      const formData = new FormData();
+      formData.append('audio', blob, `voice.${ext}`);
+      formData.append('duration', String(duration));
+
+      const upRes = await API.post('/upload/audio', formData, {
+        headers: { 'Content-Type': 'multipart/form-data' },
+      });
+
+      if (upRes.data?.success && upRes.data.audio?.url) {
+        const msgPayload = {
+          messageType: 'voice',
+          clientTempId: tempId,
+          voice: {
+            url: upRes.data.audio.url,
+            duration: upRes.data.audio.duration || duration,
+            mimeType: upRes.data.audio.mimeType || mimeType,
+            waveform: normWaveform,
+          },
+        };
+        if (activeReply?._id && !String(activeReply._id).startsWith('temp_')) {
+          msgPayload.replyToId = activeReply._id;
+        }
+
+        const msgRes = await API.post(`/chat/conversations/${convId}/messages`, msgPayload);
+        if (msgRes.data?.success && msgRes.data.message) {
+          const realMsg = msgRes.data.message;
+          setMessages((prev) => {
+            const hasTemp = prev.some((m) => m._id === tempId || m.clientTempId === tempId);
+            const alreadyReal = prev.some((m) => m._id === realMsg._id);
+            if (hasTemp && alreadyReal) return prev.filter((m) => m._id !== tempId);
+            if (hasTemp) return prev.map((m) => (m._id === tempId || m.clientTempId === tempId ? realMsg : m));
+            return alreadyReal ? prev : [...prev, realMsg];
+          });
+          setConversations((prev) =>
+            sortConversations(
+              prev.map((c) =>
+                c._id === convId
+                  ? {
+                      ...c,
+                      status: msgRes.data.conversationStatus || c.status,
+                      senderMessageCount: msgRes.data.senderMessageCount ?? (c.senderMessageCount || 0) + 1,
+                      lastMessage: realMsg,
+                      lastMessageAt: realMsg.createdAt || new Date().toISOString(),
+                    }
+                  : c
+              )
+            )
+          );
+          URL.revokeObjectURL(localBlobUrl);
+        }
+      } else {
+        throw new Error('Failed to upload voice note.');
+      }
+    } catch (err) {
+      setMessages((prev) => prev.filter((m) => m._id !== tempId));
+      URL.revokeObjectURL(localBlobUrl);
+      showToast(err.response?.data?.message || err.message || 'Failed to send voice message.', 'error');
+    } finally {
+      setUploadingVoice(false);
+    }
+  };
+
+  const startVoiceRecording = async () => {
+    if (!activeConvId || !user || isSelfConversation || isSenderLimitReached || isOtherUserBlocked || uploadingVoice) return;
+    if (!navigator.mediaDevices?.getUserMedia || typeof MediaRecorder === 'undefined') {
+      showToast('Voice recording is not supported in this browser.', 'error');
+      return;
+    }
+
+    const micStatus = await ensurePermission('microphone', {
+      customReason:
+        'Allow microphone access so you can record and send quick voice notes inside this conversation.',
+    });
+    if (micStatus !== 'granted') return;
+
+    try {
+      setRecordedPreview(null);
+      setPreviewPlaying(false);
+
+      const stream = await navigator.mediaDevices.getUserMedia({ audio: true });
+      recordingStreamRef.current = stream;
+      acquireWakeLock();
+
+      // Live Web Audio AnalyserNode for real-time mic waveform bars
+      try {
+        const AudioCtx = window.AudioContext || window.webkitAudioContext;
+        if (AudioCtx) {
+          const ctx = new AudioCtx();
+          audioCtxRef.current = ctx;
+          const source = ctx.createMediaStreamSource(stream);
+          const analyser = ctx.createAnalyser();
+          analyser.fftSize = 128;
+          source.connect(analyser);
+          const dataArray = new Uint8Array(analyser.frequencyBinCount);
+
+          allWaveformSamplesRef.current = [];
+          analyserIntervalRef.current = setInterval(() => {
+            if (mediaRecorderRef.current?.state === 'paused') return;
+            analyser.getByteTimeDomainData(dataArray);
+            let sumSquares = 0;
+            for (let i = 0; i < dataArray.length; i++) {
+              const norm = (dataArray[i] - 128) / 128;
+              sumSquares += norm * norm;
+            }
+            const rms = Math.sqrt(sumSquares / dataArray.length);
+            const level = Math.max(0.14, Math.min(1, rms * 3.8));
+            allWaveformSamplesRef.current.push(level);
+            setLiveWaveform((prev) => [...prev.slice(-27), level]);
+          }, 85);
+        }
+      } catch {
+        // Non-blocking if Web Audio analyser is unavailable
+      }
+
+      const preferredMimes = ['audio/webm;codecs=opus', 'audio/webm', 'audio/mp4', 'audio/ogg'];
+      const supportedMime = preferredMimes.find((m) => MediaRecorder.isTypeSupported?.(m)) || '';
+      const recorder = supportedMime
+        ? new MediaRecorder(stream, { mimeType: supportedMime })
+        : new MediaRecorder(stream);
+
+      audioChunksRef.current = [];
+      recordingActionRef.current = 'cancel';
+      recordingSecondsRef.current = 0;
+
+      recorder.ondataavailable = (ev) => {
+        if (ev.data && ev.data.size > 0) {
+          audioChunksRef.current.push(ev.data);
+        }
+      };
+
+      recorder.onstop = async () => {
+        const action = recordingActionRef.current;
+        const chunks = [...audioChunksRef.current];
+        const mimeType = (recorder.mimeType || supportedMime || 'audio/webm').split(';')[0];
+        const elapsedSec = Math.max(1, recordingSecondsRef.current || 1);
+        const capturedSamples = [...allWaveformSamplesRef.current];
+        cleanupRecording();
+
+        if (action === 'cancel' || chunks.length === 0) return;
+
+        const blob = new Blob(chunks, { type: mimeType });
+        if (blob.size < 300) {
+          showToast('Voice note was too short.', 'info');
+          return;
+        }
+
+        const waveform = normalizeWaveformBars(capturedSamples, `${Date.now()}`, 28);
+
+        if (action === 'preview') {
+          const previewUrl = URL.createObjectURL(blob);
+          setRecordedPreview({
+            blob,
+            url: previewUrl,
+            duration: elapsedSec,
+            mimeType,
+            waveform,
+          });
+          setPreviewPlaying(false);
+          return;
+        }
+
+        await uploadAndSendVoiceBlob({ blob, duration: elapsedSec, mimeType, waveform });
+      };
+
+      mediaRecorderRef.current = recorder;
+      if (supportedMime.includes('mp4')) {
+        recorder.start();
+      } else {
+        recorder.start(250);
+      }
+
+      if (socketRef.current && activeConvId) {
+        socketRef.current.emit('recording_voice', { conversationId: activeConvId, userName: user?.name });
+      }
+
+      hapticMedium();
+      setIsRecording(true);
+      setIsRecordingPaused(false);
+      setRecordingSeconds(0);
+      setLiveWaveform([]);
+      recordingTimerRef.current = setInterval(() => {
+        if (mediaRecorderRef.current?.state === 'paused') return;
+        recordingSecondsRef.current += 1;
+        setRecordingSeconds(recordingSecondsRef.current);
+        if (recordingSecondsRef.current >= 180) {
+          stopAndSendRecording();
+        }
+      }, 1000);
+    } catch (err) {
+      cleanupRecording();
+      if (err?.name === 'NotAllowedError' || err?.name === 'PermissionDeniedError') {
+        openRecoveryGuide('microphone');
+      } else {
+        showToast('Could not start voice recording. Check that no other app is using your microphone.', 'error');
+      }
+    }
+  };
+
+  const togglePauseRecording = () => {
+    const rec = mediaRecorderRef.current;
+    if (!rec) return;
+    hapticTap();
+    if (rec.state === 'recording' && typeof rec.pause === 'function') {
+      rec.pause();
+      setIsRecordingPaused(true);
+      if (socketRef.current && activeConvId) {
+        socketRef.current.emit('stop_recording_voice', { conversationId: activeConvId });
+      }
+    } else if (rec.state === 'paused' && typeof rec.resume === 'function') {
+      rec.resume();
+      setIsRecordingPaused(false);
+      if (socketRef.current && activeConvId) {
+        socketRef.current.emit('recording_voice', { conversationId: activeConvId, userName: user?.name });
+      }
+    } else {
+      // Fallback for browsers without MediaRecorder.pause() (e.g., older iOS): stop into preview!
+      stopAndPreviewRecording();
+    }
+  };
+
+  const stopAndPreviewRecording = () => {
+    hapticTap();
+    recordingActionRef.current = 'preview';
+    if (mediaRecorderRef.current && mediaRecorderRef.current.state !== 'inactive') {
+      mediaRecorderRef.current.stop();
+    } else {
+      cleanupRecording();
+    }
+  };
+
+  const cancelVoiceRecording = () => {
+    hapticTap();
+    recordingActionRef.current = 'cancel';
+    if (mediaRecorderRef.current && mediaRecorderRef.current.state !== 'inactive') {
+      mediaRecorderRef.current.stop();
+    } else {
+      cleanupRecording();
+    }
+  };
+
+  const stopAndSendRecording = () => {
+    hapticSuccess();
+    recordingActionRef.current = 'send';
+    if (mediaRecorderRef.current && mediaRecorderRef.current.state !== 'inactive') {
+      mediaRecorderRef.current.stop();
+    } else {
+      cleanupRecording();
+    }
+  };
+
+  const handleSendRecordedPreview = async () => {
+    if (!recordedPreview) return;
+    hapticSuccess();
+    const pending = recordedPreview;
+    setRecordedPreview(null);
+    setPreviewPlaying(false);
+    await uploadAndSendVoiceBlob(pending);
+  };
+
+  const togglePreviewPlayback = () => {
+    const el = previewAudioRef.current;
+    if (!el) return;
+    if (el.paused) {
+      el.play().catch(() => {});
+      setPreviewPlaying(true);
+    } else {
+      el.pause();
+      setPreviewPlaying(false);
+    }
+  };
 
  // Submit In-Chat Price Offer
  const handleMakeOffer = async (e) => {
@@ -1103,27 +2247,54 @@ export default function ChatPage() {
  return (
  <div className="flex-1 h-full w-full md:max-w-7xl md:mx-auto md:px-6 lg:px-8 p-0 overflow-hidden flex flex-col relative">
  <div className="flex-1 bg-white rounded-none border-0 md:border-x md:border-slate-200 overflow-hidden flex min-h-0">
- {/* Left Sidebar: Conversations List & TikTok-style Tabs */}
+ {/* Left Sidebar: WhatsApp-Smooth Searchable & Filterable Inbox */}
  <aside
- className={`w-full md:w-80 border-r border-slate-200 flex flex-col shrink-0 ${
+ className={`w-full md:w-80 lg:w-[340px] border-r border-slate-200 flex flex-col shrink-0 bg-white ${
  activeConvId ? 'hidden md:flex' : 'flex'
  }`}
  >
- <div className="p-4 border-b border-slate-200 flex items-center justify-between">
- <h2 className="text-base font-black text-slate-900 flex items-center gap-2">
- <MessageSquare className="w-5 h-5 text-slate-700" />
- Inbox
+ <div className="px-4 pt-3.5 pb-2.5 border-b border-slate-100 space-y-2.5 shrink-0">
+ <div className="flex items-center justify-between">
+ <h2 className="text-base font-black text-slate-900 flex items-center gap-2 tracking-tight">
+ <MessageSquare className="w-5 h-5 text-brand-600" />
+ <span>Inbox</span>
  </h2>
+ <span className="text-[11px] font-semibold text-slate-400">
+ {validConversations.length} {validConversations.length === 1 ? 'chat' : 'chats'}
+ </span>
  </div>
 
- {/* TikTok-Style Inbox Tabs */}
- <div className="flex border-b border-slate-200 bg-slate-50/70 p-1.5 gap-1.5">
+ {/* Inbox Search Input */}
+ <div className="relative flex items-center bg-slate-100/90 rounded-full px-3 py-1.5 border border-transparent focus-within:bg-white focus-within:border-brand-300 focus-within:ring-2 focus-within:ring-brand-100 transition">
+ <Search className="w-3.5 h-3.5 text-slate-400 shrink-0 mr-2" />
+ <input
+ type="text"
+ value={inboxSearch}
+ onChange={(e) => setInboxSearch(e.target.value)}
+ placeholder="Search name, item, or message..."
+ className="w-full min-w-0 bg-transparent border-none text-xs text-slate-800 placeholder:text-slate-400 focus:outline-none"
+ />
+ {inboxSearch && (
  <button
+ type="button"
+ onClick={() => setInboxSearch('')}
+ aria-label="Clear inbox search"
+ className="p-0.5 text-slate-400 hover:text-slate-700 cursor-pointer shrink-0"
+ >
+ <X className="w-3.5 h-3.5" />
+ </button>
+ )}
+ </div>
+
+ {/* Primary / Requests Switcher */}
+ <div className="flex bg-slate-100/80 p-1 rounded-xl gap-1">
+ <button
+ type="button"
  onClick={() => setInboxTab('primary')}
- className={`flex-1 py-1.5 px-3 rounded-xl text-xs font-bold transition flex items-center justify-center gap-1.5 cursor-pointer ${
+ className={`flex-1 py-1.5 px-3 rounded-lg text-xs font-bold transition flex items-center justify-center gap-1.5 cursor-pointer ${
  inboxTab === 'primary'
  ? 'bg-white text-brand-700 border border-brand-200/80'
- : 'text-slate-600 hover:text-slate-900'
+ : 'text-slate-600 hover:text-slate-900 border border-transparent'
  }`}
  >
  <Inbox className="w-3.5 h-3.5" />
@@ -1131,34 +2302,78 @@ export default function ChatPage() {
  </button>
 
  <button
+ type="button"
  onClick={() => setInboxTab('requests')}
- className={`flex-1 py-1.5 px-3 rounded-xl text-xs font-bold transition flex items-center justify-center gap-1.5 cursor-pointer ${
+ className={`flex-1 py-1.5 px-3 rounded-lg text-xs font-bold transition flex items-center justify-center gap-1.5 cursor-pointer ${
  inboxTab === 'requests'
  ? 'bg-white text-brand-700 border border-brand-200/80'
- : 'text-slate-600 hover:text-slate-900'
+ : 'text-slate-600 hover:text-slate-900 border border-transparent'
  }`}
  >
  <span>Requests</span>
  {requestsConversations.length > 0 && (
- <span className="w-4 h-4 rounded-full bg-brand-100 text-brand-700 text-[10px] font-bold flex items-center justify-center">
+ <span className="min-w-[16px] h-4 px-1 rounded-full bg-brand-100 text-brand-700 text-[10px] font-bold flex items-center justify-center">
  {requestsConversations.length}
  </span>
  )}
  </button>
  </div>
 
+ {/* WhatsApp-Style Quick Filter Chips */}
+ <div className="flex items-center gap-1.5 overflow-x-auto no-scrollbar">
+ {[
+ { id: 'all', label: 'All' },
+ { id: 'unread', label: 'Unread' },
+ { id: 'buying', label: 'Buying' },
+ { id: 'selling', label: 'Selling' },
+ ].map((chip) => {
+ const active = inboxFilter === chip.id;
+ return (
+ <button
+ key={chip.id}
+ type="button"
+ onClick={() => setInboxFilter(chip.id)}
+ className={`px-2.5 py-1 rounded-full text-[11px] font-bold border transition whitespace-nowrap shrink-0 cursor-pointer ${
+ active
+ ? 'bg-brand-50 text-brand-700 border-brand-200'
+ : 'bg-white text-slate-600 border-slate-200 hover:bg-slate-50'
+ }`}
+ >
+ {chip.label}
+ </button>
+ );
+ })}
+ </div>
+ </div>
+
  {/* Conversations Scroll Area */}
- <div className="flex-1 overflow-y-auto divide-y divide-slate-100">
+ <div className="flex-1 overflow-y-auto overscroll-contain divide-y divide-slate-100">
  {loadingConvs ? (
- <div className="p-6 text-center text-xs text-slate-400">Loading inbox...</div>
+ <div className="p-4 space-y-3">
+ {[0, 1, 2, 3].map((idx) => (
+ <div key={idx} className="flex items-center gap-3 p-2">
+ <div className="w-11 h-11 rounded-full obuy-shimmer shrink-0" />
+ <div className="flex-1 space-y-2">
+ <div className="h-3 w-28 rounded obuy-shimmer" />
+ <div className="h-2.5 w-44 rounded obuy-shimmer" />
+ </div>
+ </div>
+ ))}
+ </div>
  ) : displayedConversations.length === 0 ? (
  <div className="p-8 text-center text-xs text-slate-400 space-y-2">
  <MessageSquare className="w-8 h-8 text-slate-300 mx-auto" />
  <p className="font-semibold text-slate-600">
- {inboxTab === 'requests' ? 'No pending requests' : 'No conversations yet'}
+ {inboxSearch || inboxFilter !== 'all'
+ ? 'No matching chats'
+ : inboxTab === 'requests'
+ ? 'No pending requests'
+ : 'No conversations yet'}
  </p>
  <p className="text-[11px]">
- {inboxTab === 'requests'
+ {inboxSearch || inboxFilter !== 'all'
+ ? 'Try a different search term or switch back to All.'
+ : inboxTab === 'requests'
  ? 'Unaccepted message requests from new buyers will appear here.'
  : 'Find an item or service to start chatting!'}
  </p>
@@ -1166,7 +2381,17 @@ export default function ChatPage() {
  ) : (
  displayedConversations.map((conv) => {
  const partner = getOtherParticipant(conv);
+ const partnerId = (partner?._id || partner?.id)?.toString();
+ const partnerOnline = Boolean(
+ (partnerId && presenceMap[partnerId]?.isOnline) || conv.partnerPresence?.isOnline
+ );
  const isSelected = conv._id === activeConvId;
+ const hasUnread = (conv.unreadCount || 0) > 0 || Boolean(conv.isMarkedUnread);
+ const draftText = drafts[conv._id];
+ const preview = getMessagePreview(conv.lastMessage);
+ const lastTickStatus = conv.lastMessage
+ ? getMessageTickStatus(conv.lastMessage, currentUserId, partnerId)
+ : null;
 
  return (
  <button
@@ -1201,12 +2426,16 @@ export default function ChatPage() {
  setActiveConvId(conv._id);
  requestNotificationPermission();
  }}
- className={`w-full p-4 flex items-start gap-3 text-left transition cursor-pointer select-none ${
- isSelected ? 'bg-brand-50/70 border-l-4 border-brand-400' : 'hover:bg-slate-50 active:bg-slate-100'
+ className={`w-full px-3.5 py-3 flex items-center gap-3 text-left transition cursor-pointer select-none ${
+ isSelected
+ ? 'bg-brand-50/75 border-l-4 border-brand-500'
+ : 'hover:bg-slate-50 active:bg-slate-100 border-l-4 border-transparent'
  }`}
  style={{ WebkitTouchCallout: 'none' }}
  >
- <div className="w-10 h-10 rounded-2xl bg-slate-100 text-slate-700 font-bold text-xs flex items-center justify-center shrink-0 border border-slate-200 overflow-hidden">
+ {/* Partner Avatar + Live Online Presence Dot */}
+ <div className="relative shrink-0">
+ <div className="w-11 h-11 rounded-full bg-slate-100 text-slate-700 font-bold text-sm flex items-center justify-center border border-slate-200 overflow-hidden">
  {partner?.avatar ? (
  <img
  src={resolveMediaUrl(partner.avatar)}
@@ -1217,36 +2446,75 @@ export default function ChatPage() {
  partner?.name?.charAt(0).toUpperCase() || 'U'
  )}
  </div>
+ {partnerOnline && (
+ <span
+ className="absolute bottom-0 right-0 w-3 h-3 rounded-full bg-emerald-500 border-2 border-white"
+ title="Online now"
+ />
+ )}
+ </div>
 
  <div className="flex-1 min-w-0">
  <div className="flex items-center justify-between gap-2">
- <p className="text-xs font-bold text-slate-900 truncate">{partner?.name}</p>
- <span className={`text-[10px] shrink-0 ${conv.unreadCount > 0 ? 'text-emerald-600 font-bold' : 'text-slate-400'}`}>
- {conv.lastMessageAt
- ? new Date(conv.lastMessageAt).toLocaleDateString([], {
- month: 'numeric',
- day: 'numeric',
- })
- : ''}
+ <p className={`text-xs truncate ${hasUnread ? 'font-black text-slate-900' : 'font-bold text-slate-900'}`}>
+ {partner?.name || 'oBuy Member'}
+ </p>
+ <div className="flex items-center gap-1 shrink-0">
+ {conv.isPinned && (
+ <Pin className="w-3 h-3 text-brand-500 shrink-0" title="Pinned" />
+ )}
+ <span
+ className={`text-[10px] tabular-nums ${
+ hasUnread ? 'text-brand-600 font-bold' : 'text-slate-400 font-medium'
+ }`}
+ >
+ {formatInboxTime(conv.lastMessageAt)}
  </span>
  </div>
+ </div>
 
- <p className="text-[11px] font-semibold text-slate-700 truncate mt-0.5">
+ <p className="text-[11px] font-semibold text-slate-600 truncate mt-0.5">
  {conv.listing?.title || 'Listing'}
  </p>
 
- <div className="flex items-center justify-between mt-1 gap-2">
- <p className={`text-[11px] truncate flex-1 ${conv.unreadCount > 0 ? 'text-slate-900 font-semibold' : 'text-slate-500'}`}>
- {conv.lastMessage?.content || 'Started conversation'}
+ <div className="flex items-center justify-between mt-0.5 gap-2">
+ <div className="flex items-center gap-1 min-w-0 flex-1">
+ {draftText ? (
+ <p className="text-[11px] truncate">
+ <span className="font-bold text-brand-600">Draft: </span>
+ <span className="text-slate-600">{draftText}</span>
  </p>
+ ) : (
+ <>
+ {lastTickStatus && <MessageTicks status={lastTickStatus} />}
+ {preview.type === 'voice' && <Mic className="w-3 h-3 text-brand-500 shrink-0" />}
+ {preview.type === 'offer' && <Tag className="w-3 h-3 text-amber-600 shrink-0" />}
+ {preview.type === 'meetup' && <MapPin className="w-3 h-3 text-blue-500 shrink-0" />}
+ <p
+ className={`text-[11px] truncate ${
+ preview.type === 'deleted'
+ ? 'italic text-slate-400'
+ : hasUnread
+ ? 'text-slate-900 font-semibold'
+ : 'text-slate-500'
+ }`}
+ >
+ {preview.label}
+ </p>
+ </>
+ )}
+ </div>
+
  {conv.status === 'pending' ? (
  <span className="text-[10px] font-bold text-amber-700 bg-amber-50 px-2 py-0.5 rounded-full border border-amber-200 shrink-0">
  Request
  </span>
  ) : conv.unreadCount > 0 ? (
- <span className="min-w-[18px] h-[18px] px-1 rounded-full bg-emerald-600 text-white text-[10px] font-black flex items-center justify-center shrink-0">
+ <span className="min-w-[18px] h-[18px] px-1.5 rounded-full bg-brand-600 text-white text-[10px] font-black flex items-center justify-center shrink-0">
  {conv.unreadCount > 99 ? '99+' : conv.unreadCount}
  </span>
+ ) : conv.isMarkedUnread ? (
+ <span className="w-2.5 h-2.5 rounded-full bg-brand-600 shrink-0" title="Marked unread" />
  ) : null}
  </div>
  </div>
@@ -1257,16 +2525,16 @@ export default function ChatPage() {
  </div>
  </aside>
 
- {/* Right Pane: Active Chat Window */}
+ {/* Right Pane: WhatsApp-Smooth Active Chat Window */}
  <section
- className={`flex-1 flex flex-col bg-slate-50/50 min-w-0 h-full overflow-hidden ${
+ className={`flex-1 flex flex-col bg-slate-50/70 min-w-0 h-full overflow-hidden relative ${
  activeConvId ? 'flex' : 'hidden md:flex'
  }`}
  >
  {activeConversation ? (
  <>
- {/* Pinned Listing Header with Dual Actions & Offer CTA */}
- <div className="p-3 sm:p-4 bg-white border-b border-slate-200 flex items-center justify-between gap-3 shrink-0">
+ {/* Top Partner & Presence Header */}
+ <div className="px-3 py-2.5 sm:px-4 sm:py-3 bg-white border-b border-slate-200 flex items-center justify-between gap-2 shrink-0">
  <div className="flex items-center gap-2.5 min-w-0">
  {/* Mobile Back Button */}
  <button
@@ -1277,53 +2545,73 @@ export default function ChatPage() {
  setSearchParams({}, { replace: true });
  }
  }}
- className="md:hidden p-1.5 -ml-1 text-slate-600 hover:text-slate-900 hover:bg-slate-100 rounded-lg transition"
+ className="md:hidden p-1.5 -ml-1 text-slate-600 hover:text-slate-900 hover:bg-slate-100 rounded-lg transition cursor-pointer"
  title="Back to Inbox"
+ aria-label="Back to Inbox"
  >
  <ChevronLeft className="w-5 h-5" />
  </button>
 
- <div className="w-10 h-10 sm:w-12 sm:h-12 rounded-xl bg-slate-100 border border-slate-200 overflow-hidden shrink-0">
- {activeConversation.listing?.images?.[0]?.url ? (
+ {/* Partner Avatar + Live Presence Dot */}
+ <Link
+ to={otherUserId ? `/profile/${otherUserId}` : '#'}
+ className="relative shrink-0"
+ >
+ <div className="w-10 h-10 rounded-full bg-slate-100 text-slate-700 font-bold text-sm flex items-center justify-center border border-slate-200 overflow-hidden">
+ {otherUser?.avatar ? (
  <img
- src={resolveMediaUrl(activeConversation.listing.images[0].url)}
- alt=""
+ src={resolveMediaUrl(otherUser.avatar)}
+ alt={otherUser?.name}
  className="w-full h-full object-cover"
  />
  ) : (
- <div className="w-full h-full flex items-center justify-center text-slate-400 text-xs">
- Item
- </div>
+ otherUser?.name?.charAt(0).toUpperCase() || 'U'
  )}
  </div>
+ {activePartnerPresence.isOnline && (
+ <span className="absolute bottom-0 right-0 w-2.5 h-2.5 rounded-full bg-emerald-500 border-2 border-white" />
+ )}
+ </Link>
 
  <div className="min-w-0">
- <div className="flex items-center gap-2">
+ <div className="flex items-center gap-1.5">
  <Link
  to={otherUserId ? `/profile/${otherUserId}` : '#'}
- className="text-xs sm:text-sm font-bold text-slate-900 truncate hover:underline transition"
+ className="text-xs sm:text-sm font-black text-slate-900 truncate hover:underline transition"
  >
  {otherUser?.name || 'Member'}
  </Link>
- </div>
- <p className="text-xs text-slate-500 truncate">
- {activeConversation.listing?.title} •{' '}
- <span className="font-extrabold text-slate-900">
- {formatPrice(
- activeConversation.listing?.price,
- activeConversation.listing?.priceType
+ {otherUser?.isVerified && (
+ <CheckCircle2 className="w-3.5 h-3.5 text-emerald-500 shrink-0" title="Verified member" />
  )}
+ </div>
+ <p className="text-[11px] truncate leading-tight mt-0.5">
+ {partnerRecording ? (
+ <span className="font-bold text-brand-600">recording audio...</span>
+ ) : partnerTyping ? (
+ <span className="font-bold text-emerald-600">typing...</span>
+ ) : activePartnerPresence.isOnline ? (
+ <span className="font-semibold text-emerald-600">Online</span>
+ ) : activePartnerPresence.lastSeenAt ? (
+ <span className="text-slate-400 font-medium">
+ {formatLastSeen(activePartnerPresence.lastSeenAt)}
  </span>
+ ) : (
+ <span className="text-slate-500 truncate">
+ {activeConversation.listing?.title}
+ </span>
+ )}
  </p>
  </div>
  </div>
 
- <div className="flex items-center gap-2 shrink-0">
- {/* Make Offer Button for Buyer */}
+ <div className="flex items-center gap-1.5 shrink-0">
+ {/* Make Offer CTA */}
  {canMakeOffer && (
  <button
+ type="button"
  onClick={() => setMakeOfferModalOpen(true)}
- className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-xl text-xs font-bold bg-slate-100 hover:bg-slate-200 text-slate-800 border border-slate-200 transition cursor-pointer"
+ className="inline-flex items-center gap-1 px-2.5 py-1.5 rounded-xl text-xs font-bold bg-slate-100 hover:bg-slate-200 text-slate-800 border border-slate-200 transition cursor-pointer"
  >
  <Tag className="w-3.5 h-3.5 text-slate-600" />
  <span className="hidden sm:inline">Make Offer</span>
@@ -1331,22 +2619,33 @@ export default function ChatPage() {
  </button>
  )}
 
- {!isOtherUserBlocked && (
- <Link
- to={`/listing/${activeConversation.listing?._id}`}
- className="hidden sm:inline-flex items-center gap-1 px-3 py-1.5 rounded-xl text-xs font-medium border border-slate-200 text-slate-700 hover:bg-slate-50"
+ {/* In-Chat Search Toggle */}
+ <button
+ type="button"
+ onClick={() => {
+ setInChatSearchOpen((v) => !v);
+ setInChatSearchQuery('');
+ setInChatMatchIdx(0);
+ }}
+ aria-label="Search in conversation"
+ title="Search in conversation"
+ className={`p-1.5 rounded-xl transition cursor-pointer ${
+ inChatSearchOpen
+ ? 'bg-brand-50 text-brand-700 border border-brand-200'
+ : 'text-slate-500 hover:text-slate-800 hover:bg-slate-100'
+ }`}
  >
- <span>View Listing</span>
- <ExternalLink className="w-3 h-3" />
- </Link>
- )}
+ <Search className="w-4 h-4" />
+ </button>
 
  {/* Options Menu */}
  <div className="relative">
  <button
+ type="button"
  onClick={() => setMoreMenuOpen(!moreMenuOpen)}
- className="p-1.5 rounded-xl text-slate-400 hover:text-slate-700 hover:bg-slate-100 transition"
+ className="p-1.5 rounded-xl text-slate-500 hover:text-slate-800 hover:bg-slate-100 transition cursor-pointer"
  title="More Options"
+ aria-label="More Options"
  >
  <MoreVertical className="w-4 h-4" />
  </button>
@@ -1357,7 +2656,7 @@ export default function ChatPage() {
  className="fixed inset-0 z-40"
  onClick={() => setMoreMenuOpen(false)}
  />
- <div className="absolute right-0 mt-2 w-48 bg-white rounded-2xl border border-slate-100 py-1.5 z-50 animate-in fade-in">
+ <div className="absolute right-0 mt-2 w-52 bg-white rounded-2xl border border-slate-200 py-1.5 z-50">
  <Link
  to={`/listing/${activeConversation.listing?._id}`}
  onClick={() => setMoreMenuOpen(false)}
@@ -1378,21 +2677,44 @@ export default function ChatPage() {
  </Link>
  )}
 
+ <button
+ type="button"
+ onClick={() => {
+ setMoreMenuOpen(false);
+ handleTogglePinChat(activeConversation);
+ }}
+ className="w-full flex items-center gap-2 px-4 py-2 text-xs text-slate-700 hover:bg-slate-50 font-medium cursor-pointer"
+ >
+ {activeConversation.isPinned ? (
+ <>
+ <PinOff className="w-3.5 h-3.5 text-slate-400" />
+ Unpin Chat
+ </>
+ ) : (
+ <>
+ <Pin className="w-3.5 h-3.5 text-brand-500" />
+ Pin Chat
+ </>
+ )}
+ </button>
+
  {!isOtherUserBlocked ? (
  <button
+ type="button"
  onClick={promptBlockUser}
- className="w-full flex items-center gap-2 px-4 py-2 text-xs text-rose-600 hover:bg-rose-50 font-semibold"
+ className="w-full flex items-center gap-2 px-4 py-2 text-xs text-rose-600 hover:bg-rose-50 font-semibold cursor-pointer"
  >
  <Ban className="w-3.5 h-3.5 text-rose-500" />
  Block User
  </button>
  ) : (
  <button
+ type="button"
  onClick={() => {
  setMoreMenuOpen(false);
  handleUnblockUser();
  }}
- className="w-full flex items-center gap-2 px-4 py-2 text-xs text-slate-700 hover:bg-slate-50 font-semibold"
+ className="w-full flex items-center gap-2 px-4 py-2 text-xs text-slate-700 hover:bg-slate-50 font-semibold cursor-pointer"
  >
  <UserX className="w-3.5 h-3.5 text-brand-500" />
  Unblock User
@@ -1414,77 +2736,476 @@ export default function ChatPage() {
  </div>
  </div>
 
- {/* Safety notice banner */}
- <div className="bg-emerald-50 px-4 py-2 border-b border-emerald-200/80 flex items-center justify-between text-[11px] text-emerald-900 shrink-0 flex-wrap gap-2">
- <div className="flex items-center gap-2">
- <ShieldCheck className="w-4 h-4 text-emerald-700 shrink-0" />
- <span>
- <strong>Safety Rule:</strong> Inspect item in person at a busy public spot before making payment.
- </span>
+ {/* Compact Sticky Listing Context Strip + Safety Tools */}
+ <div className="px-3 sm:px-4 py-2 bg-emerald-50/85 border-b border-emerald-200/80 shrink-0 space-y-1.5">
+ <div className="flex items-center justify-between gap-2">
+ <Link
+ to={`/listing/${activeConversation.listing?._id}`}
+ className="flex items-center gap-2 min-w-0 group"
+ >
+ <div className="w-7 h-7 rounded-lg bg-white border border-emerald-200 overflow-hidden shrink-0">
+ {activeConversation.listing?.images?.[0]?.url ? (
+ <img
+ src={resolveMediaUrl(activeConversation.listing.images[0].url)}
+ alt=""
+ className="w-full h-full object-cover"
+ />
+ ) : (
+ <div className="w-full h-full flex items-center justify-center text-[9px] text-slate-400">
+ Item
  </div>
- <div className="flex items-center gap-3">
+ )}
+ </div>
+ <div className="min-w-0">
+ <p className="text-[11px] font-bold text-slate-900 truncate group-hover:underline">
+ {activeConversation.listing?.title || 'Listing'}
+ </p>
+ <p className="text-[10px] font-extrabold text-emerald-800">
+ {formatPrice(
+ activeConversation.listing?.price,
+ activeConversation.listing?.priceType
+ )}
+ </p>
+ </div>
+ </Link>
+
+ <div className="flex items-center gap-1.5 shrink-0">
  <button
  type="button"
  onClick={() => setAiSafetyModalOpen(true)}
- className="font-bold text-slate-900 bg-white border border-emerald-200/90 hover:border-emerald-400 px-2 py-0.5 rounded-full flex items-center gap-1 cursor-pointer transition"
+ className="text-[10px] sm:text-[11px] font-bold text-slate-900 bg-white border border-emerald-200/90 hover:border-emerald-400 px-2 py-1 rounded-full flex items-center gap-1 cursor-pointer transition"
  >
- <Sparkles className="w-3.5 h-3.5 text-emerald-600" />
- <span>AI Inspection Tips</span>
+ <Sparkles className="w-3 h-3 text-emerald-600 shrink-0" />
+ <span>AI Tips</span>
  </button>
  <button
  type="button"
  onClick={() => setMeetupModalOpen(true)}
- className="font-bold text-emerald-800 hover:underline flex items-center gap-1 cursor-pointer"
+ className="text-[10px] sm:text-[11px] font-bold text-emerald-900 bg-white/80 border border-emerald-200/90 hover:border-emerald-400 px-2 py-1 rounded-full flex items-center gap-1 cursor-pointer transition"
  >
- <MapPin className="w-3.5 h-3.5 text-emerald-600" />
- <span>Pick Safe Spot</span>
+ <MapPin className="w-3 h-3 text-blue-500 shrink-0" />
+ <span>Safe Spot</span>
+ </button>
+ <button
+ type="button"
+ onClick={() => setSafetyExpanded((v) => !v)}
+ aria-label="Toggle safety rule details"
+ className="p-1 rounded-full text-emerald-700 hover:bg-emerald-100 cursor-pointer transition"
+ title="Safety rule"
+ >
+ <ShieldCheck className="w-3.5 h-3.5" />
  </button>
  </div>
  </div>
 
+ {safetyExpanded && (
+ <p className="text-[11px] text-emerald-900 leading-snug pt-1 border-t border-emerald-200/70">
+ <strong>Safety Rule:</strong> Inspect the item in person at a busy public spot before paying. Never wire advance transport or commitment fees.
+ </p>
+ )}
+ </div>
+
+ {/* In-Chat Search Bar (WhatsApp-style jump-to-match) */}
+ {inChatSearchOpen && (
+ <div className="px-3 sm:px-4 py-2 bg-white border-b border-slate-200 flex items-center gap-2 shrink-0">
+ <Search className="w-3.5 h-3.5 text-slate-400 shrink-0" />
+ <input
+ type="text"
+ value={inChatSearchQuery}
+ onChange={(e) => {
+ setInChatSearchQuery(e.target.value);
+ setInChatMatchIdx(0);
+ }}
+ placeholder="Search messages in this chat..."
+ className="flex-1 min-w-0 bg-transparent text-xs text-slate-800 placeholder:text-slate-400 focus:outline-none"
+ />
+ {inChatSearchQuery.trim() && (
+ <span className="text-[11px] font-bold text-slate-500 tabular-nums shrink-0">
+ {inChatMatches.length > 0 ? `${inChatMatchIdx + 1}/${inChatMatches.length}` : '0'}
+ </span>
+ )}
+ <button
+ type="button"
+ onClick={() => navigateInChatMatch('prev')}
+ disabled={inChatMatches.length === 0}
+ aria-label="Previous match"
+ className="p-1 rounded-lg text-slate-500 hover:bg-slate-100 disabled:opacity-30 cursor-pointer"
+ >
+ <ChevronUp className="w-4 h-4" />
+ </button>
+ <button
+ type="button"
+ onClick={() => navigateInChatMatch('next')}
+ disabled={inChatMatches.length === 0}
+ aria-label="Next match"
+ className="p-1 rounded-lg text-slate-500 hover:bg-slate-100 disabled:opacity-30 cursor-pointer"
+ >
+ <ChevronDown className="w-4 h-4" />
+ </button>
+ <button
+ type="button"
+ onClick={() => {
+ setInChatSearchOpen(false);
+ setInChatSearchQuery('');
+ }}
+ aria-label="Close chat search"
+ className="p-1 rounded-lg text-slate-400 hover:text-slate-700 hover:bg-slate-100 cursor-pointer"
+ >
+ <X className="w-4 h-4" />
+ </button>
+ </div>
+ )}
+
  {/* TikTok-style Request Status Alert */}
  {isPending && amIInitiator && (
- <div className="bg-slate-100 border-b border-slate-200 px-4 py-2 text-xs text-slate-800 flex items-center justify-between gap-3 shrink-0">
- <div className="flex items-center gap-2">
- <span className="w-2 h-2 rounded-full bg-slate-600 animate-pulse" />
+ <div className="bg-slate-100 border-b border-slate-200 px-4 py-1.5 text-[11px] text-slate-700 flex items-center gap-2 shrink-0">
+ <span className="w-2 h-2 rounded-full bg-brand-500 animate-pulse shrink-0" />
  <span>
  Message request pending acceptance ({senderMessageCount}/5 sent).
  </span>
  </div>
- </div>
  )}
 
- {/* Messages Flow */}
+ {/* Messages Flow (Date Dividers + Unread Divider + Grouped Bubbles + Swipe-to-Reply + Reactions) */}
  <div
  ref={messagesContainerRef}
- className="flex-1 p-4 overflow-y-auto overscroll-contain space-y-3 min-h-0"
+ onScroll={handleMessagesScroll}
+ className="flex-1 px-3 sm:px-4 py-3 overflow-y-auto overscroll-contain min-h-0 relative"
  >
  {loadingMessages ? (
- <div className="text-center py-10 text-xs text-slate-400">Loading conversation...</div>
+ <div className="space-y-3 py-4">
+ {[0, 1, 2, 3].map((idx) => (
+ <div key={idx} className={`flex ${idx % 2 === 0 ? 'justify-start' : 'justify-end'}`}>
+ <div className="h-10 w-48 sm:w-64 rounded-2xl obuy-shimmer" />
+ </div>
+ ))}
+ </div>
  ) : messages.length === 0 ? (
- <div className="text-center py-12 text-slate-400 space-y-2">
- <MessageSquare className="w-8 h-8 mx-auto text-slate-300" />
- <p className="text-xs">
- No messages yet. Send a greeting or propose a price offer to start!
+ <div className="h-full flex flex-col items-center justify-center text-center py-8 px-4 space-y-4">
+ <div className="w-12 h-12 rounded-2xl bg-brand-50 border border-brand-200/80 text-brand-600 flex items-center justify-center">
+ <MessageSquare className="w-6 h-6" />
+ </div>
+ <div className="space-y-1 max-w-xs">
+ <p className="text-xs font-bold text-slate-800">
+ Start chatting with {otherUser?.name || 'seller'}
  </p>
+ <p className="text-[11px] text-slate-500">
+ Tap a quick starter below or write your own message.
+ </p>
+ </div>
+ {!isOtherUserBlocked && !isSenderLimitReached && !(isPending && amIReceiver) && (
+ <div className="flex flex-wrap items-center justify-center gap-1.5 max-w-sm">
+ {getQuickStarters({
+ isListingSeller,
+ listingMode: activeConversation?.listing?.mode,
+ }).map((starter) => (
+ <button
+ key={starter}
+ type="button"
+ onClick={() => dispatchTextMessage(starter)}
+ className="px-3 py-1.5 rounded-full bg-white hover:bg-brand-50 border border-slate-200 hover:border-brand-200 text-slate-700 hover:text-brand-800 text-[11px] font-semibold transition cursor-pointer"
+ >
+ {starter}
+ </button>
+ ))}
+ </div>
+ )}
  </div>
  ) : (
  messages.map((msg, i) => {
  const senderId = (msg.sender?._id || msg.sender?.id || msg.sender)?.toString();
  const isMe = Boolean(currentUserId && senderId && senderId === currentUserId);
+ const prevMsg = i > 0 ? messages[i - 1] : null;
+ const nextMsg = i < messages.length - 1 ? messages[i + 1] : null;
+ const prevSenderId = (prevMsg?.sender?._id || prevMsg?.sender?.id || prevMsg?.sender)?.toString();
+ const nextSenderId = (nextMsg?.sender?._id || nextMsg?.sender?.id || nextMsg?.sender)?.toString();
 
- // 1. Render System Message
+ const showDateSeparator =
+ !prevMsg || !isSameCalendarDay(prevMsg.createdAt, msg.createdAt);
+ const showUnreadDivider =
+ unreadDividerMsgId && String(msg._id) === String(unreadDividerMsgId);
+
+ const closeInTimePrev =
+ prevMsg &&
+ prevMsg.messageType !== 'system' &&
+ prevSenderId === senderId &&
+ !showDateSeparator &&
+ Math.abs(new Date(msg.createdAt || 0) - new Date(prevMsg.createdAt || 0)) < 3 * 60 * 1000;
+ const closeInTimeNext =
+ nextMsg &&
+ nextMsg.messageType !== 'system' &&
+ nextSenderId === senderId &&
+ isSameCalendarDay(msg.createdAt, nextMsg.createdAt) &&
+ Math.abs(new Date(nextMsg.createdAt || 0) - new Date(msg.createdAt || 0)) < 3 * 60 * 1000;
+
+ const bubbleRadiusClass = isMe
+ ? closeInTimePrev && closeInTimeNext
+ ? 'rounded-2xl rounded-tr-md rounded-br-md'
+ : closeInTimePrev
+ ? 'rounded-2xl rounded-tr-md rounded-br-sm'
+ : closeInTimeNext
+ ? 'rounded-2xl rounded-br-md'
+ : 'rounded-2xl rounded-br-sm'
+ : closeInTimePrev && closeInTimeNext
+ ? 'rounded-2xl rounded-tl-md rounded-bl-md'
+ : closeInTimePrev
+ ? 'rounded-2xl rounded-tl-md rounded-bl-sm'
+ : closeInTimeNext
+ ? 'rounded-2xl rounded-bl-md'
+ : 'rounded-2xl rounded-bl-sm';
+
+ const tickStatus = getMessageTickStatus(msg, currentUserId, otherUserId);
+ const timeLabel = formatBubbleTime(msg.createdAt);
+ const groupedReactions = groupReactions(msg.reactions, currentUserId);
+ const isHighlighted = highlightedMsgId && String(msg._id) === String(highlightedMsgId);
+ const isSwipingThis = swipingMsgId === msg._id;
+
+ const setMsgRef = (el) => {
+ if (el && msg._id) {
+ messageRefsMap.current.set(String(msg._id), el);
+ }
+ };
+
+ // Reusable quoted reply snippet block
+ const renderReplyQuote = () => {
+ if (!msg.replyTo?.content) return null;
+ const quotedName =
+ msg.replyTo.senderId && String(msg.replyTo.senderId) === currentUserId
+ ? 'You'
+ : msg.replyTo.senderName || otherUser?.name || 'Member';
+ return (
+ <button
+ type="button"
+ onClick={(e) => {
+ e.stopPropagation();
+ if (msg.replyTo.messageId) jumpToMessage(msg.replyTo.messageId);
+ }}
+ className={`w-full text-left mb-1.5 px-2.5 py-1.5 rounded-xl border-l-[3px] transition cursor-pointer ${
+ isMe
+ ? 'bg-white/75 border-brand-500 hover:bg-white'
+ : 'bg-slate-50 border-brand-400 hover:bg-slate-100'
+ }`}
+ >
+ <span className="block text-[10px] font-extrabold text-brand-700 truncate">
+ {quotedName}
+ </span>
+ <span className="block text-[11px] text-slate-600 truncate">
+ {msg.replyTo.content}
+ </span>
+ </button>
+ );
+ };
+
+ // Reusable quick-reaction pills below a bubble
+ const renderReactionsBar = () => {
+ if (groupedReactions.length === 0 || msg.deletedForEveryone) return null;
+ return (
+ <div className={`flex flex-wrap items-center gap-1 mt-1 ${isMe ? 'justify-end' : 'justify-start'}`}>
+ {groupedReactions.map((r) => (
+ <button
+ key={r.emoji}
+ type="button"
+ onClick={() => handleToggleReaction(msg, r.emoji)}
+ className={`inline-flex items-center gap-1 px-1.5 py-0.5 rounded-full text-[11px] border transition cursor-pointer active:scale-95 ${
+ r.reactedByMe
+ ? 'bg-brand-50 border-brand-300 text-brand-900 font-bold'
+ : 'bg-white border-slate-200 text-slate-700 hover:bg-slate-50'
+ }`}
+ >
+ <span>{r.emoji}</span>
+ {r.count > 1 && <span className="text-[10px] font-bold">{r.count}</span>}
+ </button>
+ ))}
+ </div>
+ );
+ };
+
+ // Desktop hover actions pill (Reply, React, More)
+ const renderHoverActions = () => {
+ if (msg.messageType === 'system' || msg.deletedForEveryone || msg._optimisticStatus) return null;
+ return (
+ <div
+ className={`hidden sm:flex items-center gap-0.5 opacity-0 group-hover/msg:opacity-100 focus-within:opacity-100 transition-opacity shrink-0 ${
+ isMe ? 'order-first mr-1' : 'order-last ml-1'
+ }`}
+ >
+ <button
+ type="button"
+ onClick={() => handleStartReply(msg)}
+ title="Reply"
+ aria-label="Reply to message"
+ className="p-1.5 rounded-full text-slate-400 hover:text-brand-600 hover:bg-white border border-transparent hover:border-slate-200 transition cursor-pointer"
+ >
+ <Reply className="w-3.5 h-3.5" />
+ </button>
+ <button
+ type="button"
+ onClick={() => setActiveMessageAction(msg)}
+ title="React or more actions"
+ aria-label="React or message actions"
+ className="p-1.5 rounded-full text-slate-400 hover:text-brand-600 hover:bg-white border border-transparent hover:border-slate-200 transition cursor-pointer"
+ >
+ <Smile className="w-3.5 h-3.5" />
+ </button>
+ </div>
+ );
+ };
+
+ // 1. System Message
  if (msg.messageType === 'system') {
  return (
- <div key={msg._id || i} className="flex justify-center my-2">
+ <React.Fragment key={msg._id || i}>
+ {showDateSeparator && (
+ <div className="flex justify-center my-3">
+ <span className="text-[10px] font-bold text-slate-500 bg-white border border-slate-200/90 px-3 py-0.5 rounded-full">
+ {formatDateSeparator(msg.createdAt)}
+ </span>
+ </div>
+ )}
+ <div ref={setMsgRef} className="flex justify-center my-2.5">
  <span className="text-[11px] font-semibold text-slate-500 bg-slate-100/90 border border-slate-200 px-3.5 py-1 rounded-full">
  {msg.content}
  </span>
  </div>
+ </React.Fragment>
  );
  }
 
- // 2. Render Interactive In-Chat Offer / Counter-Offer Message Card (clean high-contrast design)
+ // Deleted for Everyone Tombstone Bubble (supports long-press / right-click / hover "Delete for Me")
+ if (msg.deletedForEveryone) {
+ return (
+ <React.Fragment key={msg._id || i}>
+ {showDateSeparator && (
+ <div className="flex justify-center my-3">
+ <span className="text-[10px] font-bold text-slate-500 bg-white border border-slate-200/90 px-3 py-0.5 rounded-full">
+ {formatDateSeparator(msg.createdAt)}
+ </span>
+ </div>
+ )}
+ <div
+ ref={setMsgRef}
+ onTouchStart={(e) => handleBubbleTouchStart(e, msg)}
+ onTouchMove={(e) => handleBubbleTouchMove(e, msg)}
+ onTouchEnd={() => handleBubbleTouchEnd(msg)}
+ onTouchCancel={() => handleBubbleTouchEnd(msg)}
+ onContextMenu={(e) => {
+ e.preventDefault();
+ setActiveMessageAction(msg);
+ }}
+ className={`group/msg flex flex-col ${isMe ? 'items-end' : 'items-start'} ${
+ closeInTimePrev ? 'mt-1' : 'mt-3'
+ }`}
+ >
+ <div className={`flex items-center gap-1 ${isMe ? 'justify-end' : 'justify-start'}`}>
+ <button
+ type="button"
+ onClick={() => setActiveMessageAction(msg)}
+ title="Delete for me"
+ aria-label="Remove deleted message"
+ className={`hidden sm:flex p-1.5 rounded-full text-slate-400 hover:text-rose-600 hover:bg-white border border-transparent hover:border-slate-200 opacity-0 group-hover/msg:opacity-100 focus:opacity-100 transition cursor-pointer ${
+ isMe ? 'order-first' : 'order-last'
+ }`}
+ >
+ <Trash2 className="w-3.5 h-3.5" />
+ </button>
+ <div
+ className={`inline-flex items-center gap-1.5 px-3 py-1.5 text-[11px] italic text-slate-400 border select-none ${bubbleRadiusClass} ${
+ isMe ? 'bg-brand-50/40 border-brand-200/60' : 'bg-white/80 border-slate-200'
+ }`}
+ >
+ <Ban className="w-3 h-3 shrink-0" />
+ <span>This message was deleted</span>
+ <span className="text-[10px] not-italic text-slate-400 ml-1">{timeLabel}</span>
+ </div>
+ </div>
+ </div>
+ </React.Fragment>
+ );
+ }
+
+ // Shared outer wrapper for Offer, Meetup, Voice, and Text bubbles
+ const renderBubbleWrapper = (innerContent) => (
+ <React.Fragment key={msg._id || i}>
+ {showDateSeparator && (
+ <div className="flex justify-center my-3">
+ <span className="text-[10px] font-bold text-slate-500 bg-white border border-slate-200/90 px-3 py-0.5 rounded-full">
+ {formatDateSeparator(msg.createdAt)}
+ </span>
+ </div>
+ )}
+
+ {showUnreadDivider && (
+ <div className="flex items-center gap-3 my-3">
+ <div className="flex-1 h-px bg-brand-200/90" />
+ <span className="text-[10px] font-extrabold uppercase tracking-wider text-brand-700 bg-brand-50 border border-brand-200 px-3 py-0.5 rounded-full">
+ {unreadDividerCount} Unread {unreadDividerCount === 1 ? 'Message' : 'Messages'}
+ </span>
+ <div className="flex-1 h-px bg-brand-200/90" />
+ </div>
+ )}
+
+ <div
+ ref={setMsgRef}
+ onTouchStart={(e) => handleBubbleTouchStart(e, msg)}
+ onTouchMove={(e) => handleBubbleTouchMove(e, msg)}
+ onTouchEnd={() => handleBubbleTouchEnd(msg)}
+ onTouchCancel={() => handleBubbleTouchEnd(msg)}
+ onContextMenu={(e) => {
+ if (msg._optimisticStatus) return;
+ e.preventDefault();
+ setActiveMessageAction(msg);
+ }}
+ className={`group/msg relative flex flex-col ${isMe ? 'items-end' : 'items-start'} ${
+ closeInTimePrev ? 'mt-1' : 'mt-3'
+ } transition-colors duration-300 rounded-2xl ${
+ isHighlighted ? 'bg-brand-100/70 -mx-2 px-2 py-1' : ''
+ }`}
+ >
+ {/* Swipe-to-Reply Indicator Icon */}
+ {isSwipingThis && swipeOffset > 10 && (
+ <div
+ className="absolute left-1 top-1/2 -translate-y-1/2 w-7 h-7 rounded-full bg-brand-100 text-brand-700 flex items-center justify-center pointer-events-none"
+ style={{ opacity: Math.min(1, swipeOffset / 44) }}
+ >
+ <Reply className="w-3.5 h-3.5" />
+ </div>
+ )}
+
+ <div
+ className={`flex items-center max-w-full ${isMe ? 'justify-end' : 'justify-start'}`}
+ style={
+ isSwipingThis && swipeOffset > 0
+ ? { transform: `translateX(${swipeOffset}px)`, transition: 'none' }
+ : { transform: 'translateX(0px)', transition: 'transform 160ms ease-out' }
+ }
+ >
+ {renderHoverActions()}
+ <div className="max-w-full">{innerContent}</div>
+ </div>
+
+ {renderReactionsBar()}
+
+ {/* Failed Optimistic Retry Action */}
+ {msg._optimisticStatus === 'failed' && (
+ <button
+ type="button"
+ onClick={() =>
+ dispatchTextMessage(msg.content, {
+ retryTempId: msg._id,
+ customReplyTarget: msg._retryReplyTarget,
+ })
+ }
+ className="mt-1 text-[10px] font-bold text-rose-600 hover:underline flex items-center gap-1 cursor-pointer"
+ >
+ <RotateCcw className="w-3 h-3" />
+ <span>Failed to send · Tap to retry</span>
+ </button>
+ )}
+ </div>
+ </React.Fragment>
+ );
+
+ // 2. Interactive Price Offer / Counter-Offer Card
  if (msg.messageType === 'offer') {
  const offerStatus = msg.offer?.status || 'pending';
  const offerVal = Number(msg.offer?.amount) || 0;
@@ -1492,17 +3213,12 @@ export default function ChatPage() {
  const isCounterOffer = Boolean(msg.offer?.isCounter);
  const canRespondToThisOffer = !isMe && offerStatus === 'pending';
 
- return (
+ return renderBubbleWrapper(
  <div
- key={msg._id || i}
- className={`flex flex-col ${isMe ? 'items-end' : 'items-start'}`}
- >
- <div
- className={`w-full max-w-[88%] sm:max-w-[330px] rounded-2xl overflow-hidden border bg-white text-slate-900 ${
- isMe ? 'border-slate-300' : 'border-slate-200'
+ className={`w-[280px] sm:w-[330px] max-w-[88vw] rounded-2xl overflow-hidden border bg-white text-slate-900 ${
+ isMe ? 'border-brand-200/90' : 'border-slate-200'
  }`}
  >
- {/* Subtle Header Bar */}
  <div className="flex items-center justify-between gap-2 px-3.5 py-2.5 bg-slate-50 border-b border-slate-100">
  <span className="text-[11px] font-bold text-slate-700 flex items-center gap-1.5">
  <Tag className="w-3.5 h-3.5 text-slate-500 shrink-0" />
@@ -1524,7 +3240,6 @@ export default function ChatPage() {
  </div>
 
  <div className="p-3.5 space-y-3">
- {/* Offer Amount */}
  <div>
  <span className="text-[10px] block text-slate-500 uppercase tracking-wider font-semibold">
  {isMe
@@ -1551,14 +3266,13 @@ export default function ChatPage() {
  )}
  </div>
 
- {/* AI Negotiation Coach Insight (shown to recipient on pending offers) */}
  {canRespondToThisOffer && (activeConversation?.listing?.price || 0) > 0 && (
- <div className="p-2.5 rounded-xl bg-slate-50 border border-slate-200 text-xs space-y-1">
- <div className="flex items-center gap-1.5 font-bold text-slate-800 text-[11px]">
- <Sparkles className="w-3.5 h-3.5 text-slate-600" />
+ <div className="p-2.5 rounded-xl bg-emerald-50 border border-emerald-200/80 text-xs space-y-1">
+ <div className="flex items-center gap-1.5 font-bold text-emerald-900 text-[11px]">
+ <Sparkles className="w-3.5 h-3.5 text-emerald-600" />
  <span>AI Negotiation Tip</span>
  </div>
- <p className="text-[11px] text-slate-700 leading-snug">
+ <p className="text-[11px] text-emerald-900/90 leading-snug">
  {Math.round(((activeConversation.listing.price - offerVal) / activeConversation.listing.price) * 100) > 0
  ? `This is ${Math.round(((activeConversation.listing.price - offerVal) / activeConversation.listing.price) * 100)}% below the asking price of ₦${activeConversation.listing.price.toLocaleString()}. Suggested counter: ₦${Math.round(activeConversation.listing.price * 0.92).toLocaleString()}.`
  : `This meets or exceeds the asking price. Confirm a safe public meetup spot for physical inspection.`}
@@ -1566,7 +3280,6 @@ export default function ChatPage() {
  </div>
  )}
 
- {/* Action Buttons for ANY Pending Offer Received From the Other User (works for both Initial & Counter-Offers!) */}
  {canRespondToThisOffer && (
  <div className="flex items-center gap-2 pt-1">
  <button
@@ -1601,14 +3314,12 @@ export default function ChatPage() {
  </div>
  )}
 
- {/* Archived Countered Info */}
  {offerStatus === 'countered' && (
  <p className="text-[11px] text-slate-500 border-t border-slate-100 pt-2">
  Superseded by a new counter-offer below.
  </p>
  )}
 
- {/* Accepted Banner & Deal Actions */}
  {offerStatus === 'accepted' && (
  <div className="space-y-2 pt-1 border-t border-slate-100">
  <div className="p-2 rounded-xl bg-emerald-50 border border-emerald-200 text-[11px] font-semibold text-emerald-800 flex items-center gap-1.5">
@@ -1644,35 +3355,26 @@ export default function ChatPage() {
  )}
  </div>
  )}
- </div>
- </div>
 
- <span className="text-[10px] text-slate-400 mt-1 px-1">
- {msg.createdAt
- ? new Date(msg.createdAt).toLocaleTimeString([], {
- hour: '2-digit',
- minute: '2-digit',
- })
- : ''}
- </span>
+ <div className="flex items-center justify-end gap-1 text-[10px] text-slate-400">
+ <span>{timeLabel}</span>
+ {isMe && <MessageTicks status={tickStatus} />}
+ </div>
+ </div>
  </div>
  );
  }
 
- // 3. Render Safe Meetup Proposal Message Card (clean surface, no Google Maps / landmarks / parking tag)
+ // 3. Safe Meetup Proposal Card
  if (msg.messageType === 'meetup_proposal') {
- return (
+ return renderBubbleWrapper(
  <div
- key={msg._id || i}
- className={`flex flex-col ${isMe ? 'items-end' : 'items-start'}`}
- >
- <div
- className={`w-full max-w-[88%] sm:max-w-[320px] rounded-2xl overflow-hidden border bg-white text-slate-900 ${
- isMe ? 'border-slate-300' : 'border-slate-200'
+ className={`w-[270px] sm:w-[320px] max-w-[88vw] rounded-2xl overflow-hidden border bg-white text-slate-900 ${
+ isMe ? 'border-brand-200/90' : 'border-slate-200'
  }`}
  >
  <div className="flex items-center gap-1.5 px-3.5 py-2.5 bg-emerald-50/80 border-b border-emerald-100 text-xs font-bold text-emerald-900">
- <MapPin className="w-3.5 h-3.5 text-emerald-600 shrink-0" />
+ <MapPin className="w-3.5 h-3.5 text-blue-500 shrink-0" />
  <span>Safe Public Exchange Spot</span>
  </div>
 
@@ -1696,42 +3398,49 @@ export default function ChatPage() {
  <p className="text-[11px] text-slate-500 leading-relaxed pt-2 border-t border-slate-100">
  Inspect item in person before making payment. Never wire funds upfront.
  </p>
- </div>
- </div>
 
- <span className="text-[10px] text-slate-400 mt-1 px-1">
- {msg.createdAt
- ? new Date(msg.createdAt).toLocaleTimeString([], {
- hour: '2-digit',
- minute: '2-digit',
- })
- : ''}
- </span>
+ <div className="flex items-center justify-end gap-1 text-[10px] text-slate-400">
+ <span>{timeLabel}</span>
+ {isMe && <MessageTicks status={tickStatus} />}
+ </div>
+ </div>
  </div>
  );
  }
 
- // 4. Render WhatsApp-Style Voice Message Bubble
+ // 4. Phase 3 WhatsApp-Grade Voice Message Bubble (Waveform + 1x/1.5x/2x + Listened + Inline Ticks)
  if (msg.messageType === 'voice' && msg.voice?.url) {
- return (
- <div
- key={msg._id || i}
- className={`flex flex-col ${isMe ? 'items-end' : 'items-start'}`}
- >
- <VoiceMessageBubble voice={msg.voice} isMe={isMe} />
- <span className="text-[10px] text-slate-400 mt-1 px-1">
- {msg.createdAt
- ? new Date(msg.createdAt).toLocaleTimeString([], {
- hour: '2-digit',
- minute: '2-digit',
- })
- : ''}
- </span>
+ const playedList = Array.isArray(msg.voice.playedBy)
+ ? msg.voice.playedBy.map((id) => String(id?._id || id))
+ : [];
+ const isPlayedByMe = Boolean(currentUserId && playedList.includes(currentUserId));
+ const wasListenedByPartner = Boolean(
+ otherUserId ? playedList.includes(otherUserId) : playedList.some((id) => id !== currentUserId)
+ );
+
+ return renderBubbleWrapper(
+ <div className="space-y-1">
+ {msg.replyTo?.content && (
+ <div className={`max-w-[242px] sm:max-w-[272px] ${isMe ? 'ml-auto' : ''}`}>
+ {renderReplyQuote()}
+ </div>
+ )}
+ <VoiceMessageBubble
+ voice={msg.voice}
+ isMe={isMe}
+ timestamp={timeLabel}
+ tickStatus={tickStatus}
+ isSending={msg._optimisticStatus === 'sending'}
+ isPlayed={isPlayedByMe}
+ wasListenedByPartner={wasListenedByPartner}
+ onPlayed={() => handleMarkVoicePlayed(msg)}
+ bubbleRadiusClass={bubbleRadiusClass}
+ />
  </div>
  );
  }
 
- // 5. Standard Text Bubble (preserves multi-paragraph line breaks)
+ // 5. Standard Text Bubble (Inline Timestamp + Ticks + Edited Tag + Reply Quote + Scam Guard)
  const isSuspicious =
  !isMe &&
  msg.content &&
@@ -1739,23 +3448,26 @@ export default function ChatPage() {
  msg.content
  );
 
- return (
+ return renderBubbleWrapper(
+ <div className={`flex flex-col ${isMe ? 'items-end' : 'items-start'}`}>
  <div
- key={msg._id || i}
- className={`flex flex-col ${isMe ? 'items-end' : 'items-start'}`}
- >
- <div
- className={`max-w-[78%] rounded-2xl px-4 py-2.5 text-xs leading-relaxed whitespace-pre-wrap break-words ${
+ className={`max-w-[82vw] sm:max-w-[440px] px-3 py-2 text-[13px] leading-relaxed whitespace-pre-wrap break-words border ${bubbleRadiusClass} ${
  isMe
- ? 'bg-brand-50 text-slate-900 border border-brand-200/90 rounded-br-none'
- : 'bg-white text-slate-800 border border-slate-200 rounded-bl-none'
- }`}
+ ? 'bg-brand-50 text-slate-900 border-brand-200/90'
+ : 'bg-white text-slate-800 border-slate-200'
+ } ${msg._optimisticStatus === 'failed' ? 'opacity-80 border-rose-300' : ''}`}
  >
- {msg.content}
+ {renderReplyQuote()}
+ <span>{msg.content}</span>
+ <span className="inline-flex items-center gap-1 float-right ml-2.5 mt-1 text-[10px] text-slate-400 select-none leading-none">
+ {msg.editedAt && <span className="italic">edited</span>}
+ <span>{timeLabel}</span>
+ {isMe && <MessageTicks status={tickStatus} />}
+ </span>
  </div>
 
  {isSuspicious && (
- <div className="mt-1.5 max-w-[85%] p-2.5 rounded-xl bg-amber-50 border border-amber-200 text-amber-900 text-[11px] flex items-start gap-2">
+ <div className="mt-1.5 max-w-[85vw] sm:max-w-[420px] p-2.5 rounded-xl bg-amber-50 border border-amber-200 text-amber-900 text-[11px] flex items-start gap-2">
  <ShieldAlert className="w-4 h-4 text-amber-600 shrink-0 mt-0.5" />
  <div className="space-y-0.5 leading-snug">
  <span className="font-bold block">Safety Alert: Potential High-Risk Request</span>
@@ -1765,26 +3477,54 @@ export default function ChatPage() {
  </div>
  </div>
  )}
-
- <span className="text-[10px] text-slate-400 mt-1 px-1">
- {msg.createdAt
- ? new Date(msg.createdAt).toLocaleTimeString([], {
- hour: '2-digit',
- minute: '2-digit',
- })
- : ''}
- </span>
  </div>
  );
  })
  )}
- {partnerTyping && (
- <div className="text-[11px] text-slate-400 italic">
- {otherUser?.name || 'Someone'} is typing...
+
+ {/* Live Typing / Recording Indicator Bubble */}
+ {(partnerTyping || partnerRecording) && (
+ <div className="mt-2.5 flex justify-start">
+ <div className="inline-flex items-center gap-2 px-3 py-2 rounded-2xl rounded-bl-sm bg-white border border-slate-200 text-[11px] text-slate-500">
+ {partnerRecording ? (
+ <>
+ <Mic className="w-3.5 h-3.5 text-brand-600 animate-pulse" />
+ <span className="font-semibold text-brand-700">
+ {otherUser?.name || 'Member'} is recording audio...
+ </span>
+ </>
+ ) : (
+ <>
+ <span className="flex items-center gap-1">
+ <span className="w-1.5 h-1.5 rounded-full bg-slate-400 animate-bounce [animation-delay:0ms]" />
+ <span className="w-1.5 h-1.5 rounded-full bg-slate-400 animate-bounce [animation-delay:150ms]" />
+ <span className="w-1.5 h-1.5 rounded-full bg-slate-400 animate-bounce [animation-delay:300ms]" />
+ </span>
+ <span className="text-slate-400 font-medium">typing...</span>
+ </>
+ )}
+ </div>
  </div>
  )}
- <div ref={messagesEndRef} />
+ <div ref={messagesEndRef} className="h-1" />
  </div>
+
+ {/* Floating Scroll-to-Bottom Button with Unread Counter Badge */}
+ {showScrollDown && (
+ <button
+ type="button"
+ onClick={() => scrollToBottom(true)}
+ aria-label="Scroll to latest messages"
+ className="absolute right-4 bottom-24 z-20 w-10 h-10 rounded-full bg-white hover:bg-slate-50 text-slate-700 border border-slate-200 flex items-center justify-center transition cursor-pointer active:scale-95"
+ >
+ <ArrowDown className="w-4 h-4" />
+ {newMessagesBelow > 0 && (
+ <span className="absolute -top-2 -right-1 min-w-[18px] h-[18px] px-1 rounded-full bg-brand-600 text-white text-[10px] font-black flex items-center justify-center">
+ {newMessagesBelow > 99 ? '99+' : newMessagesBelow}
+ </span>
+ )}
+ </button>
+ )}
 
  {/* TikTok Acceptance Action Bar */}
  {isPending && amIReceiver ? (
@@ -1800,18 +3540,20 @@ export default function ChatPage() {
 
  <div className="flex items-center justify-center gap-3">
  <button
+ type="button"
  onClick={handleDeclineRequest}
  disabled={actionLoading}
- className="px-5 py-2.5 rounded-xl border border-slate-200 text-slate-700 text-xs font-bold hover:bg-slate-50 transition flex items-center gap-1.5"
+ className="px-5 py-2.5 rounded-xl border border-slate-200 text-slate-700 text-xs font-bold hover:bg-slate-50 transition flex items-center gap-1.5 cursor-pointer"
  >
  <XCircle className="w-4 h-4 text-slate-400" />
  <span>Decline</span>
  </button>
 
  <button
+ type="button"
  onClick={handleAcceptRequest}
  disabled={actionLoading}
- className="px-6 py-2.5 rounded-xl bg-brand-600 hover:bg-brand-700 text-white text-xs font-bold transition flex items-center gap-1.5"
+ className="px-6 py-2.5 rounded-xl bg-brand-600 hover:bg-brand-700 text-white text-xs font-bold transition flex items-center gap-1.5 cursor-pointer"
  >
  <CheckCircle2 className="w-4 h-4" />
  <span>{actionLoading ? 'Accepting...' : 'Accept Request'}</span>
@@ -1826,7 +3568,7 @@ export default function ChatPage() {
  <button
  type="button"
  onClick={handleUnblockUser}
- className="px-3.5 py-1.5 rounded-xl text-xs font-bold bg-slate-900 text-white hover:bg-slate-800 transition shrink-0 cursor-pointer"
+ className="px-3.5 py-1.5 rounded-xl text-xs font-bold bg-brand-600 text-white hover:bg-brand-700 transition shrink-0 cursor-pointer"
  >
  Unblock
  </button>
@@ -1841,10 +3583,57 @@ export default function ChatPage() {
  </p>
  </div>
  ) : (
- /* Message Input + Quick Actions */
- <div className="p-3 bg-white border-t border-slate-200 space-y-2 shrink-0">
+ /* WhatsApp-Smooth Composer + Reply/Edit Strip + Phase 3 Live-Waveform Voice Bar */
+ <div
+ className="px-3 pt-2 pb-2.5 bg-white border-t border-slate-200 space-y-2 shrink-0"
+ style={{ paddingBottom: 'max(0.625rem, env(safe-area-inset-bottom, 0px))' }}
+ >
+ {/* Reply or Edit Banner */}
+ {(replyTarget || editingMessage) && (
+ <div className="flex items-center justify-between gap-2 px-3 py-2 rounded-xl bg-brand-50/80 border border-brand-200/80 border-l-4 border-l-brand-500">
+ <div className="min-w-0 flex-1">
+ <p className="text-[10px] font-extrabold text-brand-700 flex items-center gap-1">
+ {editingMessage ? (
+ <>
+ <Pencil className="w-3 h-3 shrink-0" />
+ <span>Editing message</span>
+ </>
+ ) : (
+ <>
+ <Reply className="w-3 h-3 shrink-0" />
+ <span>
+ Replying to{' '}
+ {(replyTarget.sender?._id || replyTarget.sender)?.toString() === currentUserId
+ ? 'yourself'
+ : replyTarget.sender?.name || otherUser?.name || 'Member'}
+ </span>
+ </>
+ )}
+ </p>
+ <p className="text-[11px] text-slate-700 truncate mt-0.5">
+ {editingMessage ? editingMessage.content : getMessagePreview(replyTarget).label}
+ </p>
+ </div>
+ <button
+ type="button"
+ onClick={() => {
+ setReplyTarget(null);
+ if (editingMessage) {
+ setEditingMessage(null);
+ setMessageText(drafts[activeConvId] || '');
+ }
+ }}
+ aria-label="Cancel reply or edit"
+ className="p-1 text-slate-400 hover:text-slate-700 rounded-lg cursor-pointer shrink-0"
+ >
+ <X className="w-4 h-4" />
+ </button>
+ </div>
+ )}
+
  {/* Quick Action Chips Bar */}
- <div className="flex items-center gap-2 overflow-x-auto pb-1 text-xs">
+ {!isRecording && !recordedPreview && (
+ <div className="flex items-center gap-2 overflow-x-auto no-scrollbar text-xs">
  {canMakeOffer && (
  <button
  type="button"
@@ -1865,35 +3654,132 @@ export default function ChatPage() {
  <span>Suggest Meetup Spot</span>
  </button>
  </div>
+ )}
 
  {isRecording ? (
- /* WhatsApp-Style Active Voice Recording Bar (Light Theme, Zero Orange/Black) */
- <div className="flex items-center gap-2 bg-rose-50 border border-rose-200 rounded-2xl px-3 py-2">
+ /* Phase 3: Active Voice Recording Bar with Live Waveform + Pause/Resume + Preview + Send */
+ <div className="flex items-center gap-2 bg-rose-50/90 border border-rose-200 rounded-2xl px-2.5 py-2">
  <button
  type="button"
  onClick={cancelVoiceRecording}
- aria-label="Cancel voice recording"
+ aria-label="Discard voice recording"
  className="p-2 text-rose-600 hover:bg-rose-100 rounded-xl transition cursor-pointer shrink-0"
  title="Discard recording"
  >
  <Trash2 className="w-4 h-4" />
  </button>
 
- <div className="flex-1 flex items-center gap-2 min-w-0">
- <span className="w-2.5 h-2.5 rounded-full bg-rose-600 animate-pulse shrink-0" />
- <span className="text-xs font-black text-rose-800 tabular-nums">
- {Math.floor(recordingSeconds / 60)}:{String(recordingSeconds % 60).padStart(2, '0')}
- </span>
- <span className="text-[11px] text-rose-700/80 font-medium truncate">
- Recording voice note...
+ <div className="flex items-center gap-1.5 shrink-0">
+ <span
+ className={`w-2 h-2 rounded-full bg-rose-600 shrink-0 ${
+ isRecordingPaused ? 'opacity-40' : 'animate-pulse'
+ }`}
+ />
+ <span className="text-xs font-black text-rose-800 tabular-nums w-9">
+ {formatVoiceDuration(recordingSeconds)}
  </span>
  </div>
+
+ {/* Live Animated Mic Waveform Meter */}
+ <div className="flex-1 h-7 flex items-center gap-[2px] min-w-0 overflow-hidden px-1">
+ {(liveWaveform.length > 0 ? liveWaveform : Array(18).fill(0.18)).map((lvl, idx) => (
+ <span
+ key={idx}
+ style={{ height: `${Math.max(20, Math.round(lvl * 100))}%` }}
+ className="flex-1 rounded-full bg-rose-400/90 transition-all duration-75"
+ />
+ ))}
+ </div>
+
+ {/* Pause / Resume Button */}
+ <button
+ type="button"
+ onClick={togglePauseRecording}
+ aria-label={isRecordingPaused ? 'Resume recording' : 'Pause recording'}
+ title={isRecordingPaused ? 'Resume recording' : 'Pause recording'}
+ className="p-2 bg-white hover:bg-rose-100 text-rose-700 border border-rose-200 rounded-xl transition cursor-pointer shrink-0"
+ >
+ {isRecordingPaused ? <Mic className="w-4 h-4" /> : <Pause className="w-4 h-4" />}
+ </button>
+
+ {/* Stop & Listen Preview Button */}
+ <button
+ type="button"
+ onClick={stopAndPreviewRecording}
+ aria-label="Preview before sending"
+ title="Listen before sending"
+ className="p-2 bg-white hover:bg-slate-100 text-slate-700 border border-slate-200 rounded-xl transition cursor-pointer shrink-0"
+ >
+ <Play className="w-4 h-4" />
+ </button>
 
  <button
  type="button"
  onClick={stopAndSendRecording}
  aria-label="Send voice message"
- className="px-3.5 py-2 bg-brand-600 hover:bg-brand-700 text-white rounded-xl text-xs font-bold flex items-center gap-1.5 transition cursor-pointer shrink-0"
+ className="px-3 py-2 bg-brand-600 hover:bg-brand-700 text-white rounded-xl text-xs font-bold flex items-center gap-1 transition cursor-pointer shrink-0"
+ >
+ <Send className="w-3.5 h-3.5" />
+ <span className="hidden sm:inline">Send</span>
+ </button>
+ </div>
+ ) : recordedPreview ? (
+ /* Phase 3: Voice Note Preview Bar (Listen Back Before Sending) */
+ <div className="flex items-center gap-2 bg-brand-50/90 border border-brand-200 rounded-2xl px-2.5 py-2">
+ <audio
+ ref={previewAudioRef}
+ src={recordedPreview.url}
+ onEnded={() => setPreviewPlaying(false)}
+ onPause={() => setPreviewPlaying(false)}
+ playsInline
+ className="hidden"
+ />
+ <button
+ type="button"
+ onClick={() => {
+ setRecordedPreview(null);
+ setPreviewPlaying(false);
+ }}
+ aria-label="Discard recorded voice note"
+ title="Discard"
+ className="p-2 text-rose-600 hover:bg-rose-100 rounded-xl transition cursor-pointer shrink-0"
+ >
+ <Trash2 className="w-4 h-4" />
+ </button>
+
+ <button
+ type="button"
+ onClick={togglePreviewPlayback}
+ aria-label={previewPlaying ? 'Pause preview' : 'Play preview'}
+ className="w-8 h-8 rounded-full bg-brand-600 hover:bg-brand-700 text-white flex items-center justify-center shrink-0 transition cursor-pointer"
+ >
+ {previewPlaying ? (
+ <Pause className="w-3.5 h-3.5 fill-current" />
+ ) : (
+ <Play className="w-3.5 h-3.5 fill-current ml-0.5" />
+ )}
+ </button>
+
+ <div className="flex-1 h-7 flex items-center gap-[2px] min-w-0 px-1">
+ {recordedPreview.waveform.map((amp, idx) => (
+ <span
+ key={idx}
+ style={{ height: `${Math.max(22, Math.round(amp * 100))}%` }}
+ className="flex-1 rounded-full bg-brand-400"
+ />
+ ))}
+ </div>
+
+ <span className="text-[11px] font-bold text-brand-800 tabular-nums shrink-0">
+ {formatVoiceDuration(recordedPreview.duration)}
+ </span>
+
+ <button
+ type="button"
+ onClick={handleSendRecordedPreview}
+ disabled={uploadingVoice}
+ aria-label="Send previewed voice note"
+ className="px-3.5 py-2 bg-brand-600 hover:bg-brand-700 disabled:opacity-50 text-white rounded-xl text-xs font-bold flex items-center gap-1 transition cursor-pointer shrink-0"
  >
  <Send className="w-3.5 h-3.5" />
  <span>Send</span>
@@ -1901,22 +3787,28 @@ export default function ChatPage() {
  </div>
  ) : (
  <form onSubmit={handleSendMessage} className="flex items-end gap-2">
- <div className="flex-1 flex items-end gap-2 bg-slate-100 rounded-2xl p-1.5 focus-within:ring-2 focus-within:ring-brand-100 focus-within:border-brand-300 border border-slate-200">
+ <div className="flex-1 flex items-end gap-2 bg-slate-100 rounded-2xl p-1.5 focus-within:bg-white focus-within:ring-2 focus-within:ring-brand-100 focus-within:border-brand-300 border border-slate-200 transition">
  <textarea
  ref={textareaRef}
  rows={1}
  value={messageText}
  onChange={handleMessageInputChange}
- placeholder={`Message ${otherUser?.name || 'user'}...`}
+ onKeyDown={handleComposerKeyDown}
+ placeholder={
+ editingMessage
+ ? 'Edit your message...'
+ : `Message ${otherUser?.name || 'user'}...`
+ }
  className="flex-1 bg-transparent border-none text-xs text-slate-800 px-3 py-1.5 focus:outline-none resize-none max-h-[120px] leading-relaxed"
  />
  {messageText.trim() ? (
  <button
  type="submit"
- aria-label="Send message"
- className="p-2 bg-brand-600 hover:bg-brand-700 text-white rounded-xl transition shrink-0 cursor-pointer"
+ onMouseDown={(e) => e.preventDefault()}
+ aria-label={editingMessage ? 'Save edited message' : 'Send message'}
+ className="p-2 bg-brand-600 hover:bg-brand-700 text-white rounded-xl transition shrink-0 cursor-pointer active:scale-95"
  >
- <Send className="w-4 h-4" />
+ {editingMessage ? <Check className="w-4 h-4" /> : <Send className="w-4 h-4" />}
  </button>
  ) : (
  <button
@@ -1925,7 +3817,7 @@ export default function ChatPage() {
  disabled={uploadingVoice}
  aria-label="Record voice message"
  title="Record voice message"
- className="p-2 bg-brand-600 hover:bg-brand-700 disabled:opacity-50 text-white rounded-xl transition shrink-0 cursor-pointer"
+ className="p-2 bg-brand-600 hover:bg-brand-700 disabled:opacity-50 text-white rounded-xl transition shrink-0 cursor-pointer active:scale-95"
  >
  {uploadingVoice ? (
  <Loader2 className="w-4 h-4 animate-spin" />
@@ -1942,8 +3834,15 @@ export default function ChatPage() {
  </>
  ) : (
  <div className="flex-1 flex flex-col items-center justify-center p-6 text-slate-400 space-y-3">
- <MessageSquare className="w-10 h-10 text-slate-300" />
- <p className="text-sm font-medium">Select a conversation from the left to view messages</p>
+ <div className="w-14 h-14 rounded-2xl bg-brand-50 border border-brand-200/80 text-brand-500 flex items-center justify-center">
+ <MessageSquare className="w-7 h-7" />
+ </div>
+ <div className="text-center space-y-1">
+ <p className="text-sm font-bold text-slate-700">Your oBuy Inbox</p>
+ <p className="text-xs text-slate-400">
+ Select a conversation from the left to negotiate, send voice notes, and arrange safe meetups.
+ </p>
+ </div>
  </div>
  )}
  </section>
@@ -2685,8 +4584,44 @@ export default function ChatPage() {
  <div className="p-2 pb-4 sm:pb-2 space-y-1">
  <button
  type="button"
+ onClick={() => handleTogglePinChat(chatActionSheetConv)}
+ className="w-full flex items-center gap-3 px-3.5 py-2.5 rounded-xl text-xs font-bold text-slate-800 hover:bg-slate-50 transition cursor-pointer"
+ >
+ {chatActionSheetConv.isPinned ? (
+ <>
+ <PinOff className="w-4 h-4 text-slate-500 shrink-0" />
+ <span>Unpin Chat</span>
+ </>
+ ) : (
+ <>
+ <Pin className="w-4 h-4 text-brand-600 shrink-0" />
+ <span>Pin Chat to Top</span>
+ </>
+ )}
+ </button>
+
+ <button
+ type="button"
+ onClick={() => handleToggleMarkUnread(chatActionSheetConv)}
+ className="w-full flex items-center gap-3 px-3.5 py-2.5 rounded-xl text-xs font-bold text-slate-800 hover:bg-slate-50 transition cursor-pointer"
+ >
+ {(chatActionSheetConv.unreadCount || 0) > 0 || chatActionSheetConv.isMarkedUnread ? (
+ <>
+ <MailOpen className="w-4 h-4 text-slate-500 shrink-0" />
+ <span>Mark as Read</span>
+ </>
+ ) : (
+ <>
+ <Mail className="w-4 h-4 text-brand-600 shrink-0" />
+ <span>Mark as Unread</span>
+ </>
+ )}
+ </button>
+
+ <button
+ type="button"
  onClick={() => promptDeleteConversation(chatActionSheetConv)}
- className="w-full flex items-center gap-3 px-3.5 py-3 rounded-xl text-xs font-bold text-rose-600 hover:bg-rose-50 transition cursor-pointer"
+ className="w-full flex items-center gap-3 px-3.5 py-2.5 rounded-xl text-xs font-bold text-rose-600 hover:bg-rose-50 transition cursor-pointer"
  >
  <Trash2 className="w-4 h-4 text-rose-500 shrink-0" />
  <span>Delete Chat</span>
@@ -2704,6 +4639,19 @@ export default function ChatPage() {
  );
  })()}
  </ResponsiveSheet>
+
+ {/* Phase 2: Message-Level Actions & Quick Emoji Reactions Sheet */}
+ <MessageActionSheet
+ message={activeMessageAction}
+ currentUserId={currentUserId}
+ onClose={() => setActiveMessageAction(null)}
+ onReact={handleToggleReaction}
+ onReply={handleStartReply}
+ onCopy={handleCopyMessageText}
+ onEdit={handleStartEdit}
+ onDeleteForMe={handleDeleteMessageForMe}
+ onDeleteForEveryone={handleDeleteMessageForEveryone}
+ />
 
  {/* Confirmation Modal */}
  <ConfirmModal

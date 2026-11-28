@@ -40,6 +40,13 @@ const messageSchema = new mongoose.Schema(
       url: { type: String, default: '' },
       duration: { type: Number, default: 0 },
       mimeType: { type: String, default: 'audio/webm' },
+      waveform: [{ type: Number }],
+      playedBy: [
+        {
+          type: mongoose.Schema.Types.ObjectId,
+          ref: 'User',
+        },
+      ],
     },
     meetup: {
       spotName: { type: String, default: '' },
@@ -53,6 +60,59 @@ const messageSchema = new mongoose.Schema(
       lng: { type: Number },
       notes: { type: String, default: '' },
     },
+    replyTo: {
+      messageId: {
+        type: mongoose.Schema.Types.ObjectId,
+        ref: 'Message',
+        default: null,
+      },
+      senderId: {
+        type: mongoose.Schema.Types.ObjectId,
+        ref: 'User',
+        default: null,
+      },
+      senderName: { type: String, default: '' },
+      content: { type: String, default: '' },
+      messageType: { type: String, default: 'text' },
+    },
+    reactions: [
+      {
+        user: {
+          type: mongoose.Schema.Types.ObjectId,
+          ref: 'User',
+          required: true,
+        },
+        emoji: {
+          type: String,
+          required: true,
+          maxlength: 12,
+        },
+      },
+    ],
+    editedAt: {
+      type: Date,
+      default: null,
+    },
+    deletedFor: [
+      {
+        type: mongoose.Schema.Types.ObjectId,
+        ref: 'User',
+      },
+    ],
+    deletedForEveryone: {
+      type: Boolean,
+      default: false,
+    },
+    deletedAt: {
+      type: Date,
+      default: null,
+    },
+    deliveredTo: [
+      {
+        type: mongoose.Schema.Types.ObjectId,
+        ref: 'User',
+      },
+    ],
     readBy: [
       {
         type: mongoose.Schema.Types.ObjectId,

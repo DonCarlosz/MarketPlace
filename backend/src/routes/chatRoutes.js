@@ -13,6 +13,13 @@ import {
   getBlockedUsers,
   respondToOffer,
   suggestSafeMeetupSpots,
+  markConversationRead,
+  togglePinConversation,
+  toggleMarkUnread,
+  editMessage,
+  deleteMessage,
+  toggleReaction,
+  markVoicePlayed,
 } from '../controllers/chatController.js';
 import { protect } from '../middleware/auth.js';
 import { aiLimiter } from '../middleware/rateLimiter.js';
@@ -26,6 +33,17 @@ router.get('/conversations', getConversations);
 router.post('/conversations', createOrGetConversation);
 router.get('/conversations/:id/messages', getMessages);
 router.post('/conversations/:id/messages', sendMessage);
+
+// WhatsApp-style thread actions (live read receipt, pin, mark unread)
+router.patch('/conversations/:id/read', markConversationRead);
+router.patch('/conversations/:id/pin', togglePinConversation);
+router.patch('/conversations/:id/unread', toggleMarkUnread);
+
+// WhatsApp-style message actions (edit, delete/unsend, reactions, voice listened)
+router.patch('/messages/:id', editMessage);
+router.delete('/messages/:id', deleteMessage);
+router.post('/messages/:id/react', toggleReaction);
+router.patch('/messages/:id/played', markVoicePlayed);
 
 // In-Chat Offer Response
 router.patch('/messages/:id/offer', respondToOffer);

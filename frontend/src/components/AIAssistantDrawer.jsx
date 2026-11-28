@@ -333,8 +333,8 @@ export default function AIAssistantDrawer() {
 
   return (
     <>
-      {/* Draggable Floating Pill Launcher */}
-      {!isOpen && (
+      {/* Draggable Floating Pill Launcher (hidden on /messages so it never obstructs chat composer/Send/Mic) */}
+      {!isOpen && !routeLocation.pathname.startsWith('/messages') && (
         <div
           ref={launcherRef}
           onMouseDown={handlePointerDown}

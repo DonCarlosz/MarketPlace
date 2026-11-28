@@ -52,6 +52,19 @@ const conversationSchema = new mongoose.Schema(
       of: Date,
       default: {},
     },
+    // Per-user WhatsApp-style pin & manual mark-as-unread state
+    pinnedBy: [
+      {
+        type: mongoose.Schema.Types.ObjectId,
+        ref: 'User',
+      },
+    ],
+    markedUnreadBy: [
+      {
+        type: mongoose.Schema.Types.ObjectId,
+        ref: 'User',
+      },
+    ],
   },
   {
     timestamps: true,

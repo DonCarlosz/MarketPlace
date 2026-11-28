@@ -7,6 +7,21 @@ import { getSmartSafeMeetupSpots } from '../services/safePlacesService.js';
 import { sendPushToUser } from '../services/pushService.js';
 import { deleteMediaAssets } from '../services/mediaStorageService.js';
 import { isSafeImageUrl } from '../utils/sanitize.js';
+import { isUserOnline } from '../sockets/chatSocket.js';
+
+const ALLOWED_REACTION_EMOJIS = new Set(['👍', '❤️', '😂', '🤝', '🙏', '🔥', '😮', '😢']);
+const EDIT_WINDOW_MS = 15 * 60 * 1000; // 15 minutes
+
+const sanitizeWaveform = (raw) => {
+  if (!Array.isArray(raw) || raw.length === 0) return [];
+  return raw
+    .slice(0, 32)
+    .map((v) => {
+      const n = Number(v);
+      if (!Number.isFinite(n)) return 0.25;
+      return Math.round(Math.max(0.08, Math.min(1, n)) * 100) / 100;
+    });
+};
 
 // Strict anti-self-messaging helper: ensures every conversation has two distinct users
 const getDistinctOtherParticipantId = (conversation, currentUserId) => {
@@ -56,7 +71,7 @@ export const getUnreadSummary = async (req, res, next) => {
       deletedBy: { $ne: userId },
       status: { $ne: 'declined' },
     })
-      .select('_id status receiver clearedAt')
+      .select('_id status receiver clearedAt markedUnreadBy')
       .lean();
 
     const convIds = conversations.map((c) => c._id);
@@ -70,30 +85,46 @@ export const getUnreadSummary = async (req, res, next) => {
         conversation: { $in: convIds },
         sender: { $ne: userId },
         readBy: { $ne: userId },
+        deletedFor: { $ne: userId },
       });
     }
+
+    const markedUnreadCount = conversations.filter(
+      (c) =>
+        Array.isArray(c.markedUnreadBy) &&
+        c.markedUnreadBy.some((id) => id.toString() === userId.toString())
+    ).length;
+
+    const totalUnread =
+      unreadMessages > 0
+        ? unreadMessages
+        : markedUnreadCount > 0
+          ? markedUnreadCount
+          : pendingRequests;
 
     res.json({
       success: true,
       unreadMessages,
       pendingRequests,
-      totalUnread: unreadMessages > 0 ? unreadMessages : pendingRequests,
+      markedUnreadCount,
+      totalUnread,
     });
   } catch (error) {
     next(error);
   }
 };
 
-// @desc    Get all conversations for the authenticated user (with per-thread unread counts)
+// @desc    Get all conversations for the authenticated user (with per-thread unread counts, pin & presence)
 // @route   GET /api/chat/conversations
 export const getConversations = async (req, res, next) => {
   try {
     const userId = req.user._id;
+    const userIdStr = userId.toString();
     const conversations = await Conversation.find({
       participants: userId,
       deletedBy: { $ne: userId },
     })
-      .populate('participants', 'name avatar location isVerified')
+      .populate('participants', 'name avatar location isVerified lastSeenAt')
       .populate('listing', 'title price priceType mode images status location preferredMeetup seller acceptsOffers minimumOfferPrice')
       .populate('lastMessage')
       .populate('initiator', 'name avatar')
@@ -115,6 +146,7 @@ export const getConversations = async (req, res, next) => {
             conversation: { $in: convIds },
             sender: { $ne: userId },
             readBy: { $ne: userId },
+            deletedFor: { $ne: userId },
           },
         },
         {
@@ -127,10 +159,35 @@ export const getConversations = async (req, res, next) => {
       counts.forEach((row) => unreadMap.set(row._id.toString(), row.count));
     }
 
-    const enriched = validConversations.map((c) => ({
-      ...c,
-      unreadCount: unreadMap.get(c._id.toString()) || 0,
-    }));
+    const enriched = validConversations
+      .map((c) => {
+        const partner = (c.participants || []).find(
+          (p) => (p?._id || p)?.toString() !== userIdStr
+        );
+        const partnerId = (partner?._id || partner)?.toString() || null;
+        const isPinned =
+          Array.isArray(c.pinnedBy) && c.pinnedBy.some((id) => id.toString() === userIdStr);
+        const isMarkedUnread =
+          Array.isArray(c.markedUnreadBy) &&
+          c.markedUnreadBy.some((id) => id.toString() === userIdStr);
+
+        return {
+          ...c,
+          unreadCount: unreadMap.get(c._id.toString()) || 0,
+          isPinned,
+          isMarkedUnread,
+          partnerPresence: partnerId
+            ? {
+                isOnline: isUserOnline(partnerId),
+                lastSeenAt: partner?.lastSeenAt ? new Date(partner.lastSeenAt).toISOString() : null,
+              }
+            : { isOnline: false, lastSeenAt: null },
+        };
+      })
+      .sort((a, b) => {
+        if (a.isPinned !== b.isPinned) return a.isPinned ? -1 : 1;
+        return new Date(b.lastMessageAt || 0).getTime() - new Date(a.lastMessageAt || 0).getTime();
+      });
 
     res.json({
       success: true,
@@ -245,7 +302,7 @@ export const createOrGetConversation = async (req, res, next) => {
 export const getMessages = async (req, res, next) => {
   try {
     const conversation = await Conversation.findById(req.params.id)
-      .populate('participants', 'name avatar location isVerified')
+      .populate('participants', 'name avatar location isVerified lastSeenAt')
       .populate('listing', 'title price priceType mode images status location preferredMeetup seller acceptsOffers minimumOfferPrice')
       .populate('lastMessage')
       .populate('initiator', 'name avatar')
@@ -263,7 +320,8 @@ export const getMessages = async (req, res, next) => {
       return res.status(403).json({ success: false, message: 'Unauthorized access to conversation' });
     }
 
-    if (!getDistinctOtherParticipantId(conversation, req.user._id)) {
+    const otherParticipantId = getDistinctOtherParticipantId(conversation, req.user._id);
+    if (!otherParticipantId) {
       return res.status(400).json({
         success: false,
         message: 'Self-messaging conversations are not allowed.',
@@ -275,7 +333,10 @@ export const getMessages = async (req, res, next) => {
       ? conversation.clearedAt.get(userIdStr)
       : conversation.clearedAt?.[userIdStr];
 
-    const messageFilter = { conversation: req.params.id };
+    const messageFilter = {
+      conversation: req.params.id,
+      deletedFor: { $ne: req.user._id },
+    };
     if (userClearedAt) {
       messageFilter.createdAt = { $gt: new Date(userClearedAt) };
     }
@@ -284,31 +345,82 @@ export const getMessages = async (req, res, next) => {
       .populate('sender', 'name avatar')
       .sort({ createdAt: 1 });
 
-    // Mark unread incoming messages in this thread as read
-    await Message.updateMany(
+    // Count unread messages BEFORE marking read so frontend can render an "X Unread Messages" divider cleanly
+    const unreadMessageIds = messages
+      .filter(
+        (m) =>
+          (m.sender?._id || m.sender)?.toString() !== userIdStr &&
+          !(m.readBy || []).some((id) => id.toString() === userIdStr)
+      )
+      .map((m) => m._id.toString());
+
+    // Mark unread incoming messages in this thread as delivered & read
+    const readUpdate = await Message.updateMany(
       {
         conversation: req.params.id,
         sender: { $ne: req.user._id },
         readBy: { $ne: req.user._id },
       },
-      { $addToSet: { readBy: req.user._id } }
+      { $addToSet: { readBy: req.user._id, deliveredTo: req.user._id } }
     );
+
+    // Clear manual mark-as-unread flag when user opens thread
+    if (
+      Array.isArray(conversation.markedUnreadBy) &&
+      conversation.markedUnreadBy.some((id) => id.toString() === userIdStr)
+    ) {
+      await Conversation.updateOne(
+        { _id: conversation._id },
+        { $pull: { markedUnreadBy: req.user._id } }
+      );
+    }
+
+    // Emit live read receipt to sender so their ticks turn colored immediately
+    if ((readUpdate?.modifiedCount || 0) > 0) {
+      const io = req.app.get('io');
+      if (io) {
+        const readPayload = {
+          conversationId: req.params.id,
+          readerId: userIdStr,
+          readAt: new Date().toISOString(),
+        };
+        io.to(`conv_${req.params.id}`).emit('messages_read', readPayload);
+        io.to(`user_${otherParticipantId}`).emit('messages_read', readPayload);
+      }
+    }
+
+    const partnerObj = (conversation.participants || []).find(
+      (p) => (p?._id || p)?.toString() === otherParticipantId
+    );
+    const partnerPresence = {
+      isOnline: isUserOnline(otherParticipantId),
+      lastSeenAt: partnerObj?.lastSeenAt ? new Date(partnerObj.lastSeenAt).toISOString() : null,
+    };
+
+    const convObj = conversation.toObject ? conversation.toObject() : conversation;
+    convObj.isPinned =
+      Array.isArray(conversation.pinnedBy) &&
+      conversation.pinnedBy.some((id) => id.toString() === userIdStr);
+    convObj.isMarkedUnread = false;
+    convObj.partnerPresence = partnerPresence;
 
     res.json({
       success: true,
       messages,
-      conversation,
+      conversation: convObj,
+      unreadMessageIds,
+      partnerPresence,
     });
   } catch (error) {
     next(error);
   }
 };
 
-// @desc    Send a message via HTTP endpoint (with 5-message anti-spam limit, offer enforcement, and blocking check)
+// @desc    Send a message via HTTP endpoint (with 5-message anti-spam limit, reply quotes, offer enforcement, and blocking check)
 // @route   POST /api/chat/conversations/:id/messages
 export const sendMessage = async (req, res, next) => {
   try {
-    let { content, text, messageType = 'text', offer, meetup, voice } = req.body;
+    let { content, text, messageType = 'text', offer, meetup, voice, replyToId, clientTempId } = req.body;
     content = typeof content === 'string' ? content : typeof text === 'string' ? text : '';
     const conversationId = req.params.id;
 
@@ -388,6 +500,8 @@ export const sendMessage = async (req, res, next) => {
         url: voice.url.trim(),
         duration,
         mimeType: typeof voice.mimeType === 'string' ? voice.mimeType.slice(0, 60) : 'audio/webm',
+        waveform: sanitizeWaveform(voice.waveform),
+        playedBy: [],
       };
       content = `Voice message (${Math.floor(duration / 60)}:${String(duration % 60).padStart(2, '0')})`;
     }
@@ -456,6 +570,41 @@ export const sendMessage = async (req, res, next) => {
       });
     }
 
+    // Optional Reply-To quote snapshot (must belong to same conversation)
+    let cleanReplyTo = undefined;
+    if (replyToId && typeof replyToId === 'string' && /^[a-f0-9]{24}$/i.test(replyToId)) {
+      const targetMsg = await Message.findOne({
+        _id: replyToId,
+        conversation: conversationId,
+        deletedFor: { $ne: req.user._id },
+      })
+        .populate('sender', 'name')
+        .lean();
+
+      if (targetMsg) {
+        const snippet = targetMsg.deletedForEveryone
+          ? 'This message was deleted'
+          : targetMsg.messageType === 'voice'
+            ? `Voice message (${Math.floor((targetMsg.voice?.duration || 0) / 60)}:${String((targetMsg.voice?.duration || 0) % 60).padStart(2, '0')})`
+            : targetMsg.messageType === 'offer'
+              ? `Price Offer: ₦${Number(targetMsg.offer?.amount || 0).toLocaleString()}`
+              : targetMsg.messageType === 'meetup_proposal'
+                ? `Meetup: ${targetMsg.meetup?.spotName || 'Safe Public Spot'}`
+                : (targetMsg.content || '').slice(0, 160);
+
+        cleanReplyTo = {
+          messageId: targetMsg._id,
+          senderId: targetMsg.sender?._id || targetMsg.sender || null,
+          senderName: targetMsg.sender?.name || 'Member',
+          content: snippet,
+          messageType: targetMsg.messageType || 'text',
+        };
+      }
+    }
+
+    const recipientIsOnline = isUserOnline(otherParticipantId);
+    const initialDeliveredTo = recipientIsOnline ? [req.user._id, otherParticipantId] : [req.user._id];
+
     const message = await Message.create({
       conversation: conversationId,
       sender: req.user._id,
@@ -464,6 +613,8 @@ export const sendMessage = async (req, res, next) => {
       offer: cleanOffer,
       meetup: messageType === 'meetup_proposal' ? meetup : undefined,
       voice: cleanVoice,
+      replyTo: cleanReplyTo,
+      deliveredTo: initialDeliveredTo,
       readBy: [req.user._id],
     });
 
@@ -473,9 +624,18 @@ export const sendMessage = async (req, res, next) => {
     if (Array.isArray(conversation.deletedBy) && conversation.deletedBy.length > 0) {
       conversation.deletedBy = [];
     }
+    if (Array.isArray(conversation.markedUnreadBy) && conversation.markedUnreadBy.length > 0) {
+      conversation.markedUnreadBy = conversation.markedUnreadBy.filter(
+        (id) => id.toString() !== currentUserIdStr
+      );
+    }
     await conversation.save();
 
-    const populatedMessage = await Message.findById(message._id).populate('sender', 'name avatar');
+    const populatedDoc = await Message.findById(message._id).populate('sender', 'name avatar');
+    const populatedMessage = populatedDoc.toObject();
+    if (typeof clientTempId === 'string' && clientTempId.trim()) {
+      populatedMessage.clientTempId = clientTempId.trim().slice(0, 80);
+    }
 
     const io = req.app.get('io');
     if (io) {
@@ -892,6 +1052,343 @@ export const suggestSafeMeetupSpots = async (req, res, next) => {
       success: true,
       spots,
     });
+  } catch (error) {
+    next(error);
+  }
+};
+
+// @desc    Explicitly mark all messages in a conversation as read & broadcast live read receipt
+// @route   PATCH /api/chat/conversations/:id/read
+export const markConversationRead = async (req, res, next) => {
+  try {
+    const conversation = await Conversation.findById(req.params.id).select('participants').lean();
+    if (!conversation) {
+      return res.status(404).json({ success: false, message: 'Conversation not found' });
+    }
+    const userIdStr = req.user._id.toString();
+    const isParticipant = conversation.participants.some((p) => p.toString() === userIdStr);
+    if (!isParticipant) {
+      return res.status(403).json({ success: false, message: 'Unauthorized' });
+    }
+
+    const updateRes = await Message.updateMany(
+      {
+        conversation: req.params.id,
+        sender: { $ne: req.user._id },
+        readBy: { $ne: req.user._id },
+      },
+      { $addToSet: { readBy: req.user._id, deliveredTo: req.user._id } }
+    );
+
+    await Conversation.updateOne(
+      { _id: req.params.id },
+      { $pull: { markedUnreadBy: req.user._id } }
+    );
+
+    if ((updateRes?.modifiedCount || 0) > 0) {
+      const io = req.app.get('io');
+      const otherId = conversation.participants
+        .map((p) => p.toString())
+        .find((id) => id !== userIdStr);
+      if (io) {
+        const payload = {
+          conversationId: req.params.id,
+          readerId: userIdStr,
+          readAt: new Date().toISOString(),
+        };
+        io.to(`conv_${req.params.id}`).emit('messages_read', payload);
+        if (otherId) io.to(`user_${otherId}`).emit('messages_read', payload);
+      }
+    }
+
+    res.json({ success: true, modifiedCount: updateRes?.modifiedCount || 0 });
+  } catch (error) {
+    next(error);
+  }
+};
+
+// @desc    Pin or unpin a conversation for the current user
+// @route   PATCH /api/chat/conversations/:id/pin
+export const togglePinConversation = async (req, res, next) => {
+  try {
+    const conversation = await Conversation.findById(req.params.id);
+    if (!conversation) {
+      return res.status(404).json({ success: false, message: 'Conversation not found' });
+    }
+    const userIdStr = req.user._id.toString();
+    const isParticipant = conversation.participants.some((p) => p.toString() === userIdStr);
+    if (!isParticipant) {
+      return res.status(403).json({ success: false, message: 'Unauthorized' });
+    }
+
+    const alreadyPinned = (conversation.pinnedBy || []).some((id) => id.toString() === userIdStr);
+    const nextPinned = typeof req.body?.pinned === 'boolean' ? req.body.pinned : !alreadyPinned;
+    if (nextPinned) {
+      await Conversation.updateOne({ _id: conversation._id }, { $addToSet: { pinnedBy: req.user._id } });
+    } else {
+      await Conversation.updateOne({ _id: conversation._id }, { $pull: { pinnedBy: req.user._id } });
+    }
+
+    res.json({
+      success: true,
+      conversationId: req.params.id,
+      isPinned: nextPinned,
+    });
+  } catch (error) {
+    next(error);
+  }
+};
+
+// @desc    Toggle manual Mark-as-Unread dot for the current user
+// @route   PATCH /api/chat/conversations/:id/unread
+export const toggleMarkUnread = async (req, res, next) => {
+  try {
+    const conversation = await Conversation.findById(req.params.id);
+    if (!conversation) {
+      return res.status(404).json({ success: false, message: 'Conversation not found' });
+    }
+    const userIdStr = req.user._id.toString();
+    const isParticipant = conversation.participants.some((p) => p.toString() === userIdStr);
+    if (!isParticipant) {
+      return res.status(403).json({ success: false, message: 'Unauthorized' });
+    }
+
+    const alreadyUnread = (conversation.markedUnreadBy || []).some(
+      (id) => id.toString() === userIdStr
+    );
+    const nextUnread = typeof req.body?.unread === 'boolean' ? req.body.unread : !alreadyUnread;
+
+    if (nextUnread) {
+      await Conversation.updateOne(
+        { _id: conversation._id },
+        { $addToSet: { markedUnreadBy: req.user._id } }
+      );
+    } else {
+      await Conversation.updateOne(
+        { _id: conversation._id },
+        { $pull: { markedUnreadBy: req.user._id } }
+      );
+      // Also clear any unread incoming messages if user explicitly chose "Mark as read"
+      await Message.updateMany(
+        {
+          conversation: conversation._id,
+          sender: { $ne: req.user._id },
+          readBy: { $ne: req.user._id },
+        },
+        { $addToSet: { readBy: req.user._id, deliveredTo: req.user._id } }
+      );
+    }
+
+    res.json({
+      success: true,
+      conversationId: req.params.id,
+      isMarkedUnread: nextUnread,
+    });
+  } catch (error) {
+    next(error);
+  }
+};
+
+// @desc    Edit a recent text message (sender only, within 15 minutes)
+// @route   PATCH /api/chat/messages/:id
+export const editMessage = async (req, res, next) => {
+  try {
+    const newContent = typeof req.body?.content === 'string' ? req.body.content.trim() : '';
+    if (!newContent) {
+      return res.status(400).json({ success: false, message: 'Message content cannot be empty' });
+    }
+
+    const message = await Message.findById(req.params.id);
+    if (!message || message.deletedForEveryone) {
+      return res.status(404).json({ success: false, message: 'Message not found' });
+    }
+
+    const userIdStr = req.user._id.toString();
+    if (message.sender.toString() !== userIdStr) {
+      return res.status(403).json({ success: false, message: 'You can only edit your own messages' });
+    }
+    if (message.messageType !== 'text') {
+      return res.status(400).json({ success: false, message: 'Only text messages can be edited' });
+    }
+    if (Date.now() - new Date(message.createdAt).getTime() > EDIT_WINDOW_MS) {
+      return res.status(400).json({
+        success: false,
+        message: 'Messages can only be edited within 15 minutes of sending.',
+      });
+    }
+
+    message.content = newContent.slice(0, 2000);
+    message.editedAt = new Date();
+    await message.save();
+
+    const populated = await Message.findById(message._id).populate('sender', 'name avatar');
+    const io = req.app.get('io');
+    if (io) {
+      io.to(`conv_${message.conversation}`).emit('message_updated', populated);
+    }
+
+    res.json({ success: true, message: populated });
+  } catch (error) {
+    next(error);
+  }
+};
+
+// @desc    Delete message for me OR unsend for everyone
+// @route   DELETE /api/chat/messages/:id
+export const deleteMessage = async (req, res, next) => {
+  try {
+    const scope = req.query.scope === 'everyone' || req.body?.scope === 'everyone' ? 'everyone' : 'me';
+    const message = await Message.findById(req.params.id);
+    if (!message) {
+      return res.status(404).json({ success: false, message: 'Message not found' });
+    }
+
+    const conversation = await Conversation.findById(message.conversation).select('participants lastMessage');
+    if (!conversation) {
+      return res.status(404).json({ success: false, message: 'Conversation not found' });
+    }
+
+    const userIdStr = req.user._id.toString();
+    const isParticipant = conversation.participants.some((p) => p.toString() === userIdStr);
+    if (!isParticipant) {
+      return res.status(403).json({ success: false, message: 'Unauthorized' });
+    }
+
+    if (scope === 'me') {
+      await Message.updateOne(
+        { _id: message._id },
+        { $addToSet: { deletedFor: req.user._id } }
+      );
+      return res.json({
+        success: true,
+        scope: 'me',
+        messageId: message._id.toString(),
+        conversationId: conversation._id.toString(),
+      });
+    }
+
+    // Scope: everyone (sender only)
+    if (message.sender.toString() !== userIdStr) {
+      return res.status(403).json({
+        success: false,
+        message: 'You can only unsend your own messages for everyone.',
+      });
+    }
+
+    const voiceUrlToClean = message.messageType === 'voice' ? message.voice?.url : null;
+    message.deletedForEveryone = true;
+    message.deletedAt = new Date();
+    message.content = 'This message was deleted';
+    message.reactions = [];
+    if (message.messageType === 'voice') {
+      message.voice = { url: '', duration: 0, mimeType: 'audio/webm', waveform: [], playedBy: [] };
+    }
+    await message.save();
+
+    if (voiceUrlToClean) {
+      deleteMediaAssets([voiceUrlToClean]).catch(() => {});
+    }
+
+    const populated = await Message.findById(message._id).populate('sender', 'name avatar');
+    const io = req.app.get('io');
+    if (io) {
+      const payload = {
+        conversationId: conversation._id.toString(),
+        message: populated,
+      };
+      io.to(`conv_${conversation._id}`).emit('message_deleted', payload);
+      conversation.participants.forEach((p) => {
+        io.to(`user_${p.toString()}`).emit('message_deleted', payload);
+      });
+    }
+
+    res.json({
+      success: true,
+      scope: 'everyone',
+      message: populated,
+    });
+  } catch (error) {
+    next(error);
+  }
+};
+
+// @desc    Toggle quick emoji reaction on a message
+// @route   POST /api/chat/messages/:id/react
+export const toggleReaction = async (req, res, next) => {
+  try {
+    const emoji = typeof req.body?.emoji === 'string' ? req.body.emoji.trim() : '';
+    if (!ALLOWED_REACTION_EMOJIS.has(emoji)) {
+      return res.status(400).json({ success: false, message: 'Unsupported reaction emoji' });
+    }
+
+    const message = await Message.findById(req.params.id);
+    if (!message || message.deletedForEveryone) {
+      return res.status(404).json({ success: false, message: 'Message not found' });
+    }
+
+    const conversation = await Conversation.findById(message.conversation).select('participants').lean();
+    const userIdStr = req.user._id.toString();
+    const isParticipant = conversation?.participants?.some((p) => p.toString() === userIdStr);
+    if (!isParticipant) {
+      return res.status(403).json({ success: false, message: 'Unauthorized' });
+    }
+
+    const existingIdx = (message.reactions || []).findIndex(
+      (r) => (r.user?._id || r.user)?.toString() === userIdStr
+    );
+
+    if (existingIdx >= 0) {
+      if (message.reactions[existingIdx].emoji === emoji) {
+        message.reactions.splice(existingIdx, 1);
+      } else {
+        message.reactions[existingIdx].emoji = emoji;
+      }
+    } else {
+      message.reactions.push({ user: req.user._id, emoji });
+    }
+
+    await message.save();
+
+    const populated = await Message.findById(message._id).populate('sender', 'name avatar');
+    const io = req.app.get('io');
+    if (io) {
+      io.to(`conv_${message.conversation}`).emit('message_updated', populated);
+    }
+
+    res.json({ success: true, message: populated });
+  } catch (error) {
+    next(error);
+  }
+};
+
+// @desc    Mark a voice message as listened/played by the current user
+// @route   PATCH /api/chat/messages/:id/played
+export const markVoicePlayed = async (req, res, next) => {
+  try {
+    const message = await Message.findById(req.params.id);
+    if (!message || message.messageType !== 'voice' || message.deletedForEveryone) {
+      return res.status(404).json({ success: false, message: 'Voice message not found' });
+    }
+
+    const conversation = await Conversation.findById(message.conversation).select('participants').lean();
+    const userIdStr = req.user._id.toString();
+    const isParticipant = conversation?.participants?.some((p) => p.toString() === userIdStr);
+    if (!isParticipant) {
+      return res.status(403).json({ success: false, message: 'Unauthorized' });
+    }
+
+    await Message.updateOne(
+      { _id: message._id },
+      { $addToSet: { 'voice.playedBy': req.user._id, readBy: req.user._id, deliveredTo: req.user._id } }
+    );
+
+    const populated = await Message.findById(message._id).populate('sender', 'name avatar');
+    const io = req.app.get('io');
+    if (io) {
+      io.to(`conv_${message.conversation}`).emit('message_updated', populated);
+    }
+
+    res.json({ success: true, message: populated });
   } catch (error) {
     next(error);
   }

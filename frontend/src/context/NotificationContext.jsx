@@ -222,9 +222,9 @@ export const NotificationProvider = ({ children }) => {
   };
 
   const renderPreviewIcon = (type) => {
-    if (type === 'voice') return <Mic className="w-3.5 h-3.5 text-emerald-600 shrink-0" />;
-    if (type === 'offer') return <Tag className="w-3.5 h-3.5 text-slate-500 shrink-0" />;
-    if (type === 'meetup_proposal') return <MapPin className="w-3.5 h-3.5 text-emerald-600 shrink-0" />;
+    if (type === 'voice') return <Mic className="w-3.5 h-3.5 text-brand-600 shrink-0" />;
+    if (type === 'offer') return <Tag className="w-3.5 h-3.5 text-amber-600 shrink-0" />;
+    if (type === 'meetup_proposal') return <MapPin className="w-3.5 h-3.5 text-blue-500 shrink-0" />;
     return <MessageSquare className="w-3.5 h-3.5 text-slate-400 shrink-0" />;
   };
 

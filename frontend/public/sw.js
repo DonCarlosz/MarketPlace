@@ -1,6 +1,6 @@
-// oBuy Progressive Web App Service Worker (v9: Offline Shell + Web Push + Web Share Target + iOS Zero-Zoom Guards)
-const STATIC_CACHE = 'obuy-static-v9';
-const RUNTIME_CACHE = 'obuy-runtime-v9';
+// oBuy Progressive Web App Service Worker (v10: Offline Shell + Web Push + Web Share Target + WhatsApp-Smooth Chat)
+const STATIC_CACHE = 'obuy-static-v10';
+const RUNTIME_CACHE = 'obuy-runtime-v10';
 const SHARE_TARGET_CACHE = 'obuy-share-target-v1';
 
 const PRECACHE_ASSETS = [
