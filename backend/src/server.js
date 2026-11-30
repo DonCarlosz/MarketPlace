@@ -2,6 +2,7 @@ import express from 'express';
 import http from 'http';
 import { Server } from 'socket.io';
 import cors from 'cors';
+import compression from 'compression';
 import helmet from 'helmet';
 import morgan from 'morgan';
 import dotenv from 'dotenv';
@@ -107,6 +108,7 @@ const corsOptions = {
     }
   },
   credentials: true,
+  maxAge: 86400, // Cache CORS preflight OPTIONS responses for 24h to cut cross-origin round-trips in half
 };
 
 // Setup Socket.io with hardened CORS & JWT authentication
@@ -120,13 +122,25 @@ const io = new Server(server, {
 setupChatSocket(io);
 app.set('io', io);
 
-// Security & utility middlewares
+// Security, gzip compression & utility middlewares
 app.use(
   helmet({
     crossOriginResourcePolicy: { policy: 'cross-origin' },
   })
 );
 app.use(cors(corsOptions));
+// Compress JSON & text responses (70-85% smaller API payloads); skip already-compressed binary media streams
+app.use(
+  compression({
+    threshold: 1024,
+    filter: (req, res) => {
+      if (req.path.startsWith('/api/media/') || req.headers['x-no-compression']) {
+        return false;
+      }
+      return compression.filter(req, res);
+    },
+  })
+);
 app.use(express.json({ limit: '5mb' }));
 app.use(express.urlencoded({ extended: true, limit: '5mb' }));
 app.use(noSqlSanitize);

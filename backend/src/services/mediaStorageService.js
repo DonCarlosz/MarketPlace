@@ -1,5 +1,6 @@
 import { v2 as cloudinary } from 'cloudinary';
 import Media from '../models/Media.js';
+import { evictCachedMedia } from '../routes/mediaRoutes.js';
 
 let configuredSignature = null;
 
@@ -179,6 +180,7 @@ export async function deleteMediaAsset(url) {
     // 1. Legacy MongoDB Media document
     const localMatch = trimmed.match(/\/api\/media\/([a-zA-Z0-9._-]+)$/);
     if (localMatch) {
+      evictCachedMedia(localMatch[1]);
       const res = await Media.deleteOne({ filename: localMatch[1] });
       return res.deletedCount > 0;
     }

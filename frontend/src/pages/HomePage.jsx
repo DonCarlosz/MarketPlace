@@ -136,6 +136,7 @@ export default function HomePage() {
  }, [searchParams, setMode, setSelectedCategory, setSearchQuery, setSearchParams]);
 
  const socketRef = useRef(null);
+ const fetchAbortRef = useRef(null);
  const categories = CATEGORIES_BY_MODE[mode] || CATEGORIES_BY_MODE['second-hand'];
 
  // Current active city for proximity
@@ -193,6 +194,15 @@ export default function HomePage() {
  const cacheKey = getCacheKey();
  const cachedFeed = !append ? unpackCachedFeed(listingsCache.get(cacheKey)) : null;
 
+ // Cancel any superseded non-append request so rapid tab/filter clicks never race
+ if (!append && fetchAbortRef.current) {
+ fetchAbortRef.current.abort();
+ }
+ const controller = !append ? new AbortController() : null;
+ if (controller) {
+ fetchAbortRef.current = controller;
+ }
+
  if (!append) {
  if (cachedFeed && cachedFeed.items.length >= 0) {
  setListings(cachedFeed.items);
@@ -201,6 +211,7 @@ export default function HomePage() {
  setCurrentPage(cachedFeed.currentPage);
  setLoading(false);
  } else if (!silent) {
+ setListings([]);
  setLoading(true);
  }
  } else {
@@ -235,7 +246,11 @@ export default function HomePage() {
  params.radiusKm = Number(radiusKm);
  }
 
- const res = await API.get('/listings', { params });
+ const res = await API.get('/listings', {
+ params,
+ ...(controller ? { signal: controller.signal } : {}),
+ });
+ if (controller?.signal.aborted) return;
  if (res.data?.success) {
  let freshListings = res.data.listings || [];
 
@@ -298,13 +313,16 @@ export default function HomePage() {
  }
  }
  } catch (err) {
+ if (err?.name === 'CanceledError' || err?.code === 'ERR_CANCELED') return;
  console.error('Failed to fetch listings:', err);
  if (!cachedFeed && !append) {
  setError('Could not load listings. Please check if backend is running.');
  }
  } finally {
+ if (!controller || fetchAbortRef.current === controller) {
  setLoading(false);
  setLoadingMore(false);
+ }
  }
  };
 
@@ -403,10 +421,11 @@ export default function HomePage() {
  };
  }, [mode, user]);
 
- // Fetch listings on filter or search change
+ // Fetch listings on filter or search change (0ms instant cache return on fresh Back/tab return!)
  useEffect(() => {
  const cacheKey = getCacheKey();
  const cachedFeed = unpackCachedFeed(listingsCache.get(cacheKey));
+ const isFreshHit = listingsCache.isFresh(cacheKey, 45000);
 
  if (cachedFeed) {
  setListings(cachedFeed.items);
@@ -414,13 +433,26 @@ export default function HomePage() {
  setTotalPages(cachedFeed.totalPages);
  setCurrentPage(cachedFeed.currentPage);
  setLoading(false);
+ if (isFreshHit) {
+ return undefined;
+ }
+ } else {
+ // Immediately swap to shimmer skeletons instead of keeping previous tab cards visibly stale
+ setListings([]);
+ setLoading(true);
  }
 
+ const delayMs = searchQuery.trim() ? 220 : 0;
  const timer = setTimeout(() => {
  fetchListings(Boolean(cachedFeed), 1, false);
- }, 180);
+ }, delayMs);
 
- return () => clearTimeout(timer);
+ return () => {
+ clearTimeout(timer);
+ if (fetchAbortRef.current) {
+ fetchAbortRef.current.abort();
+ }
+ };
  }, [mode, selectedCategory, searchQuery, sortBy, radiusKm, conditionFilter, priceFilter, activeCity, user]);
 
  const handleSearchSubmit = (e) => {
@@ -639,7 +671,7 @@ export default function HomePage() {
  <select
  value={sortBy}
  onChange={(e) => setSortBy(e.target.value)}
- className="bg-white border border-slate-300 text-xs font-semibold rounded-xl px-2.5 sm:px-3 py-1.5 text-slate-700 focus:outline-none cursor-pointer min-w-0 max-w-[165px] sm:max-w-none truncate"
+ className="bg-white border border-slate-300 text-xs font-semibold rounded-xl px-2.5 sm:px-3 py-1.5 text-slate-700 focus:outline-none cursor-pointer min-w-0"
  >
  <option value="newest">Sort: Newest</option>
  <option value="price-low">Price: Low to High</option>

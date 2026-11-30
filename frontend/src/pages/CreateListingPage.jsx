@@ -870,7 +870,7 @@ export default function CreateListingPage() {
  : 'e.g., Apple iPhone 14 Pro Max 256GB Deep Purple Unlocked'
  }
  maxLength={80}
- className="w-full text-sm sm:text-base font-medium border border-slate-300 rounded-2xl p-4 focus:outline-none focus:border-brand-600 focus:ring-2 focus:ring-brand-100 transition"
+ className="w-full text-xs sm:text-sm font-medium border border-slate-300 rounded-2xl p-4 focus:outline-none focus:border-brand-600 focus:ring-2 focus:ring-brand-100 transition"
  />
 
  <div className="p-3 bg-slate-50 border border-slate-200/90 rounded-2xl flex items-start gap-2.5 text-xs text-slate-600">
@@ -1221,7 +1221,7 @@ export default function CreateListingPage() {
  onChange={(e) => setPrice(e.target.value)}
  placeholder="e.g., 45000 (0 for Free)"
  required
- className="w-full pl-8 pr-4 py-3.5 text-base font-bold border border-slate-300 rounded-2xl focus:outline-none focus:border-brand-600"
+ className="w-full pl-8 pr-4 py-3.5 text-sm font-bold border border-slate-300 rounded-2xl focus:outline-none focus:border-brand-600"
  />
  </div>
  {price && !isNaN(Number(price)) && (

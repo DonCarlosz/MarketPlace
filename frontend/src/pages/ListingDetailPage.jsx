@@ -129,26 +129,34 @@ export default function ListingDetailPage() {
 
  useEffect(() => {
  const cached = id ? listingDetailCache.get(id) : null;
+ const isFreshHit = id ? listingDetailCache.isFresh(id, 45000) : false;
+
  if (cached) {
  setListing(cached.listing);
  setRelatedListings(cached.related || []);
  setSellerStats(cached.sellerStats || null);
  setLoading(false);
+ if (isFreshHit) {
+ return undefined;
+ }
  } else {
  setLoading(true);
  }
 
+ let cancelled = false;
  const fetchListing = async () => {
  try {
  const res = await API.get(`/listings/${id}`);
- if (res.data?.success) {
+ if (!cancelled && res.data?.success) {
  const fetchedListing = res.data.listing;
  const fetchedStats = res.data.sellerStats || null;
  setListing(fetchedListing);
  setSellerStats(fetchedStats);
 
- // Fetch related listings
- let related = [];
+ // Use backend-bundled relatedListings (single round-trip! Eliminates 3s sequential waterfall)
+ let related = Array.isArray(res.data.relatedListings) ? res.data.relatedListings : null;
+ if (related === null) {
+ related = [];
  try {
  const relatedRes = await API.get('/listings', {
  params: {
@@ -157,25 +165,32 @@ export default function ListingDetailPage() {
  limit: 8,
  },
  });
- if (relatedRes.data?.success) {
+ if (!cancelled && relatedRes.data?.success) {
  related = (relatedRes.data.listings || []).filter(
  (item) => item._id !== fetchedListing._id
  );
- setRelatedListings(related);
  }
  } catch {
  // Ignore related fetch failure
  }
+ }
 
+ if (!cancelled) {
+ setRelatedListings(related);
  listingDetailCache.set(id, { listing: fetchedListing, related, sellerStats: fetchedStats });
  }
+ }
  } catch (err) {
- console.error('Error fetching listing details:', err);
+ if (!cancelled) console.error('Error loading listing detail:', err);
  } finally {
- setLoading(false);
+ if (!cancelled) setLoading(false);
  }
  };
- fetchListing();
+
+ if (id) fetchListing();
+ return () => {
+ cancelled = true;
+ };
  }, [id]);
 
  const handleStartChat = async () => {
@@ -892,7 +907,7 @@ export default function ListingDetailPage() {
  onChange={(e) => setOfferAmount(e.target.value)}
  required
  min={1}
- className="w-full text-base font-bold text-slate-900 border-2 border-brand-200 focus:border-brand-600 rounded-2xl p-2.5 focus:outline-none focus:ring-4 focus:ring-brand-100 transition"
+ className="w-full text-sm font-bold text-slate-900 border-2 border-brand-200 focus:border-brand-600 rounded-2xl p-2.5 focus:outline-none focus:ring-4 focus:ring-brand-100 transition"
  />
  </div>
 

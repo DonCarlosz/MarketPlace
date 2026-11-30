@@ -2,7 +2,7 @@ import React, { memo, useState } from 'react';
 import { Link } from 'react-router-dom';
 import { formatPrice } from '../utils/format';
 import { useFavorites } from '../context/FavoritesContext';
-import { resolveMediaUrl } from '../services/api';
+import { resolveMediaUrl, optimizeImageUrl } from '../services/api';
 import { hapticTap } from '../utils/haptics';
 import {
   MapPin,
@@ -46,10 +46,11 @@ const ListingCard = memo(function ListingCard({ listing, layout = 'grid', ownerA
   } = listing;
 
   const favorited = isFavorite(_id);
-  const imageUrl =
+  const rawImageUrl =
     images && images.length > 0 && images[0]?.url
       ? resolveMediaUrl(images[0].url, FALLBACK_IMAGE)
       : FALLBACK_IMAGE;
+  const imageUrl = optimizeImageUrl(rawImageUrl, 480);
 
   const handleFavoriteClick = (e) => {
     e.preventDefault();

@@ -9,6 +9,7 @@ let activeVoiceAudio = null;
 const PLAYBACK_RATES = [1, 1.5, 2];
 
 export default function VoiceMessageBubble({
+  messageId = null,
   voice,
   isMe,
   timestamp = '',
@@ -21,11 +22,26 @@ export default function VoiceMessageBubble({
 }) {
   const audioRef = useRef(null);
   const playedNotifiedRef = useRef(false);
+
+  // Store mutable props in refs so parent re-renders, speed changes, or listened acks NEVER tear down/pause audio
+  const playbackRateRef = useRef(1);
+  const isMeRef = useRef(isMe);
+  const isPlayedRef = useRef(isPlayed);
+  const onPlayedRef = useRef(onPlayed);
+  const messageIdRef = useRef(messageId);
+
+  isMeRef.current = isMe;
+  isPlayedRef.current = isPlayed;
+  onPlayedRef.current = onPlayed;
+  messageIdRef.current = messageId;
+
   const [playing, setPlaying] = useState(false);
   const [currentTime, setCurrentTime] = useState(0);
   const [duration, setDuration] = useState(Number(voice?.duration) || 0);
   const [playbackRate, setPlaybackRate] = useState(1);
   const [loadError, setLoadError] = useState(false);
+
+  playbackRateRef.current = playbackRate;
 
   const rawUrl = voice?.url || '';
   const src = rawUrl.startsWith('blob:') ? rawUrl : resolveMediaUrl(rawUrl);
@@ -35,30 +51,49 @@ export default function VoiceMessageBubble({
     [voice?.waveform, rawUrl, voice?.duration]
   );
 
+  // Reset playback visual state ONLY when the audio source URL actually changes
   useEffect(() => {
     setLoadError(false);
     setPlaying(false);
     setCurrentTime(0);
     setDuration(Number(voice?.duration) || 0);
     playedNotifiedRef.current = false;
-  }, [src, voice?.duration]);
+  }, [src]);
 
+  // Sync updated metadata duration without disturbing active playback
+  useEffect(() => {
+    const incomingDur = Number(voice?.duration);
+    if (Number.isFinite(incomingDur) && incomingDur > 0) {
+      setDuration((prev) => (prev > 0 ? prev : incomingDur));
+    }
+  }, [voice?.duration]);
+
+  // Update playback rate smoothly without re-binding listeners or pausing audio
   useEffect(() => {
     const audio = audioRef.current;
     if (!audio) return;
-    audio.playbackRate = playbackRate;
-  }, [playbackRate, src]);
+    try {
+      audio.playbackRate = playbackRate;
+    } catch {
+      // Ignore unsupported rate error
+    }
+  }, [playbackRate]);
 
+  // Bind HTML5 <audio> listeners strictly to [src] so re-renders NEVER pause playback
   useEffect(() => {
     const audio = audioRef.current;
-    if (!audio) return;
+    if (!audio) return undefined;
 
     const syncDuration = () => {
       if (Number.isFinite(audio.duration) && audio.duration > 0) {
         setDuration(audio.duration);
       }
     };
-    const onTimeUpdate = () => setCurrentTime(audio.currentTime || 0);
+    const onTimeUpdate = () => {
+      if (Number.isFinite(audio.currentTime)) {
+        setCurrentTime(audio.currentTime);
+      }
+    };
     const onEnded = () => {
       if (activeVoiceAudio === audio) activeVoiceAudio = null;
       setPlaying(false);
@@ -73,13 +108,19 @@ export default function VoiceMessageBubble({
         activeVoiceAudio.pause();
       }
       activeVoiceAudio = audio;
-      audio.playbackRate = playbackRate;
+      try {
+        audio.muted = false;
+        audio.volume = 1;
+        audio.playbackRate = playbackRateRef.current;
+      } catch {
+        // Non-blocking
+      }
       setLoadError(false);
       setPlaying(true);
 
-      if (!isMe && !isPlayed && !playedNotifiedRef.current) {
+      if (!isMeRef.current && !isPlayedRef.current && !playedNotifiedRef.current) {
         playedNotifiedRef.current = true;
-        onPlayed?.();
+        onPlayedRef.current?.(messageIdRef.current);
       }
     };
     const onError = () => {
@@ -109,9 +150,9 @@ export default function VoiceMessageBubble({
       audio.removeEventListener('play', onPlay);
       audio.removeEventListener('error', onError);
     };
-  }, [src, playbackRate, isMe, isPlayed, onPlayed]);
+  }, [src]);
 
-  // Keep audio.play() synchronous inside the tap gesture (required for iOS Safari)
+  // Keep audio.play() synchronous inside the user tap gesture (mandatory for iOS Safari / PWA)
   const togglePlay = () => {
     const audio = audioRef.current;
     if (!audio || !src) return;
@@ -126,12 +167,28 @@ export default function VoiceMessageBubble({
     }
     activeVoiceAudio = audio;
 
-    if (audio.ended || (duration > 0 && audio.currentTime >= duration)) {
+    // Recover cleanly if a previous network hiccup or cold start left the audio element errored
+    if (audio.error || loadError) {
+      setLoadError(false);
+      audio.load();
+    }
+
+    const effectiveDur =
+      Number.isFinite(audio.duration) && audio.duration > 0 ? audio.duration : duration;
+
+    if (audio.ended || (effectiveDur > 0 && audio.currentTime >= effectiveDur - 0.05)) {
       audio.currentTime = 0;
       setCurrentTime(0);
     }
 
-    audio.playbackRate = playbackRate;
+    try {
+      audio.muted = false;
+      audio.volume = 1;
+      audio.playbackRate = playbackRateRef.current;
+    } catch {
+      // Non-blocking
+    }
+
     const playPromise = audio.play();
     if (playPromise && typeof playPromise.catch === 'function') {
       playPromise.catch(() => {
@@ -143,20 +200,37 @@ export default function VoiceMessageBubble({
 
   const handleSeek = (e) => {
     const audio = audioRef.current;
-    if (!audio || !duration) return;
+    if (!audio) return;
+    const effectiveDur =
+      Number.isFinite(audio.duration) && audio.duration > 0 ? audio.duration : duration;
+    if (!Number.isFinite(effectiveDur) || effectiveDur <= 0) return;
+
     const rect = e.currentTarget.getBoundingClientRect();
+    if (!rect.width) return;
     const ratio = Math.max(0, Math.min(1, (e.clientX - rect.left) / rect.width));
-    audio.currentTime = ratio * duration;
-    setCurrentTime(audio.currentTime);
+    const targetTime = ratio * effectiveDur;
+    if (Number.isFinite(targetTime)) {
+      try {
+        audio.currentTime = targetTime;
+        setCurrentTime(targetTime);
+      } catch {
+        // Ignore seek before metadata ready
+      }
+    }
   };
 
   const cycleSpeed = (e) => {
     e.stopPropagation();
     const idx = PLAYBACK_RATES.indexOf(playbackRate);
     const nextRate = PLAYBACK_RATES[(idx + 1) % PLAYBACK_RATES.length];
+    playbackRateRef.current = nextRate;
     setPlaybackRate(nextRate);
     if (audioRef.current) {
-      audioRef.current.playbackRate = nextRate;
+      try {
+        audioRef.current.playbackRate = nextRate;
+      } catch {
+        // Non-blocking
+      }
     }
   };
 
@@ -261,7 +335,7 @@ export default function VoiceMessageBubble({
                 {isSending
                   ? 'Sending...'
                   : loadError
-                    ? 'Unavailable'
+                    ? 'Tap to retry'
                     : formatVoiceDuration(displayedSeconds)}
               </span>
             </span>

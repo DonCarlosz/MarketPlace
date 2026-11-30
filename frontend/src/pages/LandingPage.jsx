@@ -177,7 +177,12 @@ export default function LandingPage() {
  setLoading(false);
  }
  });
+ // Skip redundant network re-fetch if featured feed was loaded within the last 45 seconds
+ if (!landingRouteCache.isFresh('featured', 45000)) {
  fetchListingsData(null, null, Boolean(landingRouteCache.get('featured')));
+ } else {
+ setLoading(false);
+ }
  const onOnline = () => fetchListingsData(null, null, true);
  window.addEventListener('obuy:online', onOnline);
  return () => {
@@ -283,8 +288,9 @@ export default function LandingPage() {
  >
  <div className="w-28 h-28 sm:w-32 sm:h-32 md:w-36 md:h-36 lg:w-40 lg:h-40 flex items-center justify-center p-2.5 bg-white rounded-2xl border border-slate-200/90 overflow-hidden">
  <img
- src="https://images.unsplash.com/photo-1555041469-a586c61ea9bc?auto=format&fit=crop&w=500&q=80"
+ src="https://images.unsplash.com/photo-1555041469-a586c61ea9bc?auto=format&fit=crop&w=360&q=75"
  alt="Home and Garden"
+ decoding="async"
  className="w-full h-full object-cover rounded-xl"
  />
  </div>
@@ -307,8 +313,9 @@ export default function LandingPage() {
  >
  <div className="w-28 h-28 sm:w-32 sm:h-32 md:w-36 md:h-36 lg:w-40 lg:h-40 flex items-center justify-center p-2.5 bg-white rounded-2xl border border-slate-200/90 overflow-hidden">
  <img
- src="https://images.unsplash.com/photo-1543163521-1bf539c55dd2?auto=format&fit=crop&w=500&q=80"
+ src="https://images.unsplash.com/photo-1543163521-1bf539c55dd2?auto=format&fit=crop&w=360&q=75"
  alt="Fashion & Wears"
+ decoding="async"
  className="w-full h-full object-cover rounded-xl"
  />
  </div>
@@ -331,8 +338,9 @@ export default function LandingPage() {
  >
  <div className="w-28 h-28 sm:w-32 sm:h-32 md:w-36 md:h-36 lg:w-40 lg:h-40 flex items-center justify-center p-2.5 bg-white rounded-2xl border border-slate-200/90 overflow-hidden">
  <img
- src="https://images.unsplash.com/photo-1505740420928-5e560c06d30e?auto=format&fit=crop&w=500&q=80"
+ src="https://images.unsplash.com/photo-1505740420928-5e560c06d30e?auto=format&fit=crop&w=360&q=75"
  alt="Tech & Tools"
+ decoding="async"
  className="w-full h-full object-cover rounded-xl"
  />
  </div>
@@ -350,8 +358,10 @@ export default function LandingPage() {
  return (
  <div className="w-full h-full relative overflow-hidden">
  <img
- src="https://images.unsplash.com/photo-1529156069898-49953e39b3ac?auto=format&fit=crop&w=1800&q=80"
+ src="https://images.unsplash.com/photo-1529156069898-49953e39b3ac?auto=format&fit=crop&w=1000&q=75"
  alt="Community Life and Meetups"
+ loading="lazy"
+ decoding="async"
  className="absolute inset-0 w-full h-full object-cover"
  />
  <div className="absolute inset-0 bg-gradient-to-r from-black/85 via-black/55 to-transparent" />
@@ -1007,8 +1017,10 @@ export default function LandingPage() {
  <section className="max-w-7xl mx-auto px-4 sm:px-6 lg:px-8 w-full pt-10 sm:pt-12 overflow-hidden">
  <div className="relative rounded-2xl sm:rounded-3xl overflow-hidden bg-slate-900 text-white min-h-[220px] sm:min-h-[250px] flex items-center">
  <img
- src="https://images.unsplash.com/photo-1511632765486-a01980e01a18?auto=format&fit=crop&w=1600&q=80"
+ src="https://images.unsplash.com/photo-1511632765486-a01980e01a18?auto=format&fit=crop&w=1000&q=75"
  alt="Community Perks"
+ loading="lazy"
+ decoding="async"
  className="absolute inset-0 w-full h-full object-cover opacity-35"
  />
  <div className="absolute inset-0 bg-gradient-to-r from-slate-950 via-slate-900/80 to-transparent" />

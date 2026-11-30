@@ -28,6 +28,7 @@ function scheduleIdbWrite(namespace, store) {
 
 const createPersistedCache = (namespace, maxEntries = 30) => {
   const store = new Map();
+  const timestamps = new Map();
   let hydrated = false;
   const listeners = new Set();
 
@@ -55,12 +56,15 @@ const createPersistedCache = (namespace, maxEntries = 30) => {
         for (const [k, v] of record.entries) {
           if (!store.has(k)) {
             store.set(k, v);
+            // Treat IDB-hydrated data as stale for live revalidation while still rendering instantly
+            timestamps.set(k, 0);
             changed = true;
           }
         }
         while (store.size > maxEntries) {
           const oldestKey = store.keys().next().value;
           store.delete(oldestKey);
+          timestamps.delete(oldestKey);
         }
         if (changed) notify();
       })
@@ -79,33 +83,39 @@ const createPersistedCache = (namespace, maxEntries = 30) => {
       store.set(key, value);
       return value;
     },
+    isFresh(key, freshMs = 45000) {
+      if (!key || !store.has(key)) return false;
+      const ts = timestamps.get(key) || 0;
+      return ts > 0 && Date.now() - ts < freshMs;
+    },
     set(key, value) {
       if (!key) return;
       if (store.has(key)) store.delete(key);
       store.set(key, value);
+      timestamps.set(key, Date.now());
       if (store.size > maxEntries) {
         const oldestKey = store.keys().next().value;
         store.delete(oldestKey);
+        timestamps.delete(oldestKey);
       }
       scheduleIdbWrite(namespace, store);
     },
     delete(key) {
       if (!key) return;
+      timestamps.delete(key);
       if (store.delete(key)) {
         scheduleIdbWrite(namespace, store);
       }
     },
     clear() {
       store.clear();
+      timestamps.clear();
       if (typeof indexedDB !== 'undefined') {
         idbDel(`${IDB_PREFIX}${namespace}`).catch(() => {});
       }
     },
     subscribe(listener) {
       listeners.add(listener);
-      if (hydrated && store.size > 0) {
-        // Already hydrated synchronously
-      }
       return () => listeners.delete(listener);
     },
   };

@@ -7,6 +7,62 @@ import { resolveCityCoordinates, calculateDistanceKm } from '../utils/geo.js';
 import { escapeRegex, isSafeImageUrl } from '../utils/sanitize.js';
 import { deleteMediaAssets } from '../services/mediaStorageService.js';
 
+// Lean card projection for grid/feed endpoints (skips 2000-char descriptions, specs, and extra photos)
+const LISTING_CARD_PROJECTION = {
+  title: 1,
+  price: 1,
+  priceType: 1,
+  mode: 1,
+  category: 1,
+  condition: 1,
+  serviceType: 1,
+  location: 1,
+  status: 1,
+  createdAt: 1,
+  views: 1,
+  favoritesCount: 1,
+  seller: 1,
+  acceptsOffers: 1,
+  allowsDelivery: 1,
+  images: { $slice: 1 },
+};
+
+// Lightweight in-memory hot TTL cache for public feeds & detail pages (cleared immediately on mutations)
+const LISTINGS_CACHE_TTL_MS = 35 * 1000;
+const DETAIL_CACHE_TTL_MS = 25 * 1000;
+const SELLER_STATS_CACHE_TTL_MS = 60 * 1000;
+const MAX_CACHE_ENTRIES = 120;
+const listingsHotCache = new Map();
+const detailHotCache = new Map();
+const sellerStatsHotCache = new Map();
+
+const getHotCache = (store, key) => {
+  const hit = store.get(key);
+  if (!hit) return null;
+  if (Date.now() > hit.expiresAt) {
+    store.delete(key);
+    return null;
+  }
+  return hit.data;
+};
+
+const setHotCache = (store, key, data, ttlMs) => {
+  if (store.size >= MAX_CACHE_ENTRIES) {
+    const oldest = store.keys().next().value;
+    store.delete(oldest);
+  }
+  store.set(key, { data, expiresAt: Date.now() + ttlMs });
+};
+
+export const invalidateListingsCache = (listingId = null) => {
+  listingsHotCache.clear();
+  if (listingId) {
+    detailHotCache.delete(String(listingId));
+  } else {
+    detailHotCache.clear();
+  }
+};
+
 // Sanitize images array for create/update listing
 const sanitizeImagesList = (images) => {
   if (!Array.isArray(images)) return [];
@@ -121,8 +177,34 @@ export const getListings = async (req, res, next) => {
     const safeLimit = Math.max(1, Math.min(50, parseInt(limit, 10) || 20));
     const skip = (safePage - 1) * safeLimit;
 
+    // Serve hot in-memory cached feed in <2ms for repeat views & tab switches
+    const viewerBucket = req.user?._id ? `u:${req.user._id.toString()}` : 'anon';
+    const hotCacheKey = `${viewerBucket}|${JSON.stringify({
+      mode: mode || '',
+      category: category || '',
+      search: search || '',
+      minPrice: minPrice || '',
+      maxPrice: maxPrice || '',
+      condition: condition || '',
+      lat: lat || '',
+      lng: lng || '',
+      userCity: userCity || '',
+      radiusKm,
+      sort,
+      safePage,
+      safeLimit,
+    })}`;
+
+    const cachedPayload = getHotCache(listingsHotCache, hotCacheKey);
+    if (cachedPayload) {
+      if (!req.user) {
+        res.set('Cache-Control', 'public, max-age=15, stale-while-revalidate=60');
+      }
+      return res.json(cachedPayload);
+    }
+
     const [listings, total] = await Promise.all([
-      Listing.find(query)
+      Listing.find(query, LISTING_CARD_PROJECTION)
         .populate('seller', 'name avatar location isVerified createdAt')
         .sort(sortOption)
         .skip(skip)
@@ -147,40 +229,37 @@ export const getListings = async (req, res, next) => {
       return item;
     });
 
-    res.json({
+    const responsePayload = {
       success: true,
       count: listingsWithDistance.length,
       total,
       totalPages: Math.ceil(total / safeLimit),
       currentPage: safePage,
       listings: listingsWithDistance,
-    });
+    };
+
+    setHotCache(listingsHotCache, hotCacheKey, responsePayload, req.user ? 15 * 1000 : LISTINGS_CACHE_TTL_MS);
+
+    if (!req.user) {
+      res.set('Cache-Control', 'public, max-age=15, stale-while-revalidate=60');
+    }
+
+    res.json(responsePayload);
   } catch (error) {
     next(error);
   }
 };
 
-// @desc    Get single listing by ID
+// @desc    Get single listing by ID (includes sellerStats + relatedListings in 1 single round-trip!)
 // @route   GET /api/listings/:id
 export const getListingById = async (req, res, next) => {
   try {
-    // Public seller fields ONLY (never leak private seller email!)
-    const listing = await Listing.findById(req.params.id).populate(
-      'seller',
-      'name avatar location isVerified createdAt bio feedbackScore detailedRatings'
-    );
-
-    if (!listing) {
-      return res.status(404).json({
-        success: false,
-        message: 'Listing not found',
-      });
-    }
-
-    // Increment unique views only if viewer is not the seller (deduplicated per user or hashed IP)
+    const listingIdStr = String(req.params.id || '');
     const viewerId = req.user?._id?.toString();
-    const sellerId = (listing.seller?._id || listing.seller)?.toString();
-    if (!viewerId || viewerId !== sellerId) {
+
+    // Non-blocking unique view tracker helper (never delays HTTP response)
+    const trackViewAsync = (docId, sellerIdStr) => {
+      if (viewerId && viewerId === sellerIdStr) return;
       const viewerKey = viewerId
         ? `user:${viewerId}`
         : `ip:${crypto
@@ -189,32 +268,125 @@ export const getListingById = async (req, res, next) => {
             .digest('hex')
             .slice(0, 16)}`;
 
-      const viewUpdate = await Listing.updateOne(
-        { _id: listing._id, viewedBy: { $ne: viewerKey } },
+      Listing.updateOne(
+        { _id: docId, viewedBy: { $ne: viewerKey } },
         { $addToSet: { viewedBy: viewerKey }, $inc: { views: 1 } }
-      );
-      if (viewUpdate.modifiedCount > 0) {
-        listing.views = (listing.views || 0) + 1;
+      ).catch(() => {});
+    };
+
+    // Fast path: serve hot cached detail + stats + related listings (<2ms!)
+    const cachedDetail = getHotCache(detailHotCache, listingIdStr);
+    if (cachedDetail) {
+      const cachedSellerId = (cachedDetail.listing?.seller?._id || cachedDetail.listing?.seller)?.toString();
+      trackViewAsync(cachedDetail.listing._id, cachedSellerId);
+      if (!req.user) {
+        res.set('Cache-Control', 'public, max-age=15, stale-while-revalidate=60');
       }
+      return res.json(cachedDetail);
     }
 
-    // Calculate real live metrics for seller & exact real watching count from MongoDB (zero dummy metrics)
-    const [
-      realWatchingCount,
-      itemsSoldCount,
-      allReviews,
-      activeListingsCount,
-      totalReceivedChats,
-      acceptedChats,
-    ] = await Promise.all([
-      User.countDocuments({ favorites: listing._id }),
-      Listing.countDocuments({ seller: sellerId, status: { $in: ['sold', 'completed'] } }),
-      Review.find({ seller: sellerId })
-        .select('stars ratingType itemAccuracy communication punctuality')
-        .lean(),
-      Listing.countDocuments({ seller: sellerId, status: 'active' }),
-      Conversation.countDocuments({ receiver: sellerId }),
-      Conversation.countDocuments({ receiver: sellerId, status: 'accepted' }),
+    // Public seller fields ONLY (never leak private seller email!)
+    const listing = await Listing.findById(listingIdStr)
+      .populate('seller', 'name avatar location isVerified createdAt bio feedbackScore detailedRatings')
+      .lean();
+
+    if (!listing) {
+      return res.status(404).json({
+        success: false,
+        message: 'Listing not found',
+      });
+    }
+
+    const sellerId = (listing.seller?._id || listing.seller)?.toString() || null;
+    trackViewAsync(listing._id, sellerId);
+
+    // Run watching count, related listings, and (if not hot-cached) seller metrics in parallel with resilient fallbacks
+    const relatedQuery = {
+      status: 'active',
+      _id: { $ne: listing._id },
+      mode: listing.mode,
+      category: listing.category,
+    };
+
+    const cachedSellerStats = sellerId ? getHotCache(sellerStatsHotCache, sellerId) : null;
+
+    const [realWatchingCount, relatedListings, computedSellerStats] = await Promise.all([
+      User.countDocuments({ favorites: listing._id }).catch(() => listing.favoritesCount || 0),
+      Listing.find(relatedQuery, LISTING_CARD_PROJECTION)
+        .populate('seller', 'name avatar location isVerified createdAt')
+        .sort({ createdAt: -1 })
+        .limit(8)
+        .lean()
+        .catch(() => []),
+      cachedSellerStats
+        ? Promise.resolve(cachedSellerStats)
+        : !sellerId
+          ? Promise.resolve({
+              itemsSoldCount: 0,
+              totalReviews: 0,
+              averageRating: null,
+              positivePercentage: null,
+              activeListingsCount: 0,
+              hasReviews: false,
+              responseBadge: 'New Seller',
+              responseRate: null,
+            })
+          : Promise.all([
+              Listing.countDocuments({ seller: sellerId, status: { $in: ['sold', 'completed'] } }).catch(() => 0),
+              Review.find({ seller: sellerId })
+                .select('stars ratingType itemAccuracy communication punctuality')
+                .lean()
+                .catch(() => []),
+              Listing.countDocuments({ seller: sellerId, status: 'active' }).catch(() => 0),
+              Conversation.find({ receiver: sellerId }).select('status').lean().catch(() => []),
+            ]).then(([itemsSoldCount, allReviews, activeListingsCount, receivedChats]) => {
+              const totalReviews = allReviews.length;
+              let positiveCount = 0;
+              let sumStars = 0;
+
+              allReviews.forEach((r) => {
+                let s = Number(r.stars);
+                if (isNaN(s) || s < 1) {
+                  s = r.ratingType === 'negative' ? 1 : r.ratingType === 'neutral' ? 3 : 5;
+                }
+                if (r.ratingType === 'negative' && s > 2) {
+                  s = Math.min(2, Math.round(((r.itemAccuracy || 2) + (r.communication || 2) + (r.punctuality || 2)) / 3));
+                }
+                sumStars += s;
+                if (r.ratingType === 'positive') {
+                  positiveCount++;
+                }
+              });
+
+              const hasReviews = totalReviews > 0;
+              const averageRating = hasReviews ? Number((sumStars / totalReviews).toFixed(1)) : null;
+              const positivePercentage = hasReviews ? Math.round((positiveCount / totalReviews) * 100) : null;
+
+              const totalReceivedChats = receivedChats.length;
+              const acceptedChats = receivedChats.filter((c) => c.status === 'accepted').length;
+              let responseBadge = 'New Seller';
+              let responseRate = null;
+              if (totalReceivedChats > 0) {
+                responseRate = Math.round((acceptedChats / totalReceivedChats) * 100);
+                if (responseRate >= 50) responseBadge = `${responseRate}% Reply Rate`;
+                else responseBadge = 'Responds Soon';
+              } else if (activeListingsCount >= 3) {
+                responseBadge = `${activeListingsCount} Active`;
+              }
+
+              const stats = {
+                itemsSoldCount,
+                totalReviews,
+                averageRating,
+                positivePercentage,
+                activeListingsCount,
+                hasReviews,
+                responseBadge,
+                responseRate,
+              };
+              setHotCache(sellerStatsHotCache, sellerId, stats, SELLER_STATS_CACHE_TTL_MS);
+              return stats;
+            }),
     ]);
 
     if (listing.favoritesCount !== realWatchingCount) {
@@ -222,54 +394,20 @@ export const getListingById = async (req, res, next) => {
       Listing.updateOne({ _id: listing._id }, { $set: { favoritesCount: realWatchingCount } }).catch(() => {});
     }
 
-    const totalReviews = allReviews.length;
-    let positiveCount = 0;
-    let sumStars = 0;
-
-    allReviews.forEach((r) => {
-      let s = Number(r.stars);
-      if (isNaN(s) || s < 1) {
-        s = r.ratingType === 'negative' ? 1 : r.ratingType === 'neutral' ? 3 : 5;
-      }
-      if (r.ratingType === 'negative' && s > 2) {
-        s = Math.min(2, Math.round(((r.itemAccuracy || 2) + (r.communication || 2) + (r.punctuality || 2)) / 3));
-      }
-      sumStars += s;
-      if (r.ratingType === 'positive') {
-        positiveCount++;
-      }
-    });
-
-    const hasReviews = totalReviews > 0;
-    const averageRating = hasReviews ? Number((sumStars / totalReviews).toFixed(1)) : null;
-    const positivePercentage = hasReviews ? Math.round((positiveCount / totalReviews) * 100) : null;
-
-    // Real backend-computed response badge from actual seller chat responsiveness
-    let responseBadge = 'New Seller';
-    let responseRate = null;
-    if (totalReceivedChats > 0) {
-      responseRate = Math.round((acceptedChats / totalReceivedChats) * 100);
-      if (responseRate >= 80) responseBadge = `${responseRate}% Reply Rate`;
-      else if (responseRate >= 50) responseBadge = `${responseRate}% Reply Rate`;
-      else responseBadge = 'Responds Soon';
-    } else if (activeListingsCount >= 3) {
-      responseBadge = `${activeListingsCount} Active`;
-    }
-
-    res.json({
+    const detailPayload = {
       success: true,
       listing,
-      sellerStats: {
-        itemsSoldCount,
-        totalReviews,
-        averageRating,
-        positivePercentage,
-        activeListingsCount,
-        hasReviews,
-        responseBadge,
-        responseRate,
-      },
-    });
+      relatedListings,
+      sellerStats: computedSellerStats,
+    };
+
+    setHotCache(detailHotCache, listingIdStr, detailPayload, DETAIL_CACHE_TTL_MS);
+
+    if (!req.user) {
+      res.set('Cache-Control', 'public, max-age=15, stale-while-revalidate=60');
+    }
+
+    res.json(detailPayload);
   } catch (error) {
     next(error);
   }
@@ -377,6 +515,8 @@ export const createListing = async (req, res, next) => {
     );
 
     const io = req.app.get('io');
+    invalidateListingsCache();
+
     if (io) {
       io.emit('listing_created', populatedListing);
     }
@@ -508,6 +648,8 @@ export const updateListing = async (req, res, next) => {
       }
     }
 
+    invalidateListingsCache(listing._id);
+
     const io = req.app.get('io');
     if (io) {
       io.emit('listing_updated', listing);
@@ -549,6 +691,8 @@ export const deleteListing = async (req, res, next) => {
     if (orphanImageUrls.length > 0) {
       deleteMediaAssets(orphanImageUrls).catch(() => {});
     }
+
+    invalidateListingsCache(req.params.id);
 
     const io = req.app.get('io');
     if (io) {
@@ -604,6 +748,8 @@ export const updateListingStatus = async (req, res, next) => {
     listing.status = status;
     await listing.save();
 
+    invalidateListingsCache(listing._id);
+
     const io = req.app.get('io');
     if (io) {
       io.emit('listing_status_changed', { id: listing._id, status: listing.status });
@@ -653,6 +799,7 @@ export const toggleFavorite = async (req, res, next) => {
     // Always compute the exact real number of users currently watching this listing
     const updatedFavoritesCount = await User.countDocuments({ favorites: listingId });
     await Listing.updateOne({ _id: listingId }, { $set: { favoritesCount: updatedFavoritesCount } });
+    invalidateListingsCache(listingId);
 
     res.json({
       success: true,

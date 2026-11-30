@@ -1,6 +1,7 @@
-// oBuy Progressive Web App Service Worker (v10: Offline Shell + Web Push + Web Share Target + WhatsApp-Smooth Chat)
-const STATIC_CACHE = 'obuy-static-v10';
-const RUNTIME_CACHE = 'obuy-runtime-v10';
+// oBuy Progressive Web App Service Worker (v11: Offline Shell + Audio Range Bypass + Cache-First Immutable Media)
+const STATIC_CACHE = 'obuy-static-v11';
+const RUNTIME_CACHE = 'obuy-runtime-v11';
+const MAX_RUNTIME_ENTRIES = 120;
 const SHARE_TARGET_CACHE = 'obuy-share-target-v1';
 
 const PRECACHE_ASSETS = [
@@ -96,7 +97,18 @@ self.addEventListener('fetch', (event) => {
 
   if (request.method !== 'GET') return;
 
-  // Never intercept dynamic API calls, Socket.IO, or browser-extension requests (allow /api/media/ images to cache)
+  // CRITICAL: Never intercept HTTP Range requests or audio/video streams (voice notes require native 206 Range handling on iOS/Chrome)
+  if (
+    request.headers.has('range') ||
+    request.destination === 'audio' ||
+    request.destination === 'video' ||
+    url.pathname.includes('/voice-') ||
+    /\.(mp3|m4a|aac|ogg|wav|webm)$/i.test(url.pathname)
+  ) {
+    return;
+  }
+
+  // Never intercept dynamic API calls, Socket.IO, or browser-extension requests (allow non-audio /api/media/ images to cache)
   if (
     !url.protocol.startsWith('http') ||
     (url.pathname.startsWith('/api') && !url.pathname.startsWith('/api/media/')) ||
@@ -141,7 +153,7 @@ self.addEventListener('fetch', (event) => {
     return;
   }
 
-  // Fonts & Uploaded Images: Stale-while-revalidate with bounded runtime cache
+  // Immutable Uploaded Images & Fonts: Cache-first (prevents duplicate background fetches to Render on every scroll/tab switch)
   if (
     url.pathname.startsWith('/api/media/') ||
     url.pathname.startsWith('/uploads/') ||
@@ -150,16 +162,20 @@ self.addEventListener('fetch', (event) => {
   ) {
     event.respondWith(
       caches.match(request).then((cached) => {
-        const networkPromise = fetch(request)
-          .then((res) => {
-            if (res && res.status === 200) {
-              const copy = res.clone();
-              caches.open(RUNTIME_CACHE).then((cache) => cache.put(request, copy));
-            }
-            return res;
-          })
-          .catch(() => cached);
-        return cached || networkPromise;
+        if (cached) return cached;
+        return fetch(request).then((res) => {
+          if (res && res.status === 200) {
+            const copy = res.clone();
+            caches.open(RUNTIME_CACHE).then(async (cache) => {
+              await cache.put(request, copy);
+              const keys = await cache.keys();
+              if (keys.length > MAX_RUNTIME_ENTRIES) {
+                await Promise.all(keys.slice(0, keys.length - MAX_RUNTIME_ENTRIES).map((k) => cache.delete(k)));
+              }
+            });
+          }
+          return res;
+        });
       })
     );
   }

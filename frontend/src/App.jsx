@@ -21,9 +21,11 @@ import { routeScrollCache } from './utils/routeCache';
 import Navbar from './components/Navbar';
 import BottomNav from './components/BottomNav';
 import Footer from './components/Footer';
-import AuthModal from './components/AuthModal';
-import AIAssistantDrawer from './components/AIAssistantDrawer';
-import IOSInstallModal from './components/IOSInstallModal';
+
+// Lazy-load heavy global overlays so they never bloat the initial entry JS bundle
+const AuthModal = lazy(() => import('./components/AuthModal'));
+const AIAssistantDrawer = lazy(() => import('./components/AIAssistantDrawer'));
+const IOSInstallModal = lazy(() => import('./components/IOSInstallModal'));
 
 // Code-split route pages with background idle preloading for instant zero-flash tab switching
 const loadLandingPage = () => import('./pages/LandingPage');
@@ -196,27 +198,26 @@ function OfflineBanner() {
 }
 
 function AppContent() {
+  const { isAuthModalOpen } = useAuth();
   const location = useLocation();
   const navType = useNavigationType();
   const isChatRoute = location.pathname.startsWith('/messages');
   const isDetailRoute = isDetailStackRoute(location.pathname);
 
-  // Preload core tab chunks during idle time so switching routes never flashes a loader
+  // Gentle bandwidth-aware prefetch of the 2 primary next routes only after initial content settles
   useEffect(() => {
-    const preloadCoreRoutes = () => {
-      loadLandingPage();
+    if (typeof navigator !== 'undefined' && navigator.connection?.saveData) return undefined;
+    const preloadPrimaryNext = () => {
       loadHomePage();
-      loadChatPage();
-      loadProfilePage();
       loadListingDetailPage();
-      loadCreateListingPage();
-      loadFavoritesPage();
     };
-    if (typeof window !== 'undefined' && 'requestIdleCallback' in window) {
-      const idleId = window.requestIdleCallback(preloadCoreRoutes, { timeout: 1500 });
-      return () => window.cancelIdleCallback(idleId);
-    }
-    const timer = setTimeout(preloadCoreRoutes, 600);
+    const timer = setTimeout(() => {
+      if (typeof window !== 'undefined' && 'requestIdleCallback' in window) {
+        window.requestIdleCallback(preloadPrimaryNext, { timeout: 3000 });
+      } else {
+        preloadPrimaryNext();
+      }
+    }, 3000);
     return () => clearTimeout(timer);
   }, []);
 
@@ -250,7 +251,11 @@ function AppContent() {
     >
       <Navbar />
       <OfflineBanner />
-      <AuthModal />
+      {isAuthModalOpen && (
+        <Suspense fallback={null}>
+          <AuthModal />
+        </Suspense>
+      )}
       <div className={`flex-1 ${isChatRoute ? 'overflow-hidden flex flex-col min-h-0' : ''}`}>
         {isDetailRoute ? (
           <m.div
@@ -268,8 +273,10 @@ function AppContent() {
       </div>
       {!isChatRoute && <Footer />}
       <BottomNav />
-      <AIAssistantDrawer />
-      <IOSInstallModal />
+      <Suspense fallback={null}>
+        <AIAssistantDrawer />
+        <IOSInstallModal />
+      </Suspense>
     </div>
   );
 }

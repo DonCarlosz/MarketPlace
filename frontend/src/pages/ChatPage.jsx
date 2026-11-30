@@ -1290,12 +1290,13 @@ export default function ChatPage() {
     }
   };
 
-  const handleMarkVoicePlayed = useCallback(async (msg) => {
-    if (!msg?._id || String(msg._id).startsWith('temp_')) return;
+  const handleMarkVoicePlayed = useCallback(async (messageId) => {
+    const id = typeof messageId === 'string' ? messageId : messageId?._id;
+    if (!id || String(id).startsWith('temp_')) return;
     try {
-      const res = await API.patch(`/chat/messages/${msg._id}/played`);
+      const res = await API.patch(`/chat/messages/${id}/played`);
       if (res.data?.success && res.data.message) {
-        setMessages((prev) => prev.map((m) => (m._id === msg._id ? res.data.message : m)));
+        setMessages((prev) => prev.map((m) => (m._id === id ? res.data.message : m)));
       }
     } catch {
       // Ignore silent playback ack error
@@ -1592,7 +1593,8 @@ export default function ChatPage() {
               )
             )
           );
-          URL.revokeObjectURL(localBlobUrl);
+          // Grace delay so any immediate play tap finishes cleanly before blob URL cleanup
+          setTimeout(() => URL.revokeObjectURL(localBlobUrl), 5000);
         }
       } else {
         throw new Error('Failed to upload voice note.');
@@ -1605,6 +1607,11 @@ export default function ChatPage() {
       setUploadingVoice(false);
     }
   };
+
+  const isIOSWebKit = () =>
+    typeof navigator !== 'undefined' &&
+    (/iPad|iPhone|iPod/.test(navigator.userAgent || '') ||
+      (navigator.platform === 'MacIntel' && navigator.maxTouchPoints > 1));
 
   const startVoiceRecording = async () => {
     if (!activeConvId || !user || isSelfConversation || isSenderLimitReached || isOtherUserBlocked || uploadingVoice) return;
@@ -1627,35 +1634,49 @@ export default function ChatPage() {
       recordingStreamRef.current = stream;
       acquireWakeLock();
 
-      // Live Web Audio AnalyserNode for real-time mic waveform bars
-      try {
-        const AudioCtx = window.AudioContext || window.webkitAudioContext;
-        if (AudioCtx) {
-          const ctx = new AudioCtx();
-          audioCtxRef.current = ctx;
-          const source = ctx.createMediaStreamSource(stream);
-          const analyser = ctx.createAnalyser();
-          analyser.fftSize = 128;
-          source.connect(analyser);
-          const dataArray = new Uint8Array(analyser.frequencyBinCount);
+      allWaveformSamplesRef.current = [];
+      const runningOnIOS = isIOSWebKit();
 
-          allWaveformSamplesRef.current = [];
-          analyserIntervalRef.current = setInterval(() => {
-            if (mediaRecorderRef.current?.state === 'paused') return;
-            analyser.getByteTimeDomainData(dataArray);
-            let sumSquares = 0;
-            for (let i = 0; i < dataArray.length; i++) {
-              const norm = (dataArray[i] - 128) / 128;
-              sumSquares += norm * norm;
-            }
-            const rms = Math.sqrt(sumSquares / dataArray.length);
-            const level = Math.max(0.14, Math.min(1, rms * 3.8));
-            allWaveformSamplesRef.current.push(level);
-            setLiveWaveform((prev) => [...prev.slice(-27), level]);
-          }, 85);
+      // Avoid attaching a second AudioContext to the active mic stream on iOS WebKit
+      // (can conflict with MediaRecorder / mute subsequent speaker playback on iPhone)
+      if (runningOnIOS) {
+        let tick = 0;
+        analyserIntervalRef.current = setInterval(() => {
+          if (mediaRecorderRef.current?.state === 'paused') return;
+          tick += 1;
+          const level = Math.round((0.28 + Math.abs(Math.sin(tick * 0.65)) * 0.52) * 100) / 100;
+          allWaveformSamplesRef.current.push(level);
+          setLiveWaveform((prev) => [...prev.slice(-27), level]);
+        }, 110);
+      } else {
+        try {
+          const AudioCtx = window.AudioContext || window.webkitAudioContext;
+          if (AudioCtx) {
+            const ctx = new AudioCtx();
+            audioCtxRef.current = ctx;
+            const source = ctx.createMediaStreamSource(stream);
+            const analyser = ctx.createAnalyser();
+            analyser.fftSize = 128;
+            source.connect(analyser);
+            const dataArray = new Uint8Array(analyser.frequencyBinCount);
+
+            analyserIntervalRef.current = setInterval(() => {
+              if (mediaRecorderRef.current?.state === 'paused') return;
+              analyser.getByteTimeDomainData(dataArray);
+              let sumSquares = 0;
+              for (let i = 0; i < dataArray.length; i++) {
+                const norm = (dataArray[i] - 128) / 128;
+                sumSquares += norm * norm;
+              }
+              const rms = Math.sqrt(sumSquares / dataArray.length);
+              const level = Math.max(0.14, Math.min(1, rms * 3.8));
+              allWaveformSamplesRef.current.push(level);
+              setLiveWaveform((prev) => [...prev.slice(-27), level]);
+            }, 85);
+          }
+        } catch {
+          // Non-blocking if Web Audio analyser is unavailable
         }
-      } catch {
-        // Non-blocking if Web Audio analyser is unavailable
       }
 
       const preferredMimes = ['audio/webm;codecs=opus', 'audio/webm', 'audio/mp4', 'audio/ogg'];
@@ -1746,6 +1767,11 @@ export default function ChatPage() {
     const rec = mediaRecorderRef.current;
     if (!rec) return;
     hapticTap();
+    // On iOS WebKit, MediaRecorder.pause() can produce choppy/silent MP4 chunks; move smoothly to preview instead
+    if (isIOSWebKit()) {
+      stopAndPreviewRecording();
+      return;
+    }
     if (rec.state === 'recording' && typeof rec.pause === 'function') {
       rec.pause();
       setIsRecordingPaused(true);
@@ -1759,7 +1785,6 @@ export default function ChatPage() {
         socketRef.current.emit('recording_voice', { conversationId: activeConvId, userName: user?.name });
       }
     } else {
-      // Fallback for browsers without MediaRecorder.pause() (e.g., older iOS): stop into preview!
       stopAndPreviewRecording();
     }
   };
@@ -3426,6 +3451,7 @@ export default function ChatPage() {
  </div>
  )}
  <VoiceMessageBubble
+ messageId={msg._id}
  voice={msg.voice}
  isMe={isMe}
  timestamp={timeLabel}
@@ -3433,7 +3459,7 @@ export default function ChatPage() {
  isSending={msg._optimisticStatus === 'sending'}
  isPlayed={isPlayedByMe}
  wasListenedByPartner={wasListenedByPartner}
- onPlayed={() => handleMarkVoicePlayed(msg)}
+ onPlayed={handleMarkVoicePlayed}
  bubbleRadiusClass={bubbleRadiusClass}
  />
  </div>

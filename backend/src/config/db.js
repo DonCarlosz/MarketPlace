@@ -4,7 +4,10 @@ const connectDB = async (retryCount = 0) => {
   try {
     const uri = process.env.MONGODB_URI || 'mongodb://127.0.0.1:27017/local_marketplace';
     const conn = await mongoose.connect(uri, {
-      serverSelectionTimeoutMS: 10000,
+      maxPoolSize: 20,
+      minPoolSize: 2,
+      connectTimeoutMS: 15000,
+      serverSelectionTimeoutMS: 12000,
       socketTimeoutMS: 45000,
     });
     console.log(`MongoDB Connected: ${conn.connection.host}`);
