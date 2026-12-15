@@ -1,4 +1,4 @@
-import Conversation from '../models/Conversation.js';
+import Conversation, { buildThreadKey, buildListingSnapshot } from '../models/Conversation.js';
 import Message from '../models/Message.js';
 import Listing from '../models/Listing.js';
 import User from '../models/User.js';
@@ -159,6 +159,19 @@ export const getConversations = async (req, res, next) => {
       counts.forEach((row) => unreadMap.set(row._id.toString(), row.count));
     }
 
+    // Chats with an offer still waiting for an answer (drives the "Offer pending" chip)
+    const pendingOfferSet = new Set();
+    if (convIds.length > 0) {
+      const pendingOfferConvIds = await Message.distinct('conversation', {
+        conversation: { $in: convIds },
+        messageType: 'offer',
+        'offer.status': 'pending',
+        deletedForEveryone: { $ne: true },
+        deletedFor: { $ne: userId },
+      });
+      pendingOfferConvIds.forEach((id) => pendingOfferSet.add(id.toString()));
+    }
+
     const enriched = validConversations
       .map((c) => {
         const partner = (c.participants || []).find(
@@ -174,6 +187,8 @@ export const getConversations = async (req, res, next) => {
         return {
           ...c,
           unreadCount: unreadMap.get(c._id.toString()) || 0,
+          hasPendingOffer: pendingOfferSet.has(c._id.toString()),
+          listingRemoved: !c.listing || Boolean(c.listingRemovedAt),
           isPinned,
           isMarkedUnread,
           partnerPresence: partnerId
@@ -193,6 +208,31 @@ export const getConversations = async (req, res, next) => {
       success: true,
       conversations: enriched,
     });
+  } catch (error) {
+    next(error);
+  }
+};
+
+// @desc    Count the current user's visible product chats with another user (used by the profile Message button)
+// @route   GET /api/chat/with/:userId
+export const getConversationsWithUser = async (req, res, next) => {
+  try {
+    const userId = req.user._id;
+    const otherId = req.params.userId;
+    if (!/^[a-f0-9]{24}$/i.test(otherId || '') || otherId === userId.toString()) {
+      return res.json({ success: true, count: 0 });
+    }
+    const conversations = await Conversation.find({
+      participants: { $all: [userId, otherId] },
+      deletedBy: { $ne: userId },
+    })
+      .select('_id status receiver')
+      .lean();
+    // Match the inbox: declined requests are hidden from the person who declined them
+    const visible = conversations.filter(
+      (c) => !(c.status === 'declined' && c.receiver?.toString() === userId.toString())
+    );
+    res.json({ success: true, count: visible.length });
   } catch (error) {
     next(error);
   }
@@ -251,42 +291,86 @@ export const createOrGetConversation = async (req, res, next) => {
       });
     }
 
-    let conversation = await Conversation.findOne({
-      listing: listingId,
-      participants: { $all: [req.user._id, listing.seller] },
-    })
+    const buyerId = req.user._id;
+    const sellerId = listing.seller;
+    const threadKey = buildThreadKey(listing._id, buyerId, sellerId);
+    if (!threadKey) {
+      return res.status(400).json({ success: false, message: 'Users cannot start a conversation with themselves.' });
+    }
+
+    // 1. Existing chat for this buyer, seller and listing (keyed chats first, then older chats
+    //    created before threadKey existed).
+    let existing = await Conversation.findOne({ threadKey }).select('_id deletedBy').lean();
+    if (!existing) {
+      existing = await Conversation.findOne({
+        listing: listing._id,
+        participants: { $all: [buyerId, sellerId] },
+      })
+        .sort({ createdAt: 1 })
+        .select('_id deletedBy threadKey')
+        .lean();
+      if (existing && !existing.threadKey) {
+        // Backfill the key on the older chat. If a duplicate already holds it, keep going safely.
+        await Conversation.updateOne({ _id: existing._id, threadKey: { $exists: false } }, { $set: { threadKey } }).catch(
+          (err) => {
+            if (err?.code !== 11000) throw err;
+          }
+        );
+      }
+    }
+
+    let conversationId = existing?._id || null;
+
+    if (!conversationId) {
+      // 2. Skip the request step if the seller has already accepted chats with this buyer.
+      const alreadyAccepted = await Conversation.exists({
+        participants: { $all: [buyerId, sellerId] },
+        status: 'accepted',
+      });
+
+      // 3. Create atomically. The unique threadKey index makes a double tap return the same chat.
+      const insertDoc = {
+        participants: [buyerId, sellerId],
+        listing: listing._id,
+        initiator: buyerId,
+        receiver: sellerId,
+        status: alreadyAccepted ? 'accepted' : 'pending',
+        senderMessageCount: 0,
+        listingSnapshot: buildListingSnapshot(listing),
+        lastMessageAt: new Date(),
+      };
+      try {
+        const upserted = await Conversation.findOneAndUpdate(
+          { threadKey },
+          { $setOnInsert: insertDoc },
+          { upsert: true, new: true, setDefaultsOnInsert: true }
+        )
+          .select('_id')
+          .lean();
+        conversationId = upserted?._id || null;
+      } catch (err) {
+        if (err?.code !== 11000) throw err;
+        const winner = await Conversation.findOne({ threadKey }).select('_id').lean();
+        conversationId = winner?._id || null;
+      }
+    } else if (
+      Array.isArray(existing.deletedBy) &&
+      existing.deletedBy.some((id) => id.toString() === buyerId.toString())
+    ) {
+      // Restore conversation in this user's inbox if they reopen it from the listing page
+      await Conversation.updateOne({ _id: conversationId }, { $pull: { deletedBy: buyerId } });
+    }
+
+    if (!conversationId) {
+      return res.status(500).json({ success: false, message: 'Could not open this conversation. Please try again.' });
+    }
+
+    const conversation = await Conversation.findById(conversationId)
       .populate('participants', 'name avatar location isVerified')
       .populate('listing', 'title price priceType mode images status location preferredMeetup seller acceptsOffers minimumOfferPrice')
       .populate('lastMessage')
       .populate('initiator', 'name avatar')
       .populate('receiver', 'name avatar');
-
-    if (!conversation) {
-      conversation = await Conversation.create({
-        participants: [req.user._id, listing.seller],
-        listing: listingId,
-        initiator: req.user._id,
-        receiver: listing.seller,
-        status: 'pending',
-        senderMessageCount: 0,
-      });
-
-      conversation = await Conversation.findById(conversation._id)
-        .populate('participants', 'name avatar location isVerified')
-        .populate('listing', 'title price priceType mode images status location preferredMeetup seller acceptsOffers minimumOfferPrice')
-        .populate('lastMessage')
-        .populate('initiator', 'name avatar')
-        .populate('receiver', 'name avatar');
-    } else if (
-      Array.isArray(conversation.deletedBy) &&
-      conversation.deletedBy.some((id) => id.toString() === req.user._id.toString())
-    ) {
-      // Restore conversation in this user's inbox if they reopen it from the listing page
-      await Conversation.updateOne(
-        { _id: conversation._id },
-        { $pull: { deletedBy: req.user._id } }
-      );
-    }
 
     res.json({
       success: true,

@@ -243,3 +243,38 @@ export const normalizeWaveformBars = (samples, seedText = '', count = 28) => {
   }
   return bars;
 };
+
+// Partner (the other person) id for a conversation, as a string
+export const getConversationPartnerId = (conv, currentUserId) => {
+  if (!conv || !Array.isArray(conv.participants)) return null;
+  const partner = conv.participants.find((p) => (p?._id || p?.id || p)?.toString() !== currentUserId);
+  return (partner?._id || partner?.id || partner)?.toString() || null;
+};
+
+// Product info for an inbox row. Falls back to the stored snapshot when the listing was deleted.
+export const getListingPreview = (conv) => {
+  const listing = conv?.listing && typeof conv.listing === 'object' ? conv.listing : null;
+  const snapshot = conv?.listingSnapshot || {};
+  const removed = !listing || !listing._id || Boolean(conv?.listingRemoved) || Boolean(conv?.listingRemovedAt);
+  const status = removed ? 'removed' : listing.status || 'active';
+  const sold = !removed && (status === 'sold' || status === 'completed');
+  const source = removed ? snapshot : listing;
+  const image = removed ? '' : listing.images?.find?.((img) => img?.url)?.url || '';
+  const hasPrice = source && source.price !== undefined && source.price !== null && source.price !== '';
+  return {
+    listingId: removed ? null : String(listing._id),
+    title: source?.title || (removed ? 'Listing removed' : 'Listing'),
+    price: hasPrice ? Number(source.price) : null,
+    priceType: source?.priceType || 'fixed',
+    image,
+    removed,
+    sold,
+    soldLabel: status === 'completed' ? 'Completed' : 'Sold',
+    closed: removed || sold,
+    hasPendingOffer:
+      !removed &&
+      !sold &&
+      (Boolean(conv?.hasPendingOffer) ||
+        (conv?.lastMessage?.messageType === 'offer' && conv?.lastMessage?.offer?.status === 'pending')),
+  };
+};

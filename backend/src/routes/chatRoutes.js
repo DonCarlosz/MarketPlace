@@ -3,6 +3,7 @@ import {
   getUnreadSummary,
   getConversations,
   createOrGetConversation,
+  getConversationsWithUser,
   getMessages,
   sendMessage,
   acceptConversation,
@@ -31,6 +32,7 @@ router.use(protect); // all chat routes require authentication
 router.get('/unread-count', getUnreadSummary);
 router.get('/conversations', getConversations);
 router.post('/conversations', createOrGetConversation);
+router.get('/with/:userId', getConversationsWithUser);
 router.get('/conversations/:id/messages', getMessages);
 router.post('/conversations/:id/messages', sendMessage);
 

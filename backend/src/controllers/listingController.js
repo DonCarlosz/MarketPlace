@@ -2,7 +2,7 @@ import crypto from 'crypto';
 import Listing from '../models/Listing.js';
 import User from '../models/User.js';
 import Review from '../models/Review.js';
-import Conversation from '../models/Conversation.js';
+import Conversation, { buildListingSnapshot } from '../models/Conversation.js';
 import { resolveCityCoordinates, calculateDistanceKm } from '../utils/geo.js';
 import { escapeRegex, isSafeImageUrl } from '../utils/sanitize.js';
 import { deleteMediaAssets } from '../services/mediaStorageService.js';
@@ -338,7 +338,7 @@ export const getListingById = async (req, res, next) => {
                 .lean()
                 .catch(() => []),
               Listing.countDocuments({ seller: sellerId, status: 'active' }).catch(() => 0),
-              Conversation.find({ receiver: sellerId }).select('status').lean().catch(() => []),
+              Conversation.find({ receiver: sellerId }).select('status initiator').lean().catch(() => []),
             ]).then(([itemsSoldCount, allReviews, activeListingsCount, receivedChats]) => {
               const totalReviews = allReviews.length;
               let positiveCount = 0;
@@ -362,8 +362,16 @@ export const getListingById = async (req, res, next) => {
               const averageRating = hasReviews ? Number((sumStars / totalReviews).toFixed(1)) : null;
               const positivePercentage = hasReviews ? Math.round((positiveCount / totalReviews) * 100) : null;
 
-              const totalReceivedChats = receivedChats.length;
-              const acceptedChats = receivedChats.filter((c) => c.status === 'accepted').length;
+              // Reply Rate counts distinct buyers, not chats, so one buyer asking about several
+              // items does not pull it down. A buyer counts as replied to if any of their chats
+              // with this seller was accepted.
+              const buyerReplyMap = new Map();
+              receivedChats.forEach((c, idx) => {
+                const buyerKey = c.initiator ? c.initiator.toString() : `unknown_${idx}`;
+                buyerReplyMap.set(buyerKey, Boolean(buyerReplyMap.get(buyerKey)) || c.status === 'accepted');
+              });
+              const totalReceivedChats = buyerReplyMap.size;
+              const acceptedChats = [...buyerReplyMap.values()].filter(Boolean).length;
               let responseBadge = 'New Seller';
               let responseRate = null;
               if (totalReceivedChats > 0) {
@@ -686,6 +694,19 @@ export const deleteListing = async (req, res, next) => {
     }
 
     const orphanImageUrls = (listing.images || []).map((img) => img?.url).filter(Boolean);
+
+    // Keep every chat about this listing, but remember what it was so the inbox can show
+    // "Listing removed" with the old title and price instead of a broken link.
+    await Conversation.updateMany(
+      { listing: listing._id },
+      {
+        $set: {
+          listingSnapshot: { ...buildListingSnapshot(listing), image: '' },
+          listingRemovedAt: new Date(),
+        },
+      }
+    ).catch((err) => console.error(`Failed to mark chats for removed listing ${listing._id}: ${err.message}`));
+
     await listing.deleteOne();
 
     if (orphanImageUrls.length > 0) {

@@ -13,6 +13,8 @@ import VoiceMessageBubble from '../components/VoiceMessageBubble';
 import ResponsiveSheet from '../components/ResponsiveSheet';
 import MessageTicks from '../components/chat/MessageTicks';
 import MessageActionSheet from '../components/chat/MessageActionSheet';
+import ListingStatusChip from '../components/chat/ListingStatusChip';
+import ListingThumb from '../components/chat/ListingThumb';
 import {
   QUICK_REACTIONS,
   formatBubbleTime,
@@ -27,6 +29,8 @@ import {
   groupReactions,
   getQuickStarters,
   normalizeWaveformBars,
+  getListingPreview,
+  getConversationPartnerId,
 } from '../components/chat/chatUtils';
 import { hapticTap, hapticMedium, hapticLongPress, hapticSuccess } from '../utils/haptics';
 import {
@@ -42,6 +46,7 @@ import {
   Inbox,
   UserX,
   ChevronLeft,
+  ChevronRight,
   ChevronUp,
   ChevronDown,
   Tag,
@@ -108,6 +113,12 @@ export default function ChatPage() {
   const [inboxSearch, setInboxSearch] = useState('');
   const [inboxFilter, setInboxFilter] = useState('all'); // 'all' | 'unread' | 'buying' | 'selling'
   const [activeConvId, setActiveConvId] = useState(startingConvId);
+  // Person view: a person's product chats grouped together (opened from a grouped row or ?person=<userId>)
+  const personParam = searchParams.get('person');
+  const [inboxPersonId, setInboxPersonId] = useState(() => personParam || null);
+  const [closedItemsOpen, setClosedItemsOpen] = useState(false);
+  const [inboxSynced, setInboxSynced] = useState(false);
+  const personParamRef = useRef(personParam);
   const [messages, setMessages] = useState(() => cachedInitialMsgs || []);
   const [drafts, setDrafts] = useState(() => loadSavedDrafts());
   const [messageText, setMessageText] = useState(() =>
@@ -364,8 +375,15 @@ export default function ChatPage() {
           socketRef.current.emit('presence_query', { userIds: partnerIds });
         }
 
+        setInboxSynced(true);
+
         if (!silent && !activeConvIdRef.current && list.length > 0 && window.innerWidth >= 768) {
-          setActiveConvId(list[0]._id);
+          // Opened from a profile (?person=<userId>): start on that person's latest chat
+          const personId = personParamRef.current;
+          const personFirst = personId
+            ? list.find((c) => getConversationPartnerId(c, currentUserIdRef.current) === personId)
+            : null;
+          setActiveConvId((personFirst || list[0])._id);
         }
       }
     } catch (err) {
@@ -424,6 +442,10 @@ export default function ChatPage() {
                   ...c,
                   lastMessage: newMsg,
                   lastMessageAt: newMsg.createdAt || new Date().toISOString(),
+                  hasPendingOffer:
+                    newMsg.messageType === 'offer' && newMsg.offer?.status === 'pending'
+                      ? true
+                      : c.hasPendingOffer,
                   unreadCount:
                     msgConvId === String(activeConvIdRef.current || '') && !document.hidden
                       ? 0
@@ -594,8 +616,47 @@ export default function ChatPage() {
     const handleOfferUpdated = (updatedMsg) => {
       if (!updatedMsg) return;
       const msgConvId = String(updatedMsg.conversation?._id || updatedMsg.conversation || '');
+      // An answered offer clears the "Offer pending" chip (a counter offer arrives as a new pending offer)
+      if (msgConvId && updatedMsg.offer?.status && updatedMsg.offer.status !== 'pending') {
+        setConversations((prev) =>
+          prev.map((c) => (String(c._id) === msgConvId ? { ...c, hasPendingOffer: false } : c))
+        );
+      }
       if (msgConvId && msgConvId !== String(activeConvIdRef.current || '')) return;
       setMessages((prev) => prev.map((m) => (m._id === updatedMsg._id ? updatedMsg : m)));
+    };
+
+    // Keep the Sold / Removed chips live when a seller marks a listing sold or deletes it
+    const handleListingStatusChanged = ({ id, status } = {}) => {
+      if (!id || !status) return;
+      setConversations((prev) =>
+        prev.map((c) =>
+          c.listing && String(c.listing._id || c.listing) === String(id)
+            ? { ...c, listing: { ...c.listing, status } }
+            : c
+        )
+      );
+    };
+
+    const handleListingDeleted = ({ id } = {}) => {
+      if (!id) return;
+      setConversations((prev) =>
+        prev.map((c) => {
+          if (!c.listing || String(c.listing._id || c.listing) !== String(id)) return c;
+          const l = typeof c.listing === 'object' ? c.listing : {};
+          return {
+            ...c,
+            listing: null,
+            listingRemoved: true,
+            listingSnapshot: {
+              title: l.title || c.listingSnapshot?.title || '',
+              price: l.price ?? c.listingSnapshot?.price,
+              priceType: l.priceType || c.listingSnapshot?.priceType,
+              image: '',
+            },
+          };
+        })
+      );
     };
 
     const handleConversationAccepted = ({ conversationId }) => {
@@ -644,6 +705,8 @@ export default function ChatPage() {
     socket.on('presence_snapshot', handlePresenceSnapshot);
     socket.on('offer_updated', handleOfferUpdated);
     socket.on('conversation_accepted', handleConversationAccepted);
+    socket.on('listing_status_changed', handleListingStatusChanged);
+    socket.on('listing_deleted', handleListingDeleted);
     socket.on('conversation_declined', handleConversationDeclined);
     socket.on('user_typing', handleUserTyping);
     socket.on('user_stop_typing', handleUserStopTyping);
@@ -661,6 +724,8 @@ export default function ChatPage() {
       socket.off('presence_snapshot', handlePresenceSnapshot);
       socket.off('offer_updated', handleOfferUpdated);
       socket.off('conversation_accepted', handleConversationAccepted);
+      socket.off('listing_status_changed', handleListingStatusChanged);
+      socket.off('listing_deleted', handleListingDeleted);
       socket.off('conversation_declined', handleConversationDeclined);
       socket.off('user_typing', handleUserTyping);
       socket.off('user_stop_typing', handleUserStopTyping);
@@ -856,6 +921,14 @@ export default function ChatPage() {
   );
 
   const activeConversation = validConversations.find((c) => c._id === activeConvId);
+  // Only link to a listing that still exists (prevents /listing/undefined links)
+  const activeListingId = (() => {
+    const l = activeConversation?.listing;
+    const id = l && typeof l === 'object' ? l._id || l.id : l;
+    return id && String(id) !== 'undefined' && String(id) !== 'null' && !activeConversation?.listingRemovedAt
+      ? String(id)
+      : null;
+  })();
   const otherUser = getOtherParticipant(activeConversation) || { name: 'Seller' };
   const otherUserId = (otherUser?._id || otherUser?.id)?.toString();
   const isSelfConversation = Boolean(!otherUserId || otherUserId === currentUserId);
@@ -938,7 +1011,7 @@ export default function ChatPage() {
       const partner = getOtherParticipant(conv);
       const haystack = [
         partner?.name || '',
-        conv.listing?.title || '',
+        conv.listing?.title || conv.listingSnapshot?.title || '',
         conv.lastMessage?.content || '',
       ]
         .join(' ')
@@ -954,6 +1027,81 @@ export default function ChatPage() {
     isConvSeller,
     getOtherParticipant,
   ]);
+
+  // Group the visible chats by person. One chat keeps today's row; 2 or more become one grouped row.
+  // Order follows the sorted list, so pinned chats and the newest activity pull a group to the top.
+  const inboxRows = useMemo(() => {
+    const groups = new Map();
+    const order = [];
+    displayedConversations.forEach((conv) => {
+      const pid = getConversationPartnerId(conv, currentUserId) || `conv_${conv._id}`;
+      if (!groups.has(pid)) {
+        groups.set(pid, []);
+        order.push(pid);
+      }
+      groups.get(pid).push(conv);
+    });
+    return order.map((pid) => {
+      const convs = groups.get(pid);
+      return convs.length > 1
+        ? { type: 'group', partnerId: pid, convs }
+        : { type: 'single', partnerId: pid, conv: convs[0] };
+    });
+  }, [displayedConversations, currentUserId]);
+
+  // All of one person's chats for the person view (both tabs, ignoring filters and search),
+  // hiding requests this user declined, exactly like the Primary and Requests tabs do.
+  const personConversations = useMemo(() => {
+    if (!inboxPersonId) return [];
+    return validConversations.filter((c) => {
+      if (getConversationPartnerId(c, currentUserId) !== inboxPersonId) return false;
+      const receiverId = (c.receiver?._id || c.receiver)?.toString();
+      return !(c.status === 'declined' && receiverId === currentUserId);
+    });
+  }, [validConversations, inboxPersonId, currentUserId]);
+
+  const personOpenConversations = useMemo(
+    () => personConversations.filter((c) => !getListingPreview(c).closed),
+    [personConversations]
+  );
+  const personClosedConversations = useMemo(
+    () => personConversations.filter((c) => getListingPreview(c).closed),
+    [personConversations]
+  );
+  const personPartner = personConversations[0] ? getOtherParticipant(personConversations[0]) : null;
+
+  const openPersonView = useCallback((partnerId) => {
+    if (!partnerId) return;
+    setInboxPersonId(partnerId);
+    setClosedItemsOpen(false);
+  }, []);
+
+  const closePersonView = useCallback(() => {
+    setInboxPersonId(null);
+    setClosedItemsOpen(false);
+    personParamRef.current = null;
+    if (searchParams.get('person')) {
+      const next = new URLSearchParams(searchParams);
+      next.delete('person');
+      setSearchParams(next, { replace: true });
+    }
+  }, [searchParams, setSearchParams]);
+
+  // Follow ?person=<userId> when it changes (for example when coming from a profile)
+  useEffect(() => {
+    if (personParam) {
+      personParamRef.current = personParam;
+      setInboxPersonId(personParam);
+      setClosedItemsOpen(false);
+    }
+  }, [personParam]);
+
+  // Leave the person view once the fresh inbox shows no chats with that person
+  useEffect(() => {
+    if (inboxPersonId && inboxSynced && !loadingConvs && personConversations.length === 0) {
+      closePersonView();
+    }
+  }, [inboxPersonId, inboxSynced, loadingConvs, personConversations.length, closePersonView]);
 
   // In-Chat Search Matches
   const inChatMatches = useMemo(() => {
@@ -2038,7 +2186,7 @@ export default function ChatPage() {
  if (res.data?.success) {
  setConversations((prev) =>
  prev.map((c) =>
- c._id === activeConvId
+ c.listing && String(c.listing._id || c.listing) === String(listingId)
  ? { ...c, listing: { ...c.listing, status: 'sold' } }
  : c
  )
@@ -2231,11 +2379,334 @@ export default function ChatPage() {
 
  const listingPrice = Number(activeConversation?.listing?.price) || 0;
  const canMakeOffer =
+ Boolean(activeListingId) &&
  !isListingSeller &&
  !isOtherUserBlocked &&
  activeConversation?.listing?.acceptsOffers !== false &&
  activeConversation?.listing?.status !== 'sold' &&
  activeConversation?.listing?.status !== 'completed';
+
+ // One inbox row for one product chat (used in the main list and in a person's grouped view)
+ const renderConversationRow = (conv, { inPersonView = false } = {}) => {
+ const partner = getOtherParticipant(conv);
+ const partnerId = (partner?._id || partner?.id)?.toString();
+ const partnerOnline = Boolean(
+ (partnerId && presenceMap[partnerId]?.isOnline) || conv.partnerPresence?.isOnline
+ );
+ const isSelected = conv._id === activeConvId;
+ const hasUnread = (conv.unreadCount || 0) > 0 || Boolean(conv.isMarkedUnread);
+ const draftText = drafts[conv._id];
+ const preview = getMessagePreview(conv.lastMessage);
+ const listingPreview = getListingPreview(conv);
+ const lastTickStatus = conv.lastMessage
+ ? getMessageTickStatus(conv.lastMessage, currentUserId, partnerId)
+ : null;
+
+ return (
+ <button
+ key={conv._id}
+ type="button"
+ onTouchStart={(e) => {
+ const touch = e.touches?.[0];
+ startLongPress(conv, touch?.clientX || 0, touch?.clientY || 0);
+ }}
+ onTouchMove={(e) => {
+ const touch = e.touches?.[0];
+ if (touch) handleLongPressMove(touch.clientX, touch.clientY);
+ }}
+ onTouchEnd={cancelLongPress}
+ onTouchCancel={cancelLongPress}
+ onMouseDown={(e) => {
+ if (e.button === 0) startLongPress(conv, e.clientX, e.clientY);
+ }}
+ onMouseMove={(e) => handleLongPressMove(e.clientX, e.clientY)}
+ onMouseUp={cancelLongPress}
+ onMouseLeave={cancelLongPress}
+ onContextMenu={(e) => {
+ e.preventDefault();
+ cancelLongPress();
+ setChatActionSheetConv(conv);
+ }}
+ onClick={() => {
+ if (longPressTriggeredRef.current) {
+ longPressTriggeredRef.current = false;
+ return;
+ }
+ setActiveConvId(conv._id);
+ requestNotificationPermission();
+ }}
+ className={`w-full px-3.5 py-3 flex items-center gap-3 text-left transition cursor-pointer select-none ${
+ isSelected
+ ? 'bg-brand-50/75 border-l-4 border-brand-500'
+ : 'hover:bg-slate-50 active:bg-slate-100 border-l-4 border-transparent'
+ }`}
+ style={{ WebkitTouchCallout: 'none' }}
+ >
+ {/* Partner Avatar + Live Online Presence Dot (product photo inside a person's grouped view) */}
+ <div className="relative shrink-0">
+ {inPersonView ? (
+ <ListingThumb preview={listingPreview} className="w-11 h-11 rounded-xl" />
+ ) : (
+ <div className="w-11 h-11 rounded-full bg-slate-100 text-slate-700 font-bold text-sm flex items-center justify-center border border-slate-200 overflow-hidden">
+ {partner?.avatar ? (
+ <img
+ src={resolveMediaUrl(partner.avatar)}
+ alt={partner?.name}
+ className="w-full h-full object-cover"
+ />
+ ) : (
+ partner?.name?.charAt(0).toUpperCase() || 'U'
+ )}
+ </div>
+ )}
+ {!inPersonView && partnerOnline && (
+ <span
+ className="absolute bottom-0 right-0 w-3 h-3 rounded-full bg-emerald-500 border-2 border-white"
+ title="Online now"
+ />
+ )}
+ </div>
+
+ <div className="flex-1 min-w-0">
+ <div className="flex items-center justify-between gap-2">
+ <p className={`text-xs truncate ${hasUnread ? 'font-black text-slate-900' : 'font-bold text-slate-900'}`}>
+ {partner?.name || 'oBuy Member'}
+ </p>
+ <div className="flex items-center gap-1 shrink-0">
+ {conv.isPinned && (
+ <Pin className="w-3 h-3 text-brand-500 shrink-0" title="Pinned" />
+ )}
+ <span
+ className={`text-[10px] tabular-nums ${
+ hasUnread ? 'text-brand-600 font-bold' : 'text-slate-400 font-medium'
+ }`}
+ >
+ {formatInboxTime(conv.lastMessageAt)}
+ </span>
+ </div>
+ </div>
+
+ {/* Product context: thumbnail, title, price and status chip */}
+ <div className="flex items-center gap-1.5 min-w-0 mt-0.5">
+ {!inPersonView && <ListingThumb preview={listingPreview} className="w-4 h-4 rounded" />}
+ <p className={`text-[11px] font-semibold truncate min-w-0 ${listingPreview.closed ? 'text-slate-400' : 'text-slate-600'}`}>
+ {listingPreview.removed ? `Listing removed${listingPreview.title && listingPreview.title !== 'Listing removed' ? `: ${listingPreview.title}` : ''}` : listingPreview.title}
+ </p>
+ {listingPreview.price !== null && !listingPreview.removed && (
+ <span className="text-[10px] font-extrabold text-emerald-700 shrink-0">
+ {formatPrice(listingPreview.price, listingPreview.priceType)}
+ </span>
+ )}
+ <ListingStatusChip preview={listingPreview} />
+ </div>
+
+ <div className="flex items-center justify-between mt-0.5 gap-2">
+ <div className="flex items-center gap-1 min-w-0 flex-1">
+ {draftText ? (
+ <p className="text-[11px] truncate">
+ <span className="font-bold text-brand-600">Draft: </span>
+ <span className="text-slate-600">{draftText}</span>
+ </p>
+ ) : (
+ <>
+ {lastTickStatus && <MessageTicks status={lastTickStatus} />}
+ {preview.type === 'voice' && <Mic className="w-3 h-3 text-brand-500 shrink-0" />}
+ {preview.type === 'offer' && <Tag className="w-3 h-3 text-amber-600 shrink-0" />}
+ {preview.type === 'meetup' && <MapPin className="w-3 h-3 text-blue-500 shrink-0" />}
+ <p
+ className={`text-[11px] truncate ${
+ preview.type === 'deleted'
+ ? 'italic text-slate-400'
+ : hasUnread
+ ? 'text-slate-900 font-semibold'
+ : 'text-slate-500'
+ }`}
+ >
+ {preview.label}
+ </p>
+ </>
+ )}
+ </div>
+
+ {conv.status === 'pending' ? (
+ <span className="text-[10px] font-bold text-amber-700 bg-amber-50 px-2 py-0.5 rounded-full border border-amber-200 shrink-0">
+ Request
+ </span>
+ ) : conv.unreadCount > 0 ? (
+ <span className="min-w-[18px] h-[18px] px-1.5 rounded-full bg-brand-600 text-white text-[10px] font-black flex items-center justify-center shrink-0">
+ {conv.unreadCount > 99 ? '99+' : conv.unreadCount}
+ </span>
+ ) : conv.isMarkedUnread ? (
+ <span className="w-2.5 h-2.5 rounded-full bg-brand-600 shrink-0" title="Marked unread" />
+ ) : null}
+ </div>
+ </div>
+ </button>
+ );
+ };
+
+ // Grouped row for a person with 2 or more product chats in the current list
+ const renderPersonGroupRow = (row) => {
+ const { partnerId, convs } = row;
+ const latest = convs[0];
+ const partner = getOtherParticipant(latest);
+ const partnerOnline = Boolean(
+ (partnerId && presenceMap[partnerId]?.isOnline) || latest.partnerPresence?.isOnline
+ );
+ const unreadTotal = convs.reduce((sum, cv) => sum + (cv.unreadCount || 0), 0);
+ const anyMarkedUnread = convs.some((cv) => cv.isMarkedUnread);
+ const hasUnread = unreadTotal > 0 || anyMarkedUnread;
+ const anyPinned = convs.some((cv) => cv.isPinned);
+ const pendingCount = convs.filter((cv) => cv.status === 'pending').length;
+ const isSelected = convs.some((cv) => cv._id === activeConvId);
+ const preview = getMessagePreview(latest.lastMessage);
+ const latestListing = getListingPreview(latest);
+ const thumbs = convs.slice(0, 3).map((cv) => getListingPreview(cv));
+
+ return (
+ <button
+ key={`person_${partnerId}`}
+ type="button"
+ onClick={() => openPersonView(partnerId)}
+ className={`w-full px-3.5 py-3 flex items-center gap-3 text-left transition cursor-pointer select-none ${
+ isSelected
+ ? 'bg-brand-50/75 border-l-4 border-brand-500'
+ : 'hover:bg-slate-50 active:bg-slate-100 border-l-4 border-transparent'
+ }`}
+ >
+ <div className="relative shrink-0">
+ <div className="w-11 h-11 rounded-full bg-slate-100 text-slate-700 font-bold text-sm flex items-center justify-center border border-slate-200 overflow-hidden">
+ {partner?.avatar ? (
+ <img src={resolveMediaUrl(partner.avatar)} alt={partner?.name} className="w-full h-full object-cover" />
+ ) : (
+ partner?.name?.charAt(0).toUpperCase() || 'U'
+ )}
+ </div>
+ {partnerOnline && (
+ <span className="absolute bottom-0 right-0 w-3 h-3 rounded-full bg-emerald-500 border-2 border-white" title="Online now" />
+ )}
+ </div>
+
+ <div className="flex-1 min-w-0">
+ <div className="flex items-center justify-between gap-2">
+ <p className={`text-xs truncate ${hasUnread ? 'font-black text-slate-900' : 'font-bold text-slate-900'}`}>
+ {partner?.name || 'oBuy Member'}
+ </p>
+ <div className="flex items-center gap-1 shrink-0">
+ {anyPinned && <Pin className="w-3 h-3 text-brand-500 shrink-0" title="Pinned" />}
+ <span className={`text-[10px] tabular-nums ${hasUnread ? 'text-brand-600 font-bold' : 'text-slate-400 font-medium'}`}>
+ {formatInboxTime(latest.lastMessageAt)}
+ </span>
+ </div>
+ </div>
+
+ <div className="flex items-center gap-1.5 min-w-0 mt-0.5">
+ <div className="flex -space-x-1.5 shrink-0">
+ {thumbs.map((tp, idx) => (
+ <ListingThumb key={idx} preview={tp} className="w-4 h-4 rounded ring-1 ring-white" />
+ ))}
+ </div>
+ <span className="text-[10px] font-bold text-brand-700 bg-brand-50 px-1.5 py-0.5 rounded-full border border-brand-100 shrink-0">
+ {convs.length} items
+ </span>
+ <p className="text-[11px] font-semibold text-slate-500 truncate min-w-0">{latestListing.title}</p>
+ </div>
+
+ <div className="flex items-center justify-between mt-0.5 gap-2">
+ <div className="flex items-center gap-1 min-w-0 flex-1">
+ {preview.type === 'voice' && <Mic className="w-3 h-3 text-brand-500 shrink-0" />}
+ {preview.type === 'offer' && <Tag className="w-3 h-3 text-amber-600 shrink-0" />}
+ {preview.type === 'meetup' && <MapPin className="w-3 h-3 text-blue-500 shrink-0" />}
+ <p className={`text-[11px] truncate ${preview.type === 'deleted' ? 'italic text-slate-400' : hasUnread ? 'text-slate-900 font-semibold' : 'text-slate-500'}`}>
+ {preview.label}
+ </p>
+ </div>
+ {pendingCount > 0 ? (
+ <span className="text-[10px] font-bold text-amber-700 bg-amber-50 px-2 py-0.5 rounded-full border border-amber-200 shrink-0">
+ {pendingCount === 1 ? 'Request' : `${pendingCount} requests`}
+ </span>
+ ) : unreadTotal > 0 ? (
+ <span className="min-w-[18px] h-[18px] px-1.5 rounded-full bg-brand-600 text-white text-[10px] font-black flex items-center justify-center shrink-0">
+ {unreadTotal > 99 ? '99+' : unreadTotal}
+ </span>
+ ) : anyMarkedUnread ? (
+ <span className="w-2.5 h-2.5 rounded-full bg-brand-600 shrink-0" title="Marked unread" />
+ ) : null}
+ </div>
+ </div>
+ <ChevronRight className="w-4 h-4 text-slate-300 shrink-0" />
+ </button>
+ );
+ };
+
+ // A person's product chats: open items first, sold or removed items in a collapsed section
+ const renderPersonView = () => {
+ const partner = personPartner;
+ return (
+ <div>
+ <div className="px-3 py-2.5 flex items-center gap-2.5 bg-slate-50/80 sticky top-0 z-10 border-b border-slate-100">
+ <button
+ type="button"
+ onClick={closePersonView}
+ className="p-1.5 -ml-1 text-slate-600 hover:text-slate-900 hover:bg-slate-100 rounded-lg transition cursor-pointer"
+ title="Back to all chats"
+ aria-label="Back to all chats"
+ >
+ <ChevronLeft className="w-5 h-5" />
+ </button>
+ <div className="w-8 h-8 rounded-full bg-slate-100 text-slate-700 font-bold text-xs flex items-center justify-center border border-slate-200 overflow-hidden shrink-0">
+ {partner?.avatar ? (
+ <img src={resolveMediaUrl(partner.avatar)} alt={partner?.name} className="w-full h-full object-cover" />
+ ) : (
+ partner?.name?.charAt(0).toUpperCase() || 'U'
+ )}
+ </div>
+ <div className="min-w-0 flex-1">
+ <p className="text-xs font-black text-slate-900 truncate">{partner?.name || 'oBuy Member'}</p>
+ <p className="text-[10px] font-semibold text-slate-500">
+ {personConversations.length} {personConversations.length === 1 ? 'item' : 'items'}
+ </p>
+ </div>
+ {inboxPersonId && (
+ <Link
+ to={`/profile/${inboxPersonId}`}
+ className="text-[10px] font-bold text-brand-700 hover:underline shrink-0"
+ >
+ View profile
+ </Link>
+ )}
+ </div>
+
+ {personConversations.length === 0 ? (
+ <div className="p-8 text-center text-xs text-slate-400 space-y-2">
+ <MessageSquare className="w-8 h-8 text-slate-300 mx-auto" />
+ <p className="font-semibold text-slate-600">No chats with this person yet</p>
+ <p className="text-[11px]">Open one of their listings and tap Message Seller to start a chat about it.</p>
+ </div>
+ ) : (
+ <div className="divide-y divide-slate-100">
+ {personOpenConversations.map((cv) => renderConversationRow(cv, { inPersonView: true }))}
+
+ {personClosedConversations.length > 0 && (
+ <>
+ <button
+ type="button"
+ onClick={() => setClosedItemsOpen((v) => !v)}
+ aria-expanded={closedItemsOpen}
+ className="w-full px-3.5 py-2 flex items-center justify-between text-[11px] font-bold text-slate-500 bg-slate-50 hover:bg-slate-100 transition cursor-pointer"
+ >
+ <span>Closed items ({personClosedConversations.length})</span>
+ {closedItemsOpen ? <ChevronUp className="w-3.5 h-3.5" /> : <ChevronDown className="w-3.5 h-3.5" />}
+ </button>
+ {closedItemsOpen &&
+ personClosedConversations.map((cv) => renderConversationRow(cv, { inPersonView: true }))}
+ </>
+ )}
+ </div>
+ )}
+ </div>
+ );
+ };
 
  if (!user) {
  return (
@@ -2289,6 +2760,8 @@ export default function ChatPage() {
  </span>
  </div>
 
+ {!inboxPersonId && (
+ <>
  {/* Inbox Search Input */}
  <div className="relative flex items-center bg-slate-100/90 rounded-full px-3 py-1.5 border border-transparent focus-within:bg-white focus-within:border-brand-300 focus-within:ring-2 focus-within:ring-brand-100 transition">
  <Search className="w-3.5 h-3.5 text-slate-400 shrink-0 mr-2" />
@@ -2369,6 +2842,8 @@ export default function ChatPage() {
  );
  })}
  </div>
+ </>
+ )}
  </div>
 
  {/* Conversations Scroll Area */}
@@ -2385,6 +2860,8 @@ export default function ChatPage() {
  </div>
  ))}
  </div>
+ ) : inboxPersonId ? (
+ renderPersonView()
  ) : displayedConversations.length === 0 ? (
  <div className="p-8 text-center text-xs text-slate-400 space-y-2">
  <MessageSquare className="w-8 h-8 text-slate-300 mx-auto" />
@@ -2404,148 +2881,9 @@ export default function ChatPage() {
  </p>
  </div>
  ) : (
- displayedConversations.map((conv) => {
- const partner = getOtherParticipant(conv);
- const partnerId = (partner?._id || partner?.id)?.toString();
- const partnerOnline = Boolean(
- (partnerId && presenceMap[partnerId]?.isOnline) || conv.partnerPresence?.isOnline
- );
- const isSelected = conv._id === activeConvId;
- const hasUnread = (conv.unreadCount || 0) > 0 || Boolean(conv.isMarkedUnread);
- const draftText = drafts[conv._id];
- const preview = getMessagePreview(conv.lastMessage);
- const lastTickStatus = conv.lastMessage
- ? getMessageTickStatus(conv.lastMessage, currentUserId, partnerId)
- : null;
-
- return (
- <button
- key={conv._id}
- type="button"
- onTouchStart={(e) => {
- const touch = e.touches?.[0];
- startLongPress(conv, touch?.clientX || 0, touch?.clientY || 0);
- }}
- onTouchMove={(e) => {
- const touch = e.touches?.[0];
- if (touch) handleLongPressMove(touch.clientX, touch.clientY);
- }}
- onTouchEnd={cancelLongPress}
- onTouchCancel={cancelLongPress}
- onMouseDown={(e) => {
- if (e.button === 0) startLongPress(conv, e.clientX, e.clientY);
- }}
- onMouseMove={(e) => handleLongPressMove(e.clientX, e.clientY)}
- onMouseUp={cancelLongPress}
- onMouseLeave={cancelLongPress}
- onContextMenu={(e) => {
- e.preventDefault();
- cancelLongPress();
- setChatActionSheetConv(conv);
- }}
- onClick={() => {
- if (longPressTriggeredRef.current) {
- longPressTriggeredRef.current = false;
- return;
- }
- setActiveConvId(conv._id);
- requestNotificationPermission();
- }}
- className={`w-full px-3.5 py-3 flex items-center gap-3 text-left transition cursor-pointer select-none ${
- isSelected
- ? 'bg-brand-50/75 border-l-4 border-brand-500'
- : 'hover:bg-slate-50 active:bg-slate-100 border-l-4 border-transparent'
- }`}
- style={{ WebkitTouchCallout: 'none' }}
- >
- {/* Partner Avatar + Live Online Presence Dot */}
- <div className="relative shrink-0">
- <div className="w-11 h-11 rounded-full bg-slate-100 text-slate-700 font-bold text-sm flex items-center justify-center border border-slate-200 overflow-hidden">
- {partner?.avatar ? (
- <img
- src={resolveMediaUrl(partner.avatar)}
- alt={partner?.name}
- className="w-full h-full object-cover"
- />
- ) : (
- partner?.name?.charAt(0).toUpperCase() || 'U'
- )}
- </div>
- {partnerOnline && (
- <span
- className="absolute bottom-0 right-0 w-3 h-3 rounded-full bg-emerald-500 border-2 border-white"
- title="Online now"
- />
- )}
- </div>
-
- <div className="flex-1 min-w-0">
- <div className="flex items-center justify-between gap-2">
- <p className={`text-xs truncate ${hasUnread ? 'font-black text-slate-900' : 'font-bold text-slate-900'}`}>
- {partner?.name || 'oBuy Member'}
- </p>
- <div className="flex items-center gap-1 shrink-0">
- {conv.isPinned && (
- <Pin className="w-3 h-3 text-brand-500 shrink-0" title="Pinned" />
- )}
- <span
- className={`text-[10px] tabular-nums ${
- hasUnread ? 'text-brand-600 font-bold' : 'text-slate-400 font-medium'
- }`}
- >
- {formatInboxTime(conv.lastMessageAt)}
- </span>
- </div>
- </div>
-
- <p className="text-[11px] font-semibold text-slate-600 truncate mt-0.5">
- {conv.listing?.title || 'Listing'}
- </p>
-
- <div className="flex items-center justify-between mt-0.5 gap-2">
- <div className="flex items-center gap-1 min-w-0 flex-1">
- {draftText ? (
- <p className="text-[11px] truncate">
- <span className="font-bold text-brand-600">Draft: </span>
- <span className="text-slate-600">{draftText}</span>
- </p>
- ) : (
- <>
- {lastTickStatus && <MessageTicks status={lastTickStatus} />}
- {preview.type === 'voice' && <Mic className="w-3 h-3 text-brand-500 shrink-0" />}
- {preview.type === 'offer' && <Tag className="w-3 h-3 text-amber-600 shrink-0" />}
- {preview.type === 'meetup' && <MapPin className="w-3 h-3 text-blue-500 shrink-0" />}
- <p
- className={`text-[11px] truncate ${
- preview.type === 'deleted'
- ? 'italic text-slate-400'
- : hasUnread
- ? 'text-slate-900 font-semibold'
- : 'text-slate-500'
- }`}
- >
- {preview.label}
- </p>
- </>
- )}
- </div>
-
- {conv.status === 'pending' ? (
- <span className="text-[10px] font-bold text-amber-700 bg-amber-50 px-2 py-0.5 rounded-full border border-amber-200 shrink-0">
- Request
- </span>
- ) : conv.unreadCount > 0 ? (
- <span className="min-w-[18px] h-[18px] px-1.5 rounded-full bg-brand-600 text-white text-[10px] font-black flex items-center justify-center shrink-0">
- {conv.unreadCount > 99 ? '99+' : conv.unreadCount}
- </span>
- ) : conv.isMarkedUnread ? (
- <span className="w-2.5 h-2.5 rounded-full bg-brand-600 shrink-0" title="Marked unread" />
- ) : null}
- </div>
- </div>
- </button>
- );
- })
+ inboxRows.map((row) =>
+ row.type === 'group' ? renderPersonGroupRow(row) : renderConversationRow(row.conv)
+ )
  )}
  </div>
  </aside>
@@ -2682,14 +3020,21 @@ export default function ChatPage() {
  onClick={() => setMoreMenuOpen(false)}
  />
  <div className="absolute right-0 mt-2 w-52 bg-white rounded-2xl border border-slate-200 py-1.5 z-50">
+ {activeListingId ? (
  <Link
- to={`/listing/${activeConversation.listing?._id}`}
+ to={`/listing/${activeListingId}`}
  onClick={() => setMoreMenuOpen(false)}
  className="flex items-center gap-2 px-4 py-2 text-xs text-slate-700 hover:bg-slate-50 font-medium"
  >
  <ExternalLink className="w-3.5 h-3.5 text-slate-400" />
  View Listing
  </Link>
+ ) : (
+ <p className="flex items-center gap-2 px-4 py-2 text-xs text-slate-400 font-medium">
+ <ExternalLink className="w-3.5 h-3.5 text-slate-300" />
+ Listing removed
+ </p>
+ )}
 
  {otherUserId && (
  <Link
@@ -2764,8 +3109,9 @@ export default function ChatPage() {
  {/* Compact Sticky Listing Context Strip + Safety Tools */}
  <div className="px-3 sm:px-4 py-2 bg-emerald-50/85 border-b border-emerald-200/80 shrink-0 space-y-1.5">
  <div className="flex items-center justify-between gap-2">
+ {activeListingId ? (
  <Link
- to={`/listing/${activeConversation.listing?._id}`}
+ to={`/listing/${activeListingId}`}
  className="flex items-center gap-2 min-w-0 group"
  >
  <div className="w-7 h-7 rounded-lg bg-white border border-emerald-200 overflow-hidden shrink-0">
@@ -2793,6 +3139,19 @@ export default function ChatPage() {
  </p>
  </div>
  </Link>
+ ) : (
+ <div className="flex items-center gap-2 min-w-0">
+ <div className="w-7 h-7 rounded-lg bg-white border border-slate-200 overflow-hidden shrink-0 flex items-center justify-center text-[8px] font-bold text-slate-400">
+ N/A
+ </div>
+ <div className="min-w-0">
+ <p className="text-[11px] font-bold text-slate-500 truncate">
+ Listing removed{activeConversation.listingSnapshot?.title ? `: ${activeConversation.listingSnapshot.title}` : ''}
+ </p>
+ <p className="text-[10px] font-semibold text-slate-400">The seller deleted this listing. Your messages are kept.</p>
+ </div>
+ </div>
+ )}
 
  <div className="flex items-center gap-1.5 shrink-0">
  <button

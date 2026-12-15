@@ -74,6 +74,7 @@ export default function ProfilePage() {
  const [scorecardExpanded, setScorecardExpanded] = useState(false);
  const avatarInputRef = useRef(null);
  const coverInputRef = useRef(null);
+ const listingsSectionRef = useRef(null);
 
  // Review Modal State
  const [reviewModalOpen, setReviewModalOpen] = useState(false);
@@ -402,26 +403,31 @@ export default function ProfilePage() {
  showToast('You cannot message yourself.', 'info');
  return;
  }
- if (listings.length === 0) {
- showToast('This seller currently has no active listings to message about.', 'info');
+ // Chats are always about a product. If you already have chats with this person, open them
+ // grouped together in Messages. Otherwise do not attach to a random listing: show their
+ // active listings so you can pick the item you want to ask about.
+ try {
+ const res = await API.get(`/chat/with/${targetUserId}`);
+ if (res.data?.success && res.data.count > 0) {
+ navigate(`/messages?person=${targetUserId}`);
  return;
  }
- const firstListing = listings.find((l) => {
+ } catch {
+ // If the lookup fails, fall through to the listings below instead of guessing a product
+ }
+ const messageableListings = activeListings.filter((l) => {
  const ownerId = (l?.seller?._id || l?.seller?.id || l?.seller)?.toString();
  return !ownerId || ownerId !== currentUserId;
  });
- if (!firstListing) {
- showToast('You cannot message yourself on your own listing.', 'info');
+ if (messageableListings.length === 0) {
+ showToast('This seller has no active listings right now. Chats start from a listing.', 'info');
  return;
  }
- try {
- const res = await API.post('/chat/conversations', { listingId: firstListing._id });
- if (res.data?.success && res.data.conversation?._id) {
- navigate(`/messages?conversationId=${res.data.conversation._id}`);
- }
- } catch (err) {
- showToast(err.response?.data?.message || 'Failed to start conversation.', 'error');
- }
+ setTab('active');
+ showToast('Open one of their listings below and tap Message Seller to chat about it.', 'info');
+ requestAnimationFrame(() => {
+ listingsSectionRef.current?.scrollIntoView({ behavior: 'smooth', block: 'start' });
+ });
  };
 
  // Toggle Listing Status (Own Profile)
@@ -993,7 +999,7 @@ export default function ProfilePage() {
  </div>
 
  {/* Tab Content Display */}
- <div className="mt-6">
+ <div className="mt-6 scroll-mt-24" ref={listingsSectionRef}>
  {loading ? (
  <div className="text-center py-12 text-xs text-slate-400">Loading marketplace records...</div>
  ) : tab === 'active' || tab === 'sold' ? (
