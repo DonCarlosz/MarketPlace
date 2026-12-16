@@ -1,5 +1,5 @@
-import React, { useState, useEffect, useRef, useMemo, useCallback } from 'react';
-import { useSearchParams, Link } from 'react-router-dom';
+import React, { useState, useEffect, useLayoutEffect, useRef, useMemo, useCallback } from 'react';
+import { useSearchParams, useNavigate, Link } from 'react-router-dom';
 import API, { resolveMediaUrl } from '../services/api';
 import { getSocket } from '../services/socket';
 import { useAuth } from '../context/AuthContext';
@@ -26,7 +26,6 @@ import MessageActionSheet from '../components/chat/MessageActionSheet';
 import ListingStatusChip from '../components/chat/ListingStatusChip';
 import ListingThumb from '../components/chat/ListingThumb';
 import {
-  QUICK_REACTIONS,
   formatBubbleTime,
   formatDateSeparator,
   formatInboxTime,
@@ -107,13 +106,37 @@ const saveDraftsMap = (map) => {
   }
 };
 
+// Merge the newest server page into the open thread. When the server says older history
+// exists (hasMore), messages already loaded above that page are kept instead of dropped.
+const mergeLatestPage = (prev, freshMsgs, hasMore, keepIds) => {
+  const merged = mergeServerMessages(prev, freshMsgs, keepIds);
+  if (!hasMore || !freshMsgs.length) return merged;
+  const oldestFresh = new Date(freshMsgs[0].createdAt || 0).getTime();
+  const mergedIds = new Set(merged.map((m) => String(m?._id || '')));
+  const older = (prev || []).filter(
+    (m) =>
+      m &&
+      !m._optimisticStatus &&
+      m._id &&
+      !mergedIds.has(String(m._id)) &&
+      new Date(m.createdAt || 0).getTime() < oldestFresh
+  );
+  return older.length ? [...older, ...merged] : merged;
+};
+
+const MESSAGE_PAGE_SIZE = 50;
+
 export default function ChatPage() {
   const { user, openAuthModal } = useAuth();
   const [searchParams, setSearchParams] = useSearchParams();
+  const navigate = useNavigate();
   const initialConversationId = searchParams.get('conversationId');
   const currentUserId = (user?._id || user?.id)?.toString();
   const cachedInbox = getCachedInbox(currentUserId);
-  const startingConvId = initialConversationId || cachedInbox?.lastActiveConvId || null;
+  // Only the desktop split view restores the last open thread; on mobile /messages opens the inbox
+  const isDesktopViewport = typeof window !== 'undefined' && window.innerWidth >= 768;
+  const startingConvId =
+    initialConversationId || (isDesktopViewport ? cachedInbox?.lastActiveConvId : null) || null;
   const cachedInitialMsgs = getCachedMessages(currentUserId, startingConvId);
 
   const [conversations, setConversations] = useState(() =>
@@ -209,6 +232,14 @@ export default function ChatPage() {
  icon: AlertTriangle,
  onConfirm: () => {},
  });
+
+  // Older history paging (newest page loads first; older pages load on scroll-up)
+  const [hasOlderMessages, setHasOlderMessages] = useState(false);
+  const [loadingOlderMessages, setLoadingOlderMessages] = useState(false);
+  const hasOlderRef = useRef(false);
+  const loadingOlderRef = useRef(false);
+  const olderScrollAnchorRef = useRef(null);
+  const loadOlderRef = useRef(() => {});
 
   const messagesContainerRef = useRef(null);
   const messagesEndRef = useRef(null);
@@ -314,6 +345,9 @@ export default function ChatPage() {
     setShowScrollDown(!nearBottom);
     if (nearBottom) {
       setNewMessagesBelow(0);
+    }
+    if (el.scrollTop < 150 && hasOlderRef.current && !loadingOlderRef.current) {
+      loadOlderRef.current();
     }
   }, []);
 
@@ -501,6 +535,30 @@ export default function ChatPage() {
       }
       const senderId = String(payload.senderId || '');
       const isFromMe = Boolean(currentUserIdRef.current && senderId === currentUserIdRef.current);
+
+      // The personal user room still delivers while the conv room is rejoining after a reconnect:
+      // make sure the open thread never misses that message (deduped by _id / clientTempId).
+      if (isActive && payload.message?._id) {
+        const incoming = payload.message;
+        setMessages((prev) => {
+          if (prev.some((m) => m._id === incoming._id)) return prev;
+          if (incoming.clientTempId) {
+            const optIdx = prev.findIndex(
+              (m) => m.clientTempId === incoming.clientTempId || m._id === incoming.clientTempId
+            );
+            if (optIdx >= 0) {
+              const next = [...prev];
+              next[optIdx] = incoming;
+              return next;
+            }
+          }
+          if (isNearBottomRef.current) forceScrollNextRef.current = true;
+          return [...prev, incoming];
+        });
+        if (!isFromMe && !document.hidden) {
+          socket.emit('mark_read', { conversationId: targetId });
+        }
+      }
 
       setConversations((prev) => {
         const exists = prev.some((c) => String(c._id) === targetId);
@@ -791,7 +849,7 @@ export default function ChatPage() {
             if (String(activeConvIdRef.current || '') !== String(cid)) return;
             const freshMsgs = res.data.messages || [];
             messagesConvIdRef.current = cid;
-            setMessages((prev) => mergeServerMessages(prev, freshMsgs));
+            setMessages((prev) => mergeLatestPage(prev, freshMsgs, Boolean(res.data.hasMore)));
             if (currentUserIdRef.current && String(messagesConvIdRef.current || '') === String(cid)) {
               saveThreadMessages(currentUserIdRef.current, cid, freshMsgs);
             }
@@ -800,7 +858,20 @@ export default function ChatPage() {
       }, wait);
     };
 
-    const onConnect = () => runCatchUp();
+    // After every (re)connect the server has forgotten our rooms: rejoin the open thread
+    const rejoinActive = (attempt = 0) => {
+      const cid = activeConvIdRef.current;
+      if (!cid) return;
+      socket.emit('join_conversation', { conversationId: cid }, (ack) => {
+        if (ack && ack.ok === false && ack.error === 'unauthorized' && attempt < 2) {
+          setTimeout(() => rejoinActive(attempt + 1), 1500);
+        }
+      });
+    };
+    const onConnect = () => {
+      rejoinActive();
+      runCatchUp();
+    };
     const onOnline = () => runCatchUp();
     const onVisibility = () => {
       if (!document.hidden) runCatchUp();
@@ -908,6 +979,11 @@ export default function ChatPage() {
 
     const cachedMsgs = getCachedMessages(currentUserIdRef.current, activeConvId);
     messagesConvIdRef.current = activeConvId;
+    hasOlderRef.current = false;
+    loadingOlderRef.current = false;
+    olderScrollAnchorRef.current = null;
+    setHasOlderMessages(false);
+    setLoadingOlderMessages(false);
     if (cachedMsgs) {
       setMessages(cachedMsgs);
       setLoadingMessages(false);
@@ -918,14 +994,17 @@ export default function ChatPage() {
 
     const socket = socketRef.current || getSocket();
     socketRef.current = socket;
-    socket.emit('join_conversation', { conversationId: activeConvId });
+    socket.emit('join_conversation', { conversationId: activeConvId }, () => {});
 
     const fetchMessages = async () => {
       try {
         const res = await API.get(`/chat/conversations/${activeConvId}/messages`);
         if (!cancelled && res.data?.success) {
           const freshMsgs = res.data.messages || [];
-          setMessages((prev) => mergeServerMessages(prev, freshMsgs));
+          const more = Boolean(res.data.hasMore);
+          hasOlderRef.current = more;
+          setHasOlderMessages(more);
+          setMessages((prev) => mergeLatestPage(prev, freshMsgs, more));
           // Download recent voice notes in this conversation before the user taps play
           prefetchVoiceMessages(freshMsgs, { priority: 'high' });
           saveThreadMessages(currentUserIdRef.current, activeConvId, freshMsgs);
@@ -982,6 +1061,54 @@ export default function ChatPage() {
       socket.emit('leave_conversation', { conversationId: activeConvId });
     };
   }, [activeConvId, refreshUnreadCount]);
+
+  // Load the previous page of history when the user scrolls near the top of the thread
+  const loadOlderMessages = useCallback(async () => {
+    const cid = activeConvIdRef.current;
+    if (!cid || loadingOlderRef.current || !hasOlderRef.current) return;
+    const oldest = messages.find((m) => m && !m._optimisticStatus && m.createdAt);
+    if (!oldest) return;
+    loadingOlderRef.current = true;
+    setLoadingOlderMessages(true);
+    try {
+      const res = await API.get(`/chat/conversations/${cid}/messages`, {
+        params: { before: new Date(oldest.createdAt).toISOString(), limit: MESSAGE_PAGE_SIZE },
+        skipDedupe: true,
+      });
+      if (!res.data?.success || String(activeConvIdRef.current || '') !== String(cid)) return;
+      const olderMsgs = res.data.messages || [];
+      const more = Boolean(res.data.hasMore);
+      hasOlderRef.current = more;
+      setHasOlderMessages(more);
+      if (olderMsgs.length) {
+        const el = messagesContainerRef.current;
+        if (el) olderScrollAnchorRef.current = { height: el.scrollHeight, top: el.scrollTop };
+        setMessages((prev) => {
+          const seen = new Set(prev.map((m) => String(m?._id || '')));
+          const fresh = olderMsgs.filter((m) => m?._id && !seen.has(String(m._id)));
+          return fresh.length ? [...fresh, ...prev] : prev;
+        });
+      }
+    } catch {
+      // Network hiccup: the next scroll to the top retries
+    } finally {
+      loadingOlderRef.current = false;
+      setLoadingOlderMessages(false);
+    }
+  }, [messages]);
+
+  useEffect(() => {
+    loadOlderRef.current = loadOlderMessages;
+  }, [loadOlderMessages]);
+
+  // Keep the reading position fixed after older messages are prepended (no jump)
+  useLayoutEffect(() => {
+    const anchor = olderScrollAnchorRef.current;
+    const el = messagesContainerRef.current;
+    if (!anchor || !el) return;
+    olderScrollAnchorRef.current = null;
+    el.scrollTop = el.scrollHeight - anchor.height + anchor.top;
+  }, [messages]);
 
   // Smart Scroll: auto-scroll ONLY when opening a thread, sending a message, or already near bottom
   useEffect(() => {
@@ -1184,6 +1311,58 @@ export default function ChatPage() {
       setSearchParams(next, { replace: true });
     }
   }, [searchParams, setSearchParams]);
+
+  // ---------- Conversation navigation (history-aware) ----------
+  // Opening a chat adds ONE history entry (/messages?conversationId=<id>) so the phone/browser
+  // Back button returns to the inbox instead of leaving /messages. Switching between chats
+  // replaces that entry so history never fills up with duplicates.
+  const openConversation = useCallback(
+    (convId) => {
+      if (!convId) return;
+      const id = String(convId);
+      setActiveConvId(id);
+      const current = new URLSearchParams(window.location.search);
+      const currentId = current.get('conversationId');
+      if (currentId === id) return;
+      current.set('conversationId', id);
+      if (currentId) {
+        // Already inside a chat entry: swap it in place and keep its "pushed" marker
+        setSearchParams(current, { replace: true, state: window.history.state?.usr || null });
+      } else {
+        setSearchParams(current, { state: { obuyChatPushed: true } });
+      }
+    },
+    [setSearchParams]
+  );
+
+  // In-app Back: ALWAYS return to the /messages inbox, never to the previous route
+  const closeConversation = useCallback(() => {
+    setActiveConvId(null);
+    const current = new URLSearchParams(window.location.search);
+    if (!current.get('conversationId')) return;
+    if (window.history.state?.usr?.obuyChatPushed) {
+      // We pushed this entry ourselves, so popping it lands exactly on the inbox
+      navigate(-1);
+    } else {
+      // Deep link (notification, listing page): strip the param but stay on /messages
+      current.delete('conversationId');
+      setSearchParams(current, { replace: true });
+    }
+  }, [navigate, setSearchParams]);
+
+  // Follow URL changes: browser Back/Forward and deep links opened while already on /messages
+  const conversationParam = searchParams.get('conversationId');
+  const lastConversationParamRef = useRef(conversationParam);
+  useEffect(() => {
+    const prev = lastConversationParamRef.current;
+    lastConversationParamRef.current = conversationParam;
+    if (prev === conversationParam) return;
+    if (conversationParam) {
+      if (String(activeConvIdRef.current || '') !== conversationParam) setActiveConvId(conversationParam);
+    } else if (prev && String(activeConvIdRef.current || '') === prev) {
+      setActiveConvId(null);
+    }
+  }, [conversationParam]);
 
   // Follow ?person=<userId> when it changes (for example when coming from a profile)
   useEffect(() => {
@@ -1554,7 +1733,7 @@ export default function ChatPage() {
     if (!conv?._id) return;
     setChatActionSheetConv(null);
     hapticTap();
-    const nextPinned = !Boolean(conv.isPinned);
+    const nextPinned = !conv.isPinned;
 
     // Optimistic update for instant WhatsApp responsiveness
     setConversations((prev) =>
@@ -2550,11 +2729,8 @@ export default function ChatPage() {
  setConversations((prev) => prev.filter((c) => c._id !== conv._id));
  removeThread(currentUserId, conv._id);
  if (activeConvIdRef.current === conv._id) {
- setActiveConvId(null);
+ closeConversation();
  setMessages([]);
- if (searchParams.get('conversationId') === conv._id) {
- setSearchParams({}, { replace: true });
- }
  }
  refreshUnreadCount();
  showToast('Chat deleted.', 'info');
@@ -2623,7 +2799,7 @@ export default function ChatPage() {
  longPressTriggeredRef.current = false;
  return;
  }
- setActiveConvId(conv._id);
+ openConversation(conv._id);
  requestNotificationPermission();
  }}
  className={`w-full px-3.5 py-3 flex items-center gap-3 text-left transition cursor-pointer select-none ${
@@ -3093,12 +3269,7 @@ export default function ChatPage() {
  {/* Mobile Back Button */}
  <button
  type="button"
- onClick={() => {
- setActiveConvId(null);
- if (searchParams.get('conversationId')) {
- setSearchParams({}, { replace: true });
- }
- }}
+ onClick={closeConversation}
  className="md:hidden p-1.5 -ml-1 text-slate-600 hover:text-slate-900 hover:bg-slate-100 rounded-lg transition cursor-pointer"
  title="Back to Inbox"
  aria-label="Back to Inbox"
@@ -3447,6 +3618,11 @@ export default function ChatPage() {
  onScroll={handleMessagesScroll}
  className="flex-1 px-3 sm:px-4 py-3 overflow-y-auto overscroll-contain min-h-0 relative"
  >
+ {!loadingMessages && hasOlderMessages && loadingOlderMessages && (
+ <div className="flex justify-center py-2" aria-live="polite">
+ <span className="text-[11px] text-slate-500">Loading earlier messages...</span>
+ </div>
+ )}
  {loadingMessages ? (
  <div className="space-y-3 py-4">
  {[0, 1, 2, 3].map((idx) => (

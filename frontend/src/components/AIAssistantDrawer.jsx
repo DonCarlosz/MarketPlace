@@ -8,8 +8,6 @@ import {
   X,
   Send,
   Loader2,
-  Bot,
-  User as UserIcon,
   CheckCircle2,
   MapPin,
   HelpCircle,

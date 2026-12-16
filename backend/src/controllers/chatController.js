@@ -120,17 +120,31 @@ export const getConversations = async (req, res, next) => {
   try {
     const userId = req.user._id;
     const userIdStr = userId.toString();
-    const conversations = await Conversation.find({
-      participants: userId,
-      deletedBy: { $ne: userId },
-    })
-      .populate('participants', 'name avatar location isVerified lastSeenAt')
-      .populate('listing', 'title price priceType mode images status location preferredMeetup seller acceptsOffers minimumOfferPrice')
-      .populate('lastMessage')
-      .populate('initiator', 'name avatar')
-      .populate('receiver', 'name avatar')
-      .sort({ lastMessageAt: -1 })
-      .lean();
+    const rawLimit = Number.parseInt(req.query.limit, 10);
+    const limit = Number.isFinite(rawLimit) && rawLimit > 0 ? Math.min(rawLimit, 200) : 100;
+    const baseFilter = { participants: userId, deletedBy: { $ne: userId } };
+    const withPopulate = (q) =>
+      q
+        .populate('participants', 'name avatar location isVerified lastSeenAt')
+        .populate('listing', 'title price priceType mode images status location preferredMeetup seller acceptsOffers minimumOfferPrice')
+        .populate('lastMessage')
+        .populate('initiator', 'name avatar')
+        .populate('receiver', 'name avatar')
+        .lean();
+
+    // Newest chats (bounded) plus every pinned chat, so a pinned old thread is never cut off
+    const [recent, pinned] = await Promise.all([
+      withPopulate(Conversation.find(baseFilter).sort({ lastMessageAt: -1 }).limit(limit + 1)),
+      withPopulate(Conversation.find({ ...baseFilter, pinnedBy: userId }).limit(50)),
+    ]);
+    const hasMoreConversations = recent.length > limit;
+    const seen = new Set();
+    const conversations = [...pinned, ...recent.slice(0, limit)].filter((c) => {
+      const key = String(c._id);
+      if (seen.has(key)) return false;
+      seen.add(key);
+      return true;
+    });
 
     // Filter out any malformed/legacy self-conversation so a user can never see or message themselves
     const validConversations = conversations.filter((c) =>
@@ -207,6 +221,7 @@ export const getConversations = async (req, res, next) => {
     res.json({
       success: true,
       conversations: enriched,
+      hasMore: hasMoreConversations,
     });
   } catch (error) {
     next(error);
@@ -383,6 +398,21 @@ export const createOrGetConversation = async (req, res, next) => {
 
 // @desc    Get messages for a conversation
 // @route   GET /api/chat/conversations/:id/messages
+const MESSAGE_PAGE_DEFAULT = 50;
+const MESSAGE_PAGE_MAX = 200;
+const parseCursorDate = (val) => {
+  if (typeof val !== 'string' || !val) return null;
+  const d = new Date(val);
+  return Number.isNaN(d.getTime()) ? null : d;
+};
+export const parseMessagePageQuery = (query = {}) => {
+  const rawLimit = Number.parseInt(query.limit, 10);
+  const limit = Number.isFinite(rawLimit) && rawLimit > 0 ? Math.min(rawLimit, MESSAGE_PAGE_MAX) : MESSAGE_PAGE_DEFAULT;
+  const before = parseCursorDate(query.before);
+  const after = before ? null : parseCursorDate(query.after);
+  return { limit, before, after };
+};
+
 export const getMessages = async (req, res, next) => {
   try {
     const conversation = await Conversation.findById(req.params.id)
@@ -425,10 +455,25 @@ export const getMessages = async (req, res, next) => {
       messageFilter.createdAt = { $gt: new Date(userClearedAt) };
     }
 
-    const messages = await Message.find(messageFilter)
+    // Cursor pagination: default returns the newest page in chronological order.
+    //   ?before=<iso>  older page (scroll-up history)
+    //   ?after=<iso>   incremental catch-up of newer messages
+    const { limit, before, after } = parseMessagePageQuery(req.query);
+    const createdAtFilter = { ...(messageFilter.createdAt || {}) };
+    if (before) createdAtFilter.$lt = before;
+    if (after) createdAtFilter.$gt = userClearedAt && new Date(userClearedAt) > after ? new Date(userClearedAt) : after;
+    if (Object.keys(createdAtFilter).length) messageFilter.createdAt = createdAtFilter;
+
+    const pageDocs = await Message.find(messageFilter)
       .populate('sender', 'name avatar')
-      .sort({ createdAt: 1 })
+      .sort({ createdAt: after ? 1 : -1 })
+      .limit(limit + 1)
       .lean();
+    const hasMore = pageDocs.length > limit;
+    const pageSlice = hasMore ? pageDocs.slice(0, limit) : pageDocs;
+    const messages = after ? pageSlice : pageSlice.reverse();
+    const oldestCursor = messages.length ? new Date(messages[0].createdAt).toISOString() : null;
+    const newestCursor = messages.length ? new Date(messages[messages.length - 1].createdAt).toISOString() : null;
 
     // Count unread messages BEFORE marking read so frontend can render an "X Unread Messages" divider cleanly
     const unreadMessageIds = messages
@@ -439,15 +484,17 @@ export const getMessages = async (req, res, next) => {
       )
       .map((m) => m._id.toString());
 
-    // Mark unread incoming messages in this thread as delivered & read
-    const readUpdate = await Message.updateMany(
-      {
-        conversation: req.params.id,
-        sender: { $ne: req.user._id },
-        readBy: { $ne: req.user._id },
-      },
-      { $addToSet: { readBy: req.user._id, deliveredTo: req.user._id } }
-    );
+    // Mark unread incoming messages in this thread as delivered & read (skip for history pages)
+    const readUpdate = before
+      ? { modifiedCount: 0 }
+      : await Message.updateMany(
+          {
+            conversation: req.params.id,
+            sender: { $ne: req.user._id },
+            readBy: { $ne: req.user._id },
+          },
+          { $addToSet: { readBy: req.user._id, deliveredTo: req.user._id } }
+        );
 
     // Clear manual mark-as-unread flag when user opens thread
     if (
@@ -495,6 +542,10 @@ export const getMessages = async (req, res, next) => {
       conversation: convObj,
       unreadMessageIds,
       partnerPresence,
+      hasMore,
+      oldestCursor,
+      newestCursor,
+      pageSize: limit,
     });
   } catch (error) {
     next(error);
@@ -526,6 +577,26 @@ export const sendMessage = async (req, res, next) => {
     if (!isParticipant) {
       return res.status(403).json({ success: false, message: 'Unauthorized' });
     }
+
+    // Idempotent retries: a resend with the same clientTempId returns the original message
+    const cleanTempId =
+      typeof clientTempId === 'string' && clientTempId.trim() ? clientTempId.trim().slice(0, 80) : null;
+    const respondWithExisting = async () => {
+      if (!cleanTempId) return false;
+      const existing = await Message.findOne({ sender: req.user._id, clientTempId: cleanTempId })
+        .populate('sender', 'name avatar')
+        .lean();
+      if (!existing || String(existing.conversation) !== String(conversationId)) return false;
+      res.status(200).json({
+        success: true,
+        duplicate: true,
+        message: { ...existing, clientTempId: cleanTempId },
+        conversationStatus: conversation.status,
+        senderMessageCount: conversation.senderMessageCount,
+      });
+      return true;
+    };
+    if (await respondWithExisting()) return;
 
     // Enforce real offer rules (acceptsOffers & minimumOfferPrice)
     let cleanOffer = undefined;
@@ -690,18 +761,26 @@ export const sendMessage = async (req, res, next) => {
     const recipientIsOnline = isUserOnline(otherParticipantId);
     const initialDeliveredTo = recipientIsOnline ? [req.user._id, otherParticipantId] : [req.user._id];
 
-    const message = await Message.create({
-      conversation: conversationId,
-      sender: req.user._id,
-      content: content.trim().slice(0, 2000),
-      messageType,
-      offer: cleanOffer,
-      meetup: messageType === 'meetup_proposal' ? meetup : undefined,
-      voice: cleanVoice,
-      replyTo: cleanReplyTo,
-      deliveredTo: initialDeliveredTo,
-      readBy: [req.user._id],
-    });
+    let message;
+    try {
+      message = await Message.create({
+        conversation: conversationId,
+        sender: req.user._id,
+        content: content.trim().slice(0, 2000),
+        messageType,
+        offer: cleanOffer,
+        meetup: messageType === 'meetup_proposal' ? meetup : undefined,
+        voice: cleanVoice,
+        replyTo: cleanReplyTo,
+        deliveredTo: initialDeliveredTo,
+        readBy: [req.user._id],
+        ...(cleanTempId ? { clientTempId: cleanTempId } : {}),
+      });
+    } catch (createErr) {
+      // Two identical retries raced past the pre-check: the unique index kept only one
+      if (createErr?.code === 11000 && (await respondWithExisting())) return;
+      throw createErr;
+    }
 
     conversation.lastMessage = message._id;
     conversation.lastMessageAt = new Date();
@@ -718,8 +797,8 @@ export const sendMessage = async (req, res, next) => {
 
     const populatedDoc = await Message.findById(message._id).populate('sender', 'name avatar');
     const populatedMessage = populatedDoc.toObject();
-    if (typeof clientTempId === 'string' && clientTempId.trim()) {
-      populatedMessage.clientTempId = clientTempId.trim().slice(0, 80);
+    if (cleanTempId) {
+      populatedMessage.clientTempId = cleanTempId;
     }
 
     const io = req.app.get('io');

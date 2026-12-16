@@ -8,7 +8,7 @@ import {
   useNavigationType,
   Link,
 } from 'react-router-dom';
-import { LazyMotion, domAnimation, m } from 'framer-motion';
+import { LazyMotion, m } from 'framer-motion';
 import { WifiOff } from 'lucide-react';
 import { AuthProvider, useAuth } from './context/AuthContext';
 import { ModeProvider } from './context/ModeContext';
@@ -21,6 +21,10 @@ import { routeScrollCache } from './utils/routeCache';
 import Navbar from './components/Navbar';
 import BottomNav from './components/BottomNav';
 import Footer from './components/Footer';
+import ErrorBoundary from './components/ErrorBoundary';
+
+// Animation features load in the background; m.* components render instantly and animate once ready
+const loadMotionFeatures = () => import('./utils/motionFeatures').then((mod) => mod.default);
 
 // Lazy-load heavy global overlays so they never bloat the initial entry JS bundle
 const AuthModal = lazy(() => import('./components/AuthModal'));
@@ -222,6 +226,7 @@ function AppContent() {
   }, []);
 
   const routeElement = (
+    <ErrorBoundary variant="route" resetKey={location.pathname}>
     <Suspense fallback={<PageLoader />}>
       <Routes>
         <Route path="/" element={<LandingPage />} />
@@ -239,6 +244,7 @@ function AppContent() {
         <Route path="*" element={<NotFoundPage />} />
       </Routes>
     </Suspense>
+    </ErrorBoundary>
   );
 
   return (
@@ -283,7 +289,7 @@ function AppContent() {
 
 export default function App() {
   return (
-    <LazyMotion features={domAnimation}>
+    <LazyMotion features={loadMotionFeatures}>
       <AuthProvider>
         <ModeProvider>
           <FavoritesProvider>

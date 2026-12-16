@@ -168,7 +168,7 @@ export default function HomePage() {
  const [totalCount, setTotalCount] = useState(() => cachedInitial?.total || 0);
  const [loading, setLoading] = useState(() => !cachedInitial);
  const [loadingMore, setLoadingMore] = useState(false);
- const [error, setError] = useState(null);
+ const [, setError] = useState(null);
 
  // Scroll restoration on return to /market (rAF throttled for 60fps mobile scrolling)
  useEffect(() => {
@@ -442,7 +442,8 @@ export default function HomePage() {
  setLoading(true);
  }
 
- const delayMs = searchQuery.trim() ? 220 : 0;
+ // Debounce typing so search does not hit the backend on every keystroke
+ const delayMs = searchQuery.trim() ? 280 : 0;
  const timer = setTimeout(() => {
  fetchListings(Boolean(cachedFeed), 1, false);
  }, delayMs);

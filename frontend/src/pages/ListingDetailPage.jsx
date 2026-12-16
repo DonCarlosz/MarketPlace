@@ -26,7 +26,6 @@ import {
  Heart,
  Tag,
  ZoomIn,
- X,
  Star,
  ThumbsUp,
  Shield,

@@ -1,7 +1,37 @@
-// oBuy Progressive Web App Service Worker (v11: Offline Shell + Audio Range Bypass + Cache-First Immutable Media)
-const STATIC_CACHE = 'obuy-static-v11';
-const RUNTIME_CACHE = 'obuy-runtime-v11';
+// oBuy Progressive Web App Service Worker (v12: Offline Shell + Audio Range Bypass + Cache-First Immutable Media
+// + type-checked, size-capped hashed asset cache so an HTML fallback is never stored as a JS chunk)
+const STATIC_CACHE = 'obuy-static-v12';
+const RUNTIME_CACHE = 'obuy-runtime-v12';
+const ASSET_CACHE = 'obuy-assets-v12';
 const MAX_RUNTIME_ENTRIES = 120;
+const MAX_ASSET_ENTRIES = 160;
+
+// Only real JS/CSS/font/image/wasm responses may be cached under /assets/ or /icons/
+const CACHEABLE_ASSET_TYPE = /(javascript|ecmascript|text\/css|font\/|application\/font|image\/|application\/wasm|application\/json|manifest)/i;
+const isCacheableAssetResponse = (res) => {
+  if (!res || !res.ok || res.status !== 200 || res.type === 'opaque') return false;
+  const type = res.headers.get('content-type') || '';
+  if (/text\/html/i.test(type)) return false;
+  return CACHEABLE_ASSET_TYPE.test(type);
+};
+
+// Keep the hashed asset cache bounded across deploys (oldest entries go first)
+let assetPruneTimer = null;
+const pruneAssetCache = () => {
+  if (assetPruneTimer) return;
+  assetPruneTimer = setTimeout(async () => {
+    assetPruneTimer = null;
+    try {
+      const cache = await caches.open(ASSET_CACHE);
+      const keys = await cache.keys();
+      if (keys.length > MAX_ASSET_ENTRIES) {
+        await Promise.all(keys.slice(0, keys.length - MAX_ASSET_ENTRIES).map((k) => cache.delete(k)));
+      }
+    } catch {
+      // Ignore pruning errors
+    }
+  }, 2000);
+};
 const SHARE_TARGET_CACHE = 'obuy-share-target-v1';
 
 const PRECACHE_ASSETS = [
@@ -32,13 +62,19 @@ self.addEventListener('activate', (event) => {
       .then((cacheNames) =>
         Promise.all(
           cacheNames.map((name) => {
-            if (name !== STATIC_CACHE && name !== RUNTIME_CACHE && name !== SHARE_TARGET_CACHE) {
+            if (
+              name !== STATIC_CACHE &&
+              name !== RUNTIME_CACHE &&
+              name !== ASSET_CACHE &&
+              name !== SHARE_TARGET_CACHE
+            ) {
               return caches.delete(name);
             }
           })
         )
       )
       .then(() => self.clients.claim())
+      .then(() => pruneAssetCache())
   );
 });
 
@@ -142,9 +178,10 @@ self.addEventListener('fetch', (event) => {
       caches.match(request).then((cached) => {
         if (cached) return cached;
         return fetch(request).then((res) => {
-          if (res && res.status === 200) {
+          // Never cache the SPA index.html fallback (or any error page) as a hashed chunk
+          if (isCacheableAssetResponse(res)) {
             const copy = res.clone();
-            caches.open(STATIC_CACHE).then((cache) => cache.put(request, copy));
+            caches.open(ASSET_CACHE).then((cache) => cache.put(request, copy)).then(pruneAssetCache);
           }
           return res;
         });

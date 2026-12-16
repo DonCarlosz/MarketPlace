@@ -37,24 +37,30 @@ export const setupChatSocket = (io) => {
         ? socket.handshake.headers.authorization.split(' ')[1]
         : null);
 
-    if (token) {
-      try {
-        socket.userId = await resolveTokenUserId(token);
-      } catch {
-        socket.userId = null;
-      }
-    } else {
+    // True guests (no token) connect for public feed events. A token that is present but
+    // expired or revoked is rejected so the client refreshes it and reconnects as itself,
+    // instead of silently becoming a guest that misses its private chat events.
+    if (!token) {
       socket.userId = null;
+      return next();
     }
-    next();
+    try {
+      socket.userId = await resolveTokenUserId(token);
+      return next();
+    } catch {
+      return next(new Error('unauthorized'));
+    }
   });
 
   const markPendingDeliveredForUser = async (userId) => {
     try {
+      // Bounded: only recent chats and a capped batch of undelivered messages per connect
       const convs = await Conversation.find({
         participants: userId,
         deletedBy: { $ne: userId },
       })
+        .sort({ lastMessageAt: -1 })
+        .limit(200)
         .select('_id participants')
         .lean();
 
@@ -66,6 +72,8 @@ export const setupChatSocket = (io) => {
         sender: { $ne: userId },
         deliveredTo: { $ne: userId },
       })
+        .sort({ createdAt: -1 })
+        .limit(500)
         .select('_id conversation sender')
         .lean();
 
@@ -192,22 +200,28 @@ export const setupChatSocket = (io) => {
     });
 
     // Join a private conversation room ONLY if authenticated AND verified participant
-    socket.on('join_conversation', async ({ conversationId }) => {
+    // Optional ack lets the client confirm it is (re)joined after a reconnect
+    socket.on('join_conversation', async (payload = {}, ack) => {
+      const reply = (result) => {
+        if (typeof ack === 'function') ack(result);
+      };
       try {
+        const conversationId = payload?.conversationId;
         if (!conversationId || typeof conversationId !== 'string' || !socket.userId) {
-          return;
+          return reply({ ok: false, error: socket.userId ? 'invalid' : 'unauthorized' });
         }
         const conversation = await Conversation.findById(conversationId).select('participants').lean();
-        if (!conversation) return;
+        if (!conversation) return reply({ ok: false, error: 'not_found' });
 
         const isParticipant = conversation.participants.some(
           (p) => p.toString() === socket.userId
         );
-        if (!isParticipant) return;
+        if (!isParticipant) return reply({ ok: false, error: 'forbidden' });
 
         socket.join(`conv_${conversationId}`);
+        reply({ ok: true, conversationId });
       } catch {
-        // Invalid ObjectId or DB error: ignore silently
+        reply({ ok: false, error: 'invalid' });
       }
     });
 

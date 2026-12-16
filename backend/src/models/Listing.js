@@ -153,6 +153,7 @@ listingSchema.index({ status: 1, mode: 1, category: 1, createdAt: -1 });
 listingSchema.index({ status: 1, seller: 1, createdAt: -1 });
 listingSchema.index({ status: 1, mode: 1, price: 1 });
 listingSchema.index({ status: 1, createdAt: -1 });
+listingSchema.index({ status: 1, views: -1 });
 
 const Listing = mongoose.model('Listing', listingSchema);
 export default Listing;

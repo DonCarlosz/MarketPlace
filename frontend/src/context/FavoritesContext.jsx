@@ -1,17 +1,26 @@
 import React, { createContext, useContext, useState, useEffect, useCallback, useMemo, useRef } from 'react';
 import API from '../services/api';
 import { useAuth } from './AuthContext';
+import { readFavoritesSnapshot, saveFavoritesSnapshot, clearFavoritesSnapshot } from '../utils/routeCache';
 
 const FavoritesContext = createContext();
 
 export const FavoritesProvider = ({ children }) => {
   const { user, openAuthModal } = useAuth();
   const [favoriteIds, setFavoriteIds] = useState(new Set());
-  const [favoriteListings, setFavoriteListings] = useState([]);
+  const userId = user?._id || user?.id || null;
+  // Paint the saved wishlist synchronously on reload, then refresh silently
+  const [favoriteListings, setFavoriteListings] = useState(() => readFavoritesSnapshot(userId) || []);
   const [loading, setLoading] = useState(false);
   const fetchedForUserRef = useRef(null);
 
-  const userId = user?._id || user?.id || null;
+  // Different account on this device: swap to that account's saved wishlist snapshot
+  const snapshotUserRef = useRef(userId);
+  useEffect(() => {
+    if (snapshotUserRef.current === userId) return;
+    snapshotUserRef.current = userId;
+    if (userId) setFavoriteListings(readFavoritesSnapshot(userId) || []);
+  }, [userId]);
 
   useEffect(() => {
     if (user && Array.isArray(user.favorites)) {
@@ -20,6 +29,7 @@ export const FavoritesProvider = ({ children }) => {
       setFavoriteIds(new Set());
       setFavoriteListings([]);
       fetchedForUserRef.current = null;
+      clearFavoritesSnapshot();
     }
   }, [user]);
 
@@ -35,6 +45,7 @@ export const FavoritesProvider = ({ children }) => {
         const items = res.data.listings || [];
         setFavoriteListings(items);
         setFavoriteIds(new Set(items.map((item) => item._id)));
+        saveFavoritesSnapshot(userId, items);
         fetchedForUserRef.current = userId;
       }
     } catch (err) {
@@ -72,11 +83,16 @@ export const FavoritesProvider = ({ children }) => {
       });
 
       if (wasFav) {
-        setFavoriteListings((prev) => prev.filter((item) => item._id !== strId));
+        setFavoriteListings((prev) => {
+          const next = prev.filter((item) => item._id !== strId);
+          saveFavoritesSnapshot(userId, next);
+          return next;
+        });
       }
 
       try {
-        const res = await API.post(`/listings/${strId}/favorite`);
+        // Send the desired state so double taps and retries are idempotent on the server
+        const res = await API.post(`/listings/${strId}/favorite`, { favorite: !wasFav });
         if (res.data?.success && Array.isArray(res.data.favorites)) {
           setFavoriteIds(new Set(res.data.favorites.map((f) => f.toString())));
         }

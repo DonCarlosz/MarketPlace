@@ -4,7 +4,6 @@ import BrandLogo from './BrandLogo';
 import ResponsiveSheet from './ResponsiveSheet';
 import {
  X,
- Store,
  Mail,
  Lock,
  User as UserIcon,
@@ -12,7 +11,6 @@ import {
  AlertCircle,
  CheckCircle2,
  ArrowLeft,
- KeyRound,
  RotateCw,
 } from 'lucide-react';
 

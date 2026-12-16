@@ -2,6 +2,17 @@ import { StrictMode } from 'react'
 import { createRoot } from 'react-dom/client'
 import './index.css'
 import App from './App.jsx'
+import ErrorBoundary, { isChunkLoadError, reloadOnceForNewDeploy } from './components/ErrorBoundary.jsx'
+
+// A deploy replaced the hashed chunks this tab still references: reload once to pick up the new build
+if (typeof window !== 'undefined') {
+  window.addEventListener('vite:preloadError', (event) => {
+    if (reloadOnceForNewDeploy()) event.preventDefault()
+  })
+  window.addEventListener('unhandledrejection', (event) => {
+    if (isChunkLoadError(event.reason)) reloadOnceForNewDeploy()
+  })
+}
 
 // Enforce native non-zoomable app behavior on iOS Safari & mobile PWAs
 if (typeof window !== 'undefined') {
@@ -59,6 +70,8 @@ if ('serviceWorker' in navigator) {
 
 createRoot(document.getElementById('root')).render(
  <StrictMode>
+ <ErrorBoundary>
  <App />
+ </ErrorBoundary>
  </StrictMode>,
 )

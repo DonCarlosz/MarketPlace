@@ -6,6 +6,66 @@ const CACHE_TTL_MS = 1000 * 60 * 60 * 24 * 3; // 3 days offline retention
 
 const persistTimers = new Map();
 
+// ---------- Synchronous localStorage snapshots ----------
+// IndexedDB hydration is async, so the first render after a reload used to be empty.
+// A small localStorage snapshot of the most recent entries paints immediately instead.
+const SNAPSHOT_PREFIX = 'obuy_snap_v1:';
+const MAX_SNAPSHOT_CHARS = 250 * 1024;
+
+export function readSnapshot(namespace) {
+  try {
+    const raw = localStorage.getItem(`${SNAPSHOT_PREFIX}${namespace}`);
+    if (!raw) return null;
+    const parsed = JSON.parse(raw);
+    if (!parsed || (parsed.savedAt && Date.now() - parsed.savedAt > CACHE_TTL_MS)) return null;
+    return parsed;
+  } catch {
+    return null;
+  }
+}
+
+export function writeSnapshot(namespace, data) {
+  try {
+    const raw = JSON.stringify({ savedAt: Date.now(), ...data });
+    if (raw.length > MAX_SNAPSHOT_CHARS) return false;
+    localStorage.setItem(`${SNAPSHOT_PREFIX}${namespace}`, raw);
+    return true;
+  } catch {
+    // Quota exceeded or private mode: drop the snapshot rather than keep a stale one
+    try {
+      localStorage.removeItem(`${SNAPSHOT_PREFIX}${namespace}`);
+    } catch {
+      /* ignore */
+    }
+    return false;
+  }
+}
+
+export function removeSnapshot(namespace) {
+  try {
+    localStorage.removeItem(`${SNAPSHOT_PREFIX}${namespace}`);
+  } catch {
+    /* ignore */
+  }
+}
+
+const snapshotTimers = new Map();
+function scheduleSnapshotWrite(namespace, store, count, trim) {
+  if (snapshotTimers.has(namespace)) clearTimeout(snapshotTimers.get(namespace));
+  const timer = setTimeout(() => {
+    snapshotTimers.delete(namespace);
+    let entries = Array.from(store.entries())
+      .slice(-count)
+      .map(([k, v]) => [k, trim ? trim(v) : v]);
+    // Shrink until it fits the size budget (newest entries are kept)
+    while (entries.length > 0 && !writeSnapshot(namespace, { entries })) {
+      entries = entries.slice(1);
+    }
+    if (entries.length === 0) removeSnapshot(namespace);
+  }, 150);
+  snapshotTimers.set(namespace, timer);
+}
+
 function scheduleIdbWrite(namespace, store) {
   if (typeof indexedDB === 'undefined') return;
   if (persistTimers.has(namespace)) {
@@ -26,11 +86,21 @@ function scheduleIdbWrite(namespace, store) {
   persistTimers.set(namespace, timer);
 }
 
-const createPersistedCache = (namespace, maxEntries = 30) => {
+const createPersistedCache = (namespace, maxEntries = 30, { snapshotEntries = 0, trimSnapshot = null } = {}) => {
   const store = new Map();
   const timestamps = new Map();
-  let hydrated = false;
   const listeners = new Set();
+
+  // Synchronous first paint from the localStorage snapshot (stale: revalidated in background)
+  if (snapshotEntries > 0) {
+    const snap = readSnapshot(namespace);
+    if (snap && Array.isArray(snap.entries)) {
+      for (const [k, v] of snap.entries) {
+        store.set(k, v);
+        timestamps.set(k, 0);
+      }
+    }
+  }
 
   const notify = () => {
     listeners.forEach((cb) => {
@@ -46,7 +116,6 @@ const createPersistedCache = (namespace, maxEntries = 30) => {
   if (typeof indexedDB !== 'undefined') {
     idbGet(`${IDB_PREFIX}${namespace}`)
       .then((record) => {
-        hydrated = true;
         if (!record || !Array.isArray(record.entries)) return;
         if (record.savedAt && Date.now() - record.savedAt > CACHE_TTL_MS) {
           idbDel(`${IDB_PREFIX}${namespace}`).catch(() => {});
@@ -68,11 +137,7 @@ const createPersistedCache = (namespace, maxEntries = 30) => {
         }
         if (changed) notify();
       })
-      .catch(() => {
-        hydrated = true;
-      });
-  } else {
-    hydrated = true;
+      .catch(() => {});
   }
 
   return {
@@ -99,6 +164,7 @@ const createPersistedCache = (namespace, maxEntries = 30) => {
         timestamps.delete(oldestKey);
       }
       scheduleIdbWrite(namespace, store);
+      if (snapshotEntries > 0) scheduleSnapshotWrite(namespace, store, snapshotEntries, trimSnapshot);
     },
     delete(key) {
       if (!key) return;
@@ -110,6 +176,11 @@ const createPersistedCache = (namespace, maxEntries = 30) => {
     clear() {
       store.clear();
       timestamps.clear();
+      if (snapshotEntries > 0) {
+        clearTimeout(snapshotTimers.get(namespace));
+        snapshotTimers.delete(namespace);
+        removeSnapshot(namespace);
+      }
       if (typeof indexedDB !== 'undefined') {
         idbDel(`${IDB_PREFIX}${namespace}`).catch(() => {});
       }
@@ -122,8 +193,25 @@ const createPersistedCache = (namespace, maxEntries = 30) => {
 };
 
 export const landingRouteCache = createPersistedCache('landing', 4);
-export const marketListingsCache = createPersistedCache('market', 24);
-export const profileRouteCache = createPersistedCache('profile', 16);
+// Market snapshot keeps only the first page worth of cards per feed
+const trimMarketEntry = (entry) =>
+  entry && Array.isArray(entry.items) && entry.items.length > 24
+    ? { ...entry, items: entry.items.slice(0, 24), currentPage: 1, totalPages: Math.max(2, entry.totalPages || 2) }
+    : entry;
+export const marketListingsCache = createPersistedCache('market', 24, { snapshotEntries: 3, trimSnapshot: trimMarketEntry });
+export const profileRouteCache = createPersistedCache('profile', 16, { snapshotEntries: 2 });
+
+// Favorites snapshot (user scoped) for an instant wishlist on reload
+const FAVORITES_SNAPSHOT = 'favorites';
+export const readFavoritesSnapshot = (userId) => {
+  const snap = readSnapshot(FAVORITES_SNAPSHOT);
+  return snap && userId && snap.userId === String(userId) && Array.isArray(snap.listings) ? snap.listings : null;
+};
+export const saveFavoritesSnapshot = (userId, listings) => {
+  if (!userId || !Array.isArray(listings)) return;
+  writeSnapshot(FAVORITES_SNAPSHOT, { userId: String(userId), listings: listings.slice(0, 60) });
+};
+export const clearFavoritesSnapshot = () => removeSnapshot(FAVORITES_SNAPSHOT);
 export const chatInboxCache = createPersistedCache('chat_inbox', 5);
 export const chatMessagesCache = createPersistedCache('chat_msgs', 30);
 export const listingDetailCache = createPersistedCache('listing_detail', 30);
@@ -131,6 +219,7 @@ export const routeScrollCache = new Map();
 
 export const clearUserRouteCaches = () => {
   profileRouteCache.clear();
+  clearFavoritesSnapshot();
   chatInboxCache.clear();
   chatMessagesCache.clear();
   routeScrollCache.clear();

@@ -119,6 +119,11 @@ const messageSchema = new mongoose.Schema(
         ref: 'User',
       },
     ],
+    // Client-generated id for optimistic sends; makes retries idempotent
+    clientTempId: {
+      type: String,
+      default: undefined,
+    },
   },
   {
     timestamps: true,
@@ -128,6 +133,11 @@ const messageSchema = new mongoose.Schema(
 messageSchema.index({ conversation: 1, createdAt: 1 });
 // Unread-count aggregation filters by conversation, sender, and readBy.
 messageSchema.index({ conversation: 1, sender: 1, readBy: 1 });
+// Idempotent sends: one message per sender + clientTempId (legacy messages without one are skipped)
+messageSchema.index(
+  { sender: 1, clientTempId: 1 },
+  { unique: true, partialFilterExpression: { clientTempId: { $type: 'string', $gt: '' } } }
+);
 
 const Message = mongoose.model('Message', messageSchema);
 export default Message;

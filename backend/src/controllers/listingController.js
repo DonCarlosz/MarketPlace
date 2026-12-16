@@ -77,6 +77,54 @@ const sanitizeImagesList = (images) => {
 
 // @desc    Get all listings with filtering, search, and radius/proximity support
 // @route   GET /api/listings
+const MAX_COUNTED_RESULTS = 1000;
+const TEXT_MIN_QUERY_LENGTH = 3;
+const TEXT_RESULT_THRESHOLD = 5;
+
+// Partial-word matching on the short, high-signal fields (so "ipho" still finds "iPhone")
+export const buildPartialSearchConditions = (term) => {
+  const safe = escapeRegex(term);
+  const rx = new RegExp(safe, 'i');
+  return [
+    { title: rx },
+    { category: rx },
+    { serviceType: rx },
+    { 'location.city': rx },
+    { 'location.neighborhood': rx },
+  ];
+};
+
+/**
+ * Hybrid search. Queries of 3+ characters try the $text index first (fast whole-word and
+ * stemmed matches across title, description and category). When it finds fewer than
+ * TEXT_RESULT_THRESHOLD results (typical for partial words like "ipho" or "sams"), the query
+ * falls back to partial-word regex matching, still including any $text hits.
+ */
+export const buildSearchQuery = async (baseQuery, term, ListingModel = Listing) => {
+  if (!term) return { listingQuery: baseQuery, textMode: false };
+  if (term.length >= TEXT_MIN_QUERY_LENGTH) {
+    try {
+      const probe = await ListingModel.find({ ...baseQuery, $text: { $search: term } })
+        .select('_id')
+        .limit(TEXT_RESULT_THRESHOLD)
+        .lean();
+      if (probe.length >= TEXT_RESULT_THRESHOLD) {
+        return { listingQuery: { ...baseQuery, $text: { $search: term } }, textMode: true };
+      }
+      return {
+        listingQuery: {
+          ...baseQuery,
+          $or: [{ _id: { $in: probe.map((p) => p._id) } }, ...buildPartialSearchConditions(term)],
+        },
+        textMode: false,
+      };
+    } catch {
+      // Text index missing or query not supported: fall through to partial matching
+    }
+  }
+  return { listingQuery: { ...baseQuery, $or: buildPartialSearchConditions(term) }, textMode: false };
+};
+
 export const getListings = async (req, res, next) => {
   try {
     const {
@@ -97,10 +145,9 @@ export const getListings = async (req, res, next) => {
 
     const query = { status: 'active' };
 
-    // Exclude listings posted by the logged-in user so they only see other people's items
-    if (req.user && req.user._id) {
-      query.seller = { $ne: req.user._id };
-    }
+    // The viewer's own listings are filtered out after the (shared, public) query so every
+    // visitor hits the same cache entry instead of one cache bucket per user.
+    const viewerId = req.user?._id ? req.user._id.toString() : null;
 
     // Mode filter: 'second-hand', 'new', 'service'
     if (mode && ['second-hand', 'new', 'service'].includes(mode)) {
@@ -131,18 +178,8 @@ export const getListings = async (req, res, next) => {
       query.price = priceQuery;
     }
 
-    // Keyword search (ReDoS safe)
-    if (typeof search === 'string' && search.trim()) {
-      const safeSearch = escapeRegex(search.trim().slice(0, 100));
-      const searchRegex = new RegExp(safeSearch, 'i');
-      query.$or = [
-        { title: searchRegex },
-        { description: searchRegex },
-        { category: searchRegex },
-        { 'location.city': searchRegex },
-        { 'location.neighborhood': searchRegex },
-      ];
-    }
+    // Keyword search is resolved below with the hybrid $text + partial-word strategy
+    const searchTerm = typeof search === 'string' ? search.trim().slice(0, 100) : '';
 
     // Resolve user coordinates for proximity & distance calculation
     let userCoords = null;
@@ -177,41 +214,59 @@ export const getListings = async (req, res, next) => {
     const safeLimit = Math.max(1, Math.min(50, parseInt(limit, 10) || 20));
     const skip = (safePage - 1) * safeLimit;
 
-    // Serve hot in-memory cached feed in <2ms for repeat views & tab switches
-    const viewerBucket = req.user?._id ? `u:${req.user._id.toString()}` : 'anon';
-    const hotCacheKey = `${viewerBucket}|${JSON.stringify({
+    // Public cache key: depends only on the query itself and the resolved coordinates,
+    // never on who is asking, so the feed cache is not fragmented per user.
+    const coordsKey = userCoords ? userCoords.map((c) => Number(c).toFixed(3)).join(',') : '';
+    const queryKey = JSON.stringify({
       mode: mode || '',
       category: category || '',
-      search: search || '',
+      search: searchTerm.toLowerCase(),
       minPrice: minPrice || '',
       maxPrice: maxPrice || '',
       condition: condition || '',
-      lat: lat || '',
-      lng: lng || '',
-      userCity: userCity || '',
+      coords: coordsKey,
       radiusKm,
       sort,
-      safePage,
-      safeLimit,
-    })}`;
+    });
+    const hotCacheKey = `${queryKey}|${safePage}|${safeLimit}`;
 
-    const cachedPayload = getHotCache(listingsHotCache, hotCacheKey);
-    if (cachedPayload) {
+    const finalize = (payload) => {
+      const visible = viewerId
+        ? payload.listings.filter((l) => String(l.seller?._id || l.seller) !== viewerId)
+        : payload.listings;
       if (!req.user) {
         res.set('Cache-Control', 'public, max-age=15, stale-while-revalidate=60');
       }
-      return res.json(cachedPayload);
-    }
+      return res.json({ ...payload, count: visible.length, listings: visible });
+    };
 
-    const [listings, total] = await Promise.all([
-      Listing.find(query, LISTING_CARD_PROJECTION)
-        .populate('seller', 'name avatar location isVerified createdAt')
-        .sort(sortOption)
-        .skip(skip)
-        .limit(safeLimit)
-        .lean(),
-      Listing.countDocuments(query),
+    const cachedPayload = getHotCache(listingsHotCache, hotCacheKey);
+    if (cachedPayload) return finalize(cachedPayload);
+
+    const { listingQuery, textMode } = await buildSearchQuery(query, searchTerm);
+    const findQuery = Listing.find(listingQuery, LISTING_CARD_PROJECTION)
+      .populate('seller', 'name avatar location isVerified createdAt')
+      .sort(sortOption)
+      .skip(skip)
+      .limit(safeLimit + 1)
+      .lean();
+
+    // Exact totals are computed at most once per query per minute and capped, instead of a
+    // full countDocuments on every page. hasMore comes from the limit + 1 probe.
+    const countCacheKey = `count|${queryKey}`;
+    const cachedTotal = getHotCache(listingsHotCache, countCacheKey);
+    const [pageDocs, countedTotal] = await Promise.all([
+      findQuery,
+      cachedTotal !== null && cachedTotal !== undefined
+        ? Promise.resolve(cachedTotal)
+        : Listing.countDocuments(listingQuery, { limit: MAX_COUNTED_RESULTS }).catch(() => null),
     ]);
+    if (countedTotal !== null && cachedTotal == null) {
+      setHotCache(listingsHotCache, countCacheKey, countedTotal, 60 * 1000);
+    }
+    const hasMore = pageDocs.length > safeLimit;
+    const listings = hasMore ? pageDocs.slice(0, safeLimit) : pageDocs;
+    const total = Math.max(countedTotal ?? 0, skip + listings.length + (hasMore ? 1 : 0));
 
     // Attach calculated distance in km if userCoords are known
     const listingsWithDistance = listings.map((item) => {
@@ -233,18 +288,16 @@ export const getListings = async (req, res, next) => {
       success: true,
       count: listingsWithDistance.length,
       total,
-      totalPages: Math.ceil(total / safeLimit),
+      totalPages: hasMore ? safePage + 1 : safePage,
       currentPage: safePage,
+      hasMore,
+      searchMode: searchTerm ? (textMode ? 'text' : 'partial') : 'none',
       listings: listingsWithDistance,
     };
 
-    setHotCache(listingsHotCache, hotCacheKey, responsePayload, req.user ? 15 * 1000 : LISTINGS_CACHE_TTL_MS);
+    setHotCache(listingsHotCache, hotCacheKey, responsePayload, LISTINGS_CACHE_TTL_MS);
 
-    if (!req.user) {
-      res.set('Cache-Control', 'public, max-age=15, stale-while-revalidate=60');
-    }
-
-    res.json(responsePayload);
+    finalize(responsePayload);
   } catch (error) {
     next(error);
   }

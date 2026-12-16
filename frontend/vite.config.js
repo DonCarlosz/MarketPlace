@@ -11,9 +11,10 @@ export default defineConfig({
       output: {
         manualChunks: {
           'vendor-react': ['react', 'react-dom', 'react-router-dom'],
-          'vendor-motion': ['framer-motion', 'vaul'],
           'vendor-icons': ['lucide-react'],
-          'vendor-network': ['axios', 'socket.io-client'],
+          // socket.io-client and framer-motion features are intentionally NOT pinned here:
+          // they are dynamically imported so Rollup splits them out of the entry bundle.
+          'vendor-network': ['axios'],
         },
       },
     },
