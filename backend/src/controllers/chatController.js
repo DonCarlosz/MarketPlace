@@ -427,7 +427,8 @@ export const getMessages = async (req, res, next) => {
 
     const messages = await Message.find(messageFilter)
       .populate('sender', 'name avatar')
-      .sort({ createdAt: 1 });
+      .sort({ createdAt: 1 })
+      .lean();
 
     // Count unread messages BEFORE marking read so frontend can render an "X Unread Messages" divider cleanly
     const unreadMessageIds = messages

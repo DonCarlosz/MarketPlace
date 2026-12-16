@@ -6,7 +6,15 @@ import { useAuth } from '../context/AuthContext';
 import { useToast } from '../context/ToastContext';
 import { useNotifications } from '../context/NotificationContext';
 import { usePermissions } from '../context/PermissionContext';
-import { chatInboxCache, chatMessagesCache } from '../utils/routeCache';
+import {
+  getCachedInbox,
+  getCachedMessages,
+  saveInboxSnapshot,
+  saveThreadMessages,
+  removeThread,
+  applyLiveMessageToCache,
+  mergeServerMessages,
+} from '../utils/chatCache';
 import { formatPrice } from '../utils/format';
 import { setAudioSessionType, AUDIO_SESSION_RECORD, AUDIO_SESSION_PLAYBACK } from '../utils/audioSession';
 import { prefetchVoiceNote, prefetchVoiceMessages } from '../utils/voiceCache';
@@ -104,9 +112,9 @@ export default function ChatPage() {
   const [searchParams, setSearchParams] = useSearchParams();
   const initialConversationId = searchParams.get('conversationId');
   const currentUserId = (user?._id || user?.id)?.toString();
-  const cachedInbox = chatInboxCache.get(currentUserId);
+  const cachedInbox = getCachedInbox(currentUserId);
   const startingConvId = initialConversationId || cachedInbox?.lastActiveConvId || null;
-  const cachedInitialMsgs = chatMessagesCache.get(startingConvId);
+  const cachedInitialMsgs = getCachedMessages(currentUserId, startingConvId);
 
   const [conversations, setConversations] = useState(() =>
     sortConversations(cachedInbox?.conversations || [])
@@ -204,6 +212,8 @@ export default function ChatPage() {
   const textareaRef = useRef(null);
   const socketRef = useRef(null);
   const activeConvIdRef = useRef(activeConvId);
+  // Conversation the currently displayed `messages` belong to (guards cache writes on switch)
+  const messagesConvIdRef = useRef(startingConvId);
   const currentUserIdRef = useRef(currentUserId);
   const typingTimeoutRef = useRef(null);
   const isNearBottomRef = useRef(true);
@@ -411,6 +421,10 @@ export default function ChatPage() {
       const msgConvId = String(newMsg.conversation?._id || newMsg.conversation || '');
       const senderId = String(newMsg.sender?._id || newMsg.sender?.id || newMsg.sender || '');
       const isFromMe = Boolean(currentUserIdRef.current && senderId === currentUserIdRef.current);
+      if (msgConvId && newMsg._id && currentUserIdRef.current) {
+        // Keep the retained copy of this thread current, even if it is not the open chat
+        applyLiveMessageToCache(currentUserIdRef.current, { ...newMsg, conversation: newMsg.conversation?._id || newMsg.conversation || msgConvId });
+      }
 
       if (msgConvId && msgConvId === String(activeConvIdRef.current || '')) {
         setPartnerTyping(false);
@@ -479,6 +493,9 @@ export default function ChatPage() {
       }
       const targetId = String(payload.conversationId);
       const isActive = targetId === String(activeConvIdRef.current || '');
+      if (payload.message && payload.message._id && currentUserIdRef.current) {
+        applyLiveMessageToCache(currentUserIdRef.current, { ...payload.message, conversation: payload.message.conversation?._id || payload.message.conversation || targetId });
+      }
       const senderId = String(payload.senderId || '');
       const isFromMe = Boolean(currentUserIdRef.current && senderId === currentUserIdRef.current);
 
@@ -749,6 +766,53 @@ export default function ChatPage() {
     };
   }, [fetchConversationsList]);
 
+  // Silent catch-up after socket reconnect, network recovery, or returning to the tab.
+  // Cached chats stay on screen; the background refresh merges anything missed.
+  useEffect(() => {
+    const socket = getSocket();
+    let timer = null;
+    let lastRun = 0;
+    const runCatchUp = () => {
+      const now = Date.now();
+      const wait = now - lastRun < 1500 ? 1500 - (now - lastRun) : 250;
+      if (timer) return;
+      timer = setTimeout(() => {
+        timer = null;
+        lastRun = Date.now();
+        fetchConversationsList(true);
+        const cid = activeConvIdRef.current;
+        if (!cid) return;
+        API.get(`/chat/conversations/${cid}/messages`)
+          .then((res) => {
+            if (!res.data?.success) return;
+            if (String(activeConvIdRef.current || '') !== String(cid)) return;
+            const freshMsgs = res.data.messages || [];
+            messagesConvIdRef.current = cid;
+            setMessages((prev) => mergeServerMessages(prev, freshMsgs));
+            if (currentUserIdRef.current && String(messagesConvIdRef.current || '') === String(cid)) {
+              saveThreadMessages(currentUserIdRef.current, cid, freshMsgs);
+            }
+          })
+          .catch(() => {});
+      }, wait);
+    };
+
+    const onConnect = () => runCatchUp();
+    const onOnline = () => runCatchUp();
+    const onVisibility = () => {
+      if (!document.hidden) runCatchUp();
+    };
+    socket.on('connect', onConnect);
+    window.addEventListener('online', onOnline);
+    document.addEventListener('visibilitychange', onVisibility);
+    return () => {
+      if (timer) clearTimeout(timer);
+      socket.off('connect', onConnect);
+      window.removeEventListener('online', onOnline);
+      document.removeEventListener('visibilitychange', onVisibility);
+    };
+  }, [fetchConversationsList]);
+
   // Mark active thread read immediately when user returns to browser tab
   useEffect(() => {
     const onVisibilityChange = () => {
@@ -763,7 +827,7 @@ export default function ChatPage() {
   // Keep inbox & active thread synced in SWR cache for instant route returns
   useEffect(() => {
     if (!currentUserId || loadingConvs) return;
-    chatInboxCache.set(currentUserId, {
+    saveInboxSnapshot(currentUserId, {
       conversations,
       blockedUsers,
       lastActiveConvId: activeConvId,
@@ -773,9 +837,21 @@ export default function ChatPage() {
   useEffect(() => {
     if (!activeConvId || loadingMessages) return;
     // Never cache optimistic/failed placeholders
+    // The active id changes one render before the message-loading effect replaces `messages`.
+    // Skip the write if the displayed messages still belong to the previous chat, otherwise
+    // the previous thread would be saved under the newly selected conversation.
+    if (String(messagesConvIdRef.current || '') !== String(activeConvId || '')) return;
     const persistedOnly = messages.filter((m) => !m._optimisticStatus);
-    chatMessagesCache.set(activeConvId, persistedOnly);
-  }, [activeConvId, messages, loadingMessages]);
+    if (
+      persistedOnly.some((m) => {
+        const cid = String(m.conversation?._id || m.conversation || '');
+        return cid && cid !== String(activeConvId);
+      })
+    ) {
+      return;
+    }
+    saveThreadMessages(currentUserId, activeConvId, persistedOnly);
+  }, [currentUserId, activeConvId, messages, loadingMessages]);
 
   // Fetch all user conversations on login
   useEffect(() => {
@@ -827,11 +903,13 @@ export default function ChatPage() {
     setPartnerTyping(false);
     setPartnerRecording(false);
 
-    const cachedMsgs = chatMessagesCache.get(activeConvId);
+    const cachedMsgs = getCachedMessages(currentUserIdRef.current, activeConvId);
+    messagesConvIdRef.current = activeConvId;
     if (cachedMsgs) {
       setMessages(cachedMsgs);
       setLoadingMessages(false);
     } else {
+      setMessages([]);
       setLoadingMessages(true);
     }
 
@@ -844,10 +922,10 @@ export default function ChatPage() {
         const res = await API.get(`/chat/conversations/${activeConvId}/messages`);
         if (!cancelled && res.data?.success) {
           const freshMsgs = res.data.messages || [];
-          setMessages(freshMsgs);
+          setMessages((prev) => mergeServerMessages(prev, freshMsgs));
           // Download recent voice notes in this conversation before the user taps play
           prefetchVoiceMessages(freshMsgs, { priority: 'high' });
-          chatMessagesCache.set(activeConvId, freshMsgs);
+          saveThreadMessages(currentUserIdRef.current, activeConvId, freshMsgs);
 
           // Set "X Unread Messages" divider if opening a thread with unread incoming texts
           const unreadIds = Array.isArray(res.data.unreadMessageIds) ? res.data.unreadMessageIds : [];
@@ -2443,7 +2521,7 @@ export default function ChatPage() {
  const res = await API.delete(`/chat/conversations/${conv._id}`);
  if (res.data?.success) {
  setConversations((prev) => prev.filter((c) => c._id !== conv._id));
- chatMessagesCache.delete(conv._id);
+ removeThread(currentUserId, conv._id);
  if (activeConvIdRef.current === conv._id) {
  setActiveConvId(null);
  setMessages([]);

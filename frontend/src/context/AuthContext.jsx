@@ -2,6 +2,7 @@ import React, { createContext, useContext, useState, useEffect, useCallback, use
 import API from '../services/api';
 import { syncSocketAuth } from '../services/socket';
 import { clearUserRouteCaches } from '../utils/routeCache';
+import { clearChatCache } from '../utils/chatCache';
 
 const AuthContext = createContext();
 
@@ -69,6 +70,7 @@ export const AuthProvider = ({ children }) => {
       localStorage.setItem('user', JSON.stringify(normalized));
       syncSocketAuth(res.data.accessToken);
       clearUserRouteCaches();
+      clearChatCache();
       setUser(normalized);
       setIsAuthModalOpen(false);
       return res.data;
@@ -89,6 +91,7 @@ export const AuthProvider = ({ children }) => {
       localStorage.setItem('user', JSON.stringify(normalized));
       syncSocketAuth(res.data.accessToken);
       clearUserRouteCaches();
+      clearChatCache();
       setUser(normalized);
       setIsAuthModalOpen(false);
       return res.data;
@@ -122,6 +125,7 @@ export const AuthProvider = ({ children }) => {
       localStorage.removeItem('user');
       syncSocketAuth(null);
       clearUserRouteCaches();
+      clearChatCache();
       setUser(null);
     }
   }, []);

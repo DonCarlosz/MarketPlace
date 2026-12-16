@@ -3,6 +3,7 @@ import { useLocation, useNavigate } from 'react-router-dom';
 import API, { resolveMediaUrl } from '../services/api';
 import { getSocket } from '../services/socket';
 import { prefetchVoiceNote } from '../utils/voiceCache';
+import { applyLiveMessageToCache, getCachedInbox, saveInboxSnapshot } from '../utils/chatCache';
 import { useAuth } from './AuthContext';
 import { usePermissions } from './PermissionContext';
 import { syncAppBadge, subscribeToWebPush } from '../utils/permissions';
@@ -146,12 +147,68 @@ export const NotificationProvider = ({ children }) => {
     }
   }, [userId, refreshUnreadCount]);
 
+  // Warm retained chats in the background after reconnect / network recovery / returning to the tab,
+  // so a new conversation that arrived while the user was elsewhere is already in the cache.
+  useEffect(() => {
+    if (!userId) return;
+    const socket = getSocket();
+    let timer = null;
+    const warm = () => {
+      if (timer) return;
+      timer = setTimeout(() => {
+        timer = null;
+        API.get('/chat/conversations')
+          .then((res) => {
+            if (res.data?.success && Array.isArray(res.data.conversations)) {
+              saveInboxSnapshot(userId, { conversations: res.data.conversations });
+            }
+          })
+          .catch(() => {});
+      }, 400);
+    };
+    const onConnect = () => warm();
+    const onOnline = () => warm();
+    const onVisibility = () => {
+      if (!document.hidden) warm();
+    };
+    socket.on('connect', onConnect);
+    window.addEventListener('online', onOnline);
+    document.addEventListener('visibilitychange', onVisibility);
+    return () => {
+      if (timer) clearTimeout(timer);
+      socket.off('connect', onConnect);
+      window.removeEventListener('online', onOnline);
+      document.removeEventListener('visibilitychange', onVisibility);
+    };
+  }, [userId]);
+
   // Listen for real-time WhatsApp-style message & request notifications
   useEffect(() => {
     if (!userId) return;
     const socket = getSocket();
 
     const handleNewNotification = (payload) => {
+      // Warm the retained chat cache even when the user is not on the chat screen
+      if (userId && payload) {
+        const msg = payload.message;
+        const cid = String(msg?.conversation?._id || msg?.conversation || payload.conversationId || '');
+        if (msg?._id && cid) {
+          applyLiveMessageToCache(userId, { ...msg, conversation: cid });
+        }
+        const inbox = getCachedInbox(userId);
+        const known = Boolean(
+          inbox?.conversations?.some((c) => String(c._id) === String(payload.conversationId || cid)),
+        );
+        if (!known && payload.conversationId) {
+          API.get('/chat/conversations')
+            .then((res) => {
+              if (res.data?.success && Array.isArray(res.data.conversations)) {
+                saveInboxSnapshot(userId, { conversations: res.data.conversations });
+              }
+            })
+            .catch(() => {});
+        }
+      }
       if (!payload || String(payload.senderId || '') === userId) return;
       // WhatsApp-style: start downloading a voice note as soon as it is received, even outside the chat screen
       if (payload?.message?.messageType === 'voice' && payload.message.voice?.url) {

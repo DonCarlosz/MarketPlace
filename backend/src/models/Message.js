@@ -126,6 +126,8 @@ const messageSchema = new mongoose.Schema(
 );
 
 messageSchema.index({ conversation: 1, createdAt: 1 });
+// Unread-count aggregation filters by conversation, sender, and readBy.
+messageSchema.index({ conversation: 1, sender: 1, readBy: 1 });
 
 const Message = mongoose.model('Message', messageSchema);
 export default Message;
