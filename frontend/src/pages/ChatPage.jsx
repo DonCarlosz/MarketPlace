@@ -9,6 +9,7 @@ import { usePermissions } from '../context/PermissionContext';
 import { chatInboxCache, chatMessagesCache } from '../utils/routeCache';
 import { formatPrice } from '../utils/format';
 import { setAudioSessionType, AUDIO_SESSION_RECORD, AUDIO_SESSION_PLAYBACK } from '../utils/audioSession';
+import { prefetchVoiceNote, prefetchVoiceMessages } from '../utils/voiceCache';
 import ConfirmModal from '../components/ConfirmModal';
 import VoiceMessageBubble from '../components/VoiceMessageBubble';
 import ResponsiveSheet from '../components/ResponsiveSheet';
@@ -403,6 +404,10 @@ export default function ChatPage() {
 
     const handleReceiveMessage = (newMsg) => {
       if (!newMsg) return;
+      // WhatsApp-style: download incoming voice notes as soon as they are received
+      if (newMsg.messageType === 'voice' && newMsg.voice?.url) {
+        prefetchVoiceNote(newMsg.voice.url, { priority: 'high' });
+      }
       const msgConvId = String(newMsg.conversation?._id || newMsg.conversation || '');
       const senderId = String(newMsg.sender?._id || newMsg.sender?.id || newMsg.sender || '');
       const isFromMe = Boolean(currentUserIdRef.current && senderId === currentUserIdRef.current);
@@ -465,6 +470,13 @@ export default function ChatPage() {
     // Keep ALL non-active inbox rows live-updating and auto-sorting to top on new incoming messages
     const handleNewNotificationForInbox = (payload) => {
       if (!payload?.conversationId) return;
+      // Pre-download voice notes that arrive while the chat is not open
+      const notifiedMsg = payload.message;
+      if (notifiedMsg?.messageType === 'voice' && notifiedMsg.voice?.url) {
+        prefetchVoiceNote(notifiedMsg.voice.url, { priority: 'high' });
+      } else if (payload.messageType === 'voice' && payload.voice?.url) {
+        prefetchVoiceNote(payload.voice.url, { priority: 'high' });
+      }
       const targetId = String(payload.conversationId);
       const isActive = targetId === String(activeConvIdRef.current || '');
       const senderId = String(payload.senderId || '');
@@ -833,6 +845,8 @@ export default function ChatPage() {
         if (!cancelled && res.data?.success) {
           const freshMsgs = res.data.messages || [];
           setMessages(freshMsgs);
+          // Download recent voice notes in this conversation before the user taps play
+          prefetchVoiceMessages(freshMsgs, { priority: 'high' });
           chatMessagesCache.set(activeConvId, freshMsgs);
 
           // Set "X Unread Messages" divider if opening a thread with unread incoming texts
@@ -1728,6 +1742,9 @@ export default function ChatPage() {
 
         const msgRes = await API.post(`/chat/conversations/${convId}/messages`, msgPayload);
         if (msgRes.data?.success && msgRes.data.message) {
+          // Sender side: download the final server MP3 right away so playback is local and instant
+          const finalVoiceUrl = msgRes.data.message.voice?.url || upRes.data.audio.url;
+          prefetchVoiceNote(finalVoiceUrl, { priority: 'high' });
           const realMsg = msgRes.data.message;
           setMessages((prev) => {
             const hasTemp = prev.some((m) => m._id === tempId || m.clientTempId === tempId);

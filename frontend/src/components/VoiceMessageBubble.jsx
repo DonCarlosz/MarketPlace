@@ -2,6 +2,14 @@ import React, { useState, useRef, useEffect, useMemo } from 'react';
 import { Play, Pause, Mic, Loader2 } from 'lucide-react';
 import { resolveMediaUrl } from '../services/api';
 import { setAudioSessionType, AUDIO_SESSION_PLAYBACK } from '../utils/audioSession';
+import {
+  prefetchVoiceNote,
+  getVoiceNoteObjectUrl,
+  getVoiceNoteState,
+  subscribeVoiceNote,
+  retainVoiceObjectUrl,
+  releaseVoiceObjectUrl,
+} from '../utils/voiceCache';
 import MessageTicks from './chat/MessageTicks';
 import { formatVoiceDuration, normalizeWaveformBars } from './chat/chatUtils';
 
@@ -45,7 +53,98 @@ export default function VoiceMessageBubble({
   playbackRateRef.current = playbackRate;
 
   const rawUrl = voice?.url || '';
-  const src = rawUrl.startsWith('blob:') ? rawUrl : resolveMediaUrl(rawUrl);
+  const isLocalBlob = rawUrl.startsWith('blob:');
+  const remoteSrc = isLocalBlob ? rawUrl : resolveMediaUrl(rawUrl);
+
+  // WhatsApp-style: voice notes are downloaded ahead of time and played from a local blob: URL
+  const [cachedUrl, setCachedUrl] = useState(() => (isLocalBlob ? '' : getVoiceNoteObjectUrl(rawUrl)));
+  const [downloadStatus, setDownloadStatus] = useState(() =>
+    isLocalBlob ? 'ready' : getVoiceNoteState(rawUrl).status
+  );
+  const [waitingToPlay, setWaitingToPlay] = useState(false);
+  const [buffering, setBuffering] = useState(false);
+  const pendingSrcRef = useRef('');
+  const wantsPlayRef = useRef(false);
+  const retainedRef = useRef('');
+
+  const retainLocal = (blobUrl) => {
+    if (retainedRef.current === blobUrl) return;
+    if (retainedRef.current) releaseVoiceObjectUrl(retainedRef.current);
+    retainedRef.current = blobUrl || '';
+    if (blobUrl) retainVoiceObjectUrl(blobUrl);
+  };
+
+  // src actually bound to the <audio> element (never swapped while playing)
+  const [src, setSrc] = useState(() => cachedUrl || remoteSrc);
+  const srcRef = useRef(src);
+  srcRef.current = src;
+
+  // When a deferred local source is waiting and playback stops, swap to the local blob URL
+  const applyPendingSrc = () => {
+    if (pendingSrcRef.current) {
+      const next = pendingSrcRef.current;
+      pendingSrcRef.current = '';
+      setSrc(next);
+    }
+  };
+
+  useEffect(() => {
+    wantsPlayRef.current = false;
+    pendingSrcRef.current = '';
+    setWaitingToPlay(false);
+    if (isLocalBlob || !rawUrl) {
+      setCachedUrl('');
+      setDownloadStatus('ready');
+      setSrc(remoteSrc);
+      return undefined;
+    }
+    const applyReady = (objectUrl) => {
+      if (!objectUrl) return;
+      retainLocal(objectUrl);
+      setCachedUrl(objectUrl);
+      const audio = audioRef.current;
+      const busy = audio && (!audio.paused || wantsPlayRef.current);
+      if (busy && srcRef.current !== objectUrl) {
+        // Already playing (or about to play) the remote URL: switch after playback stops
+        pendingSrcRef.current = objectUrl;
+      } else {
+        pendingSrcRef.current = '';
+        setSrc(objectUrl);
+      }
+    };
+
+    const initial = getVoiceNoteObjectUrl(rawUrl);
+    if (initial) {
+      setDownloadStatus('ready');
+      applyReady(initial);
+    } else {
+      setCachedUrl('');
+      setSrc(remoteSrc);
+      setDownloadStatus(getVoiceNoteState(rawUrl).status);
+    }
+
+    const unsubscribe = subscribeVoiceNote(rawUrl, ({ status, objectUrl }) => {
+      setDownloadStatus(status);
+      if (status === 'ready' && objectUrl) applyReady(objectUrl);
+      if (status === 'error' && wantsPlayRef.current) {
+        wantsPlayRef.current = false;
+        setWaitingToPlay(false);
+        setLoadError(true);
+      }
+    });
+
+    if (!initial) {
+      prefetchVoiceNote(rawUrl, { priority: 'high' }).catch(() => {});
+    }
+
+    return () => {
+      unsubscribe();
+      if (retainedRef.current) {
+        releaseVoiceObjectUrl(retainedRef.current);
+        retainedRef.current = '';
+      }
+    };
+  }, [rawUrl]);
 
   const waveformBars = useMemo(
     () => normalizeWaveformBars(voice?.waveform, `${rawUrl}-${voice?.duration || 0}`, 28),
@@ -98,11 +197,20 @@ export default function VoiceMessageBubble({
     const onEnded = () => {
       if (activeVoiceAudio === audio) activeVoiceAudio = null;
       setPlaying(false);
+      setBuffering(false);
       setCurrentTime(0);
+      applyPendingSrc();
     };
     const onPause = () => {
       if (activeVoiceAudio === audio) activeVoiceAudio = null;
       setPlaying(false);
+      setBuffering(false);
+      applyPendingSrc();
+    };
+    const onWaiting = () => setBuffering(true);
+    const onPlaying = () => {
+      setBuffering(false);
+      setWaitingToPlay(false);
     };
     const onPlay = () => {
       if (activeVoiceAudio && activeVoiceAudio !== audio) {
@@ -127,6 +235,8 @@ export default function VoiceMessageBubble({
     const onError = () => {
       if (activeVoiceAudio === audio) activeVoiceAudio = null;
       setPlaying(false);
+      setBuffering(false);
+      setWaitingToPlay(false);
       setLoadError(true);
     };
 
@@ -136,6 +246,8 @@ export default function VoiceMessageBubble({
     audio.addEventListener('ended', onEnded);
     audio.addEventListener('pause', onPause);
     audio.addEventListener('play', onPlay);
+    audio.addEventListener('playing', onPlaying);
+    audio.addEventListener('waiting', onWaiting);
     audio.addEventListener('error', onError);
 
     return () => {
@@ -149,6 +261,8 @@ export default function VoiceMessageBubble({
       audio.removeEventListener('ended', onEnded);
       audio.removeEventListener('pause', onPause);
       audio.removeEventListener('play', onPlay);
+      audio.removeEventListener('playing', onPlaying);
+      audio.removeEventListener('waiting', onWaiting);
       audio.removeEventListener('error', onError);
     };
   }, [src]);
@@ -160,6 +274,59 @@ export default function VoiceMessageBubble({
 
     if (!audio.paused) {
       audio.pause();
+      return;
+    }
+
+    if (waitingToPlay) {
+      // Second tap while waiting for the download cancels the pending auto-play
+      wantsPlayRef.current = false;
+      setWaitingToPlay(false);
+      return;
+    }
+
+    // Not downloaded yet: download with high priority, then play the local copy as soon as it arrives.
+    if (!isLocalBlob && !cachedUrl && downloadStatus !== 'ready') {
+      wantsPlayRef.current = true;
+      setWaitingToPlay(true);
+      setLoadError(false);
+      setAudioSessionType(AUDIO_SESSION_PLAYBACK);
+      prefetchVoiceNote(rawUrl, { priority: 'high' })
+        .then((objectUrl) => {
+          if (!wantsPlayRef.current) return;
+          wantsPlayRef.current = false;
+          const el = audioRef.current;
+          if (!el || !objectUrl) {
+            setWaitingToPlay(false);
+            return;
+          }
+          retainLocal(objectUrl);
+          if (srcRef.current !== objectUrl) {
+            srcRef.current = objectUrl;
+            pendingSrcRef.current = '';
+            el.src = objectUrl;
+            setSrc(objectUrl);
+          }
+          try {
+            el.muted = false;
+            el.volume = 1;
+            el.playbackRate = playbackRateRef.current;
+          } catch {
+            // Non-blocking
+          }
+          const p = el.play();
+          if (p && typeof p.catch === 'function') {
+            p.catch(() => {
+              setWaitingToPlay(false);
+              setPlaying(false);
+            });
+          }
+        })
+        .catch(() => {
+          // Download failed (flaky connection): show retry, next tap tries the download again
+          wantsPlayRef.current = false;
+          setWaitingToPlay(false);
+          setLoadError(true);
+        });
       return;
     }
 
@@ -254,7 +421,7 @@ export default function VoiceMessageBubble({
       <audio
         ref={audioRef}
         src={src}
-        preload="metadata"
+        preload="auto"
         playsInline
         className="hidden"
       />
@@ -264,14 +431,14 @@ export default function VoiceMessageBubble({
         type="button"
         onClick={togglePlay}
         disabled={isSending && !src}
-        aria-label={playing ? 'Pause voice message' : 'Play voice message'}
+        aria-label={waitingToPlay ? 'Downloading voice message' : playing ? 'Pause voice message' : 'Play voice message'}
         className={`relative w-9 h-9 rounded-full flex items-center justify-center shrink-0 transition cursor-pointer ${
           isMe
             ? 'bg-brand-600 text-white hover:bg-brand-700'
             : 'bg-slate-100 text-slate-700 hover:bg-slate-200 border border-slate-200'
         }`}
       >
-        {isSending ? (
+        {isSending || waitingToPlay || (playing && buffering) ? (
           <Loader2 className="w-4 h-4 animate-spin" />
         ) : playing ? (
           <Pause className="w-4 h-4 fill-current" />

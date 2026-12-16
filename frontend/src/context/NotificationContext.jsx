@@ -2,6 +2,7 @@ import React, { createContext, useContext, useState, useEffect, useCallback, use
 import { useLocation, useNavigate } from 'react-router-dom';
 import API, { resolveMediaUrl } from '../services/api';
 import { getSocket } from '../services/socket';
+import { prefetchVoiceNote } from '../utils/voiceCache';
 import { useAuth } from './AuthContext';
 import { usePermissions } from './PermissionContext';
 import { syncAppBadge, subscribeToWebPush } from '../utils/permissions';
@@ -152,6 +153,10 @@ export const NotificationProvider = ({ children }) => {
 
     const handleNewNotification = (payload) => {
       if (!payload || String(payload.senderId || '') === userId) return;
+      // WhatsApp-style: start downloading a voice note as soon as it is received, even outside the chat screen
+      if (payload?.message?.messageType === 'voice' && payload.message.voice?.url) {
+        prefetchVoiceNote(payload.message.voice.url, { priority: 'high' });
+      }
 
       const isOnMessages = pathnameRef.current.startsWith('/messages');
       const isViewingSameThread =
