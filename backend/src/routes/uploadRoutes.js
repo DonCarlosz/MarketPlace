@@ -5,7 +5,7 @@ import path from 'path';
 import crypto from 'crypto';
 import { protect } from '../middleware/auth.js';
 import { uploadLimiter } from '../middleware/rateLimiter.js';
-import { transcodeVoiceToMp3 } from '../utils/audioTranscode.js';
+import { transcodeVoiceToMp3, detectSilentAudio } from '../utils/audioTranscode.js';
 import { uploadImageAsset, uploadAudioAsset } from '../services/mediaStorageService.js';
 
 const router = express.Router();
@@ -204,6 +204,16 @@ router.post('/audio', protect, uploadLimiter, audioUpload.single('audio'), async
           });
         }
       }
+    }
+
+    // Reject dead-silent recordings (muted or blocked microphone) before storing them
+    const silence = await detectSilentAudio(finalBuffer, finalExt);
+    if (silence.silent) {
+      console.warn(`[Voice Silence Check] Rejected silent voice note (${silence.reason}, max_volume=${silence.maxVolumeDb}).`);
+      return res.status(400).json({
+        success: false,
+        message: 'No sound was detected in this voice note. Please check your microphone and try again.',
+      });
     }
 
     const outputFilename = `voice-${uniqueSuffix}.${finalExt}`;

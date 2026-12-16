@@ -62,3 +62,66 @@ export const transcodeVoiceToMp3 = async (inputBuffer, inputExt = 'webm') => {
     ]);
   }
 };
+
+export const SILENT_VOICE_MAX_VOLUME_DB = -60;
+
+/**
+ * Checks whether an audio buffer is dead silent using ffmpeg volumedetect.
+ * Returns { silent: boolean, maxVolumeDb: number|null, reason: string }.
+ * Fails open (silent: false) when volumedetect cannot run or be parsed on a file
+ * that otherwise decodes, so valid uploads are never blocked by an analysis error.
+ * Positively silent when: empty buffer, no decodable audio stream, or max_volume <= -60 dB / -inf.
+ */
+export const detectSilentAudio = async (buffer, ext = 'mp3') => {
+  if (!buffer || buffer.length === 0) {
+    return { silent: true, maxVolumeDb: null, reason: 'empty' };
+  }
+  const token = `${Date.now()}-${crypto.randomBytes(6).toString('hex')}`;
+  const safeExt = String(ext || 'mp3').replace(/[^a-z0-9]/gi, '').slice(0, 6) || 'mp3';
+  const tempFile = path.join(os.tmpdir(), `obuy-silence-${token}.${safeExt}`);
+  try {
+    await fs.writeFile(tempFile, buffer);
+    let stderr = '';
+    try {
+      const result = await execFileAsync(
+        ffmpegPath || 'ffmpeg',
+        ['-hide_banner', '-nostats', '-i', tempFile, '-map', '0:a:0', '-af', 'volumedetect', '-f', 'null', '-'],
+        { timeout: 10000, maxBuffer: 4 * 1024 * 1024 }
+      );
+      stderr = String(result.stderr || '');
+    } catch (err) {
+      const errText = String(err?.stderr || err?.message || '');
+      const noAudioStream =
+        /does not contain any stream|matches no streams|Output file #0 does not contain any stream|no audio/i.test(errText) ||
+        /Invalid data found when processing input|Failed to find two consecutive MPEG audio frames|Header missing|could not find codec parameters/i.test(errText);
+      if (noAudioStream && !err?.killed) {
+        return { silent: true, maxVolumeDb: null, reason: 'no-audio-stream' };
+      }
+      console.warn('[Voice Silence Check] volumedetect failed, allowing upload:', errText.slice(0, 300));
+      return { silent: false, maxVolumeDb: null, reason: 'check-failed' };
+    }
+
+    const match = /max_volume:\s*(-?inf|-?[0-9.]+)\s*dB/i.exec(stderr);
+    if (!match) {
+      console.warn('[Voice Silence Check] max_volume not found in ffmpeg output, allowing upload.');
+      return { silent: false, maxVolumeDb: null, reason: 'unparsed' };
+    }
+    const raw = match[1].toLowerCase();
+    if (raw.includes('inf')) {
+      return { silent: true, maxVolumeDb: -Infinity, reason: 'max-volume-inf' };
+    }
+    const maxVolumeDb = Number(raw);
+    if (!Number.isFinite(maxVolumeDb)) {
+      return { silent: false, maxVolumeDb: null, reason: 'unparsed' };
+    }
+    if (maxVolumeDb <= SILENT_VOICE_MAX_VOLUME_DB) {
+      return { silent: true, maxVolumeDb, reason: 'below-threshold' };
+    }
+    return { silent: false, maxVolumeDb, reason: 'audible' };
+  } catch (err) {
+    console.warn('[Voice Silence Check] Unexpected error, allowing upload:', err?.message || err);
+    return { silent: false, maxVolumeDb: null, reason: 'check-failed' };
+  } finally {
+    await fs.unlink(tempFile).catch(() => {});
+  }
+};

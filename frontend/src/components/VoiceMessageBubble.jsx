@@ -1,6 +1,7 @@
 import React, { useState, useRef, useEffect, useMemo } from 'react';
 import { Play, Pause, Mic, Loader2 } from 'lucide-react';
 import { resolveMediaUrl } from '../services/api';
+import { setAudioSessionType, AUDIO_SESSION_PLAYBACK } from '../utils/audioSession';
 import MessageTicks from './chat/MessageTicks';
 import { formatVoiceDuration, normalizeWaveformBars } from './chat/chatUtils';
 
@@ -188,6 +189,9 @@ export default function VoiceMessageBubble({
     } catch {
       // Non-blocking
     }
+
+    // iOS Safari: make sure the session is in playback mode (not left in record mode after recording)
+    setAudioSessionType(AUDIO_SESSION_PLAYBACK);
 
     const playPromise = audio.play();
     if (playPromise && typeof playPromise.catch === 'function') {

@@ -8,6 +8,7 @@ import { useNotifications } from '../context/NotificationContext';
 import { usePermissions } from '../context/PermissionContext';
 import { chatInboxCache, chatMessagesCache } from '../utils/routeCache';
 import { formatPrice } from '../utils/format';
+import { setAudioSessionType, AUDIO_SESSION_RECORD, AUDIO_SESSION_PLAYBACK } from '../utils/audioSession';
 import ConfirmModal from '../components/ConfirmModal';
 import VoiceMessageBubble from '../components/VoiceMessageBubble';
 import ResponsiveSheet from '../components/ResponsiveSheet';
@@ -212,6 +213,7 @@ export default function ChatPage() {
   // Voice Recorder Refs (Phase 3: Live Waveform + Pause/Resume + Preview)
   const mediaRecorderRef = useRef(null);
   const audioChunksRef = useRef([]);
+  const micHealthRef = useRef(null);
   const recordingStreamRef = useRef(null);
   const recordingTimerRef = useRef(null);
   const recordingSecondsRef = useRef(0);
@@ -320,6 +322,7 @@ export default function ChatPage() {
       }
       if (recordingStreamRef.current) {
         recordingStreamRef.current.getTracks().forEach((t) => t.stop());
+        setAudioSessionType(AUDIO_SESSION_PLAYBACK);
       }
     };
   }, []);
@@ -1623,9 +1626,16 @@ export default function ChatPage() {
       recordingTimerRef.current = null;
     }
     if (recordingStreamRef.current) {
-      recordingStreamRef.current.getTracks().forEach((t) => t.stop());
+      recordingStreamRef.current.getTracks().forEach((t) => {
+        t.onmute = null;
+        t.onunmute = null;
+        t.onended = null;
+        t.stop();
+      });
       recordingStreamRef.current = null;
     }
+    // Recording finished: return the iOS audio session to playback so voice notes play out loud
+    setAudioSessionType(AUDIO_SESSION_PLAYBACK);
     if (socketRef.current && activeConvIdRef.current) {
       socketRef.current.emit('stop_recording_voice', { conversationId: activeConvIdRef.current });
     }
@@ -1778,8 +1788,34 @@ export default function ChatPage() {
       setRecordedPreview(null);
       setPreviewPlaying(false);
 
+      // Ask iOS Safari to use the record-capable audio session while capturing
+      setAudioSessionType(AUDIO_SESSION_RECORD);
+
       const stream = await navigator.mediaDevices.getUserMedia({ audio: true });
       recordingStreamRef.current = stream;
+
+      // Microphone health tracking (muted hardware mic, unplugged device, recorder crash)
+      const audioTrack = stream.getAudioTracks()[0];
+      if (!audioTrack || audioTrack.readyState !== 'live') {
+        cleanupRecording();
+        showToast('Your microphone is not available. Please check that it is connected and not blocked, then try again.', 'error');
+        return;
+      }
+      const micHealth = { everActive: !audioTrack.muted, endedUnexpectedly: false, recorderError: false };
+      micHealthRef.current = micHealth;
+      audioTrack.onunmute = () => {
+        micHealth.everActive = true;
+      };
+      audioTrack.onmute = () => {
+        // Some browsers briefly report muted before audio starts flowing; only "never active" matters
+      };
+      audioTrack.onended = () => {
+        const rec = mediaRecorderRef.current;
+        if (rec && rec.state !== 'inactive') {
+          micHealth.endedUnexpectedly = true;
+        }
+      };
+
       acquireWakeLock();
 
       allWaveformSamplesRef.current = [];
@@ -1843,17 +1879,50 @@ export default function ChatPage() {
         }
       };
 
+      recorder.onerror = () => {
+        micHealth.recorderError = true;
+        recordingActionRef.current = 'cancel';
+        if (recorder.state !== 'inactive') {
+          try {
+            recorder.stop();
+          } catch {
+            cleanupRecording();
+          }
+        } else {
+          cleanupRecording();
+        }
+        showToast('Recording failed because of a microphone error. Please try again.', 'error');
+      };
+
       recorder.onstop = async () => {
         const action = recordingActionRef.current;
         const chunks = [...audioChunksRef.current];
         const mimeType = (recorder.mimeType || supportedMime || 'audio/webm').split(';')[0];
         const elapsedSec = Math.max(1, recordingSecondsRef.current || 1);
         const capturedSamples = [...allWaveformSamplesRef.current];
+        const health = micHealthRef.current || micHealth;
+        // Read the mute flag before cleanup stops the track
+        const micNeverActive = !health.everActive && audioTrack.muted === true;
         cleanupRecording();
 
-        if (action === 'cancel' || chunks.length === 0) return;
+        if (health.recorderError) return;
+        if (action === 'cancel') return;
+
+        if (health.endedUnexpectedly || micNeverActive) {
+          showToast('Your microphone stopped or was muted during recording. Please check your microphone and try again.', 'error');
+          return;
+        }
+
+        if (chunks.length === 0) {
+          showToast('No audio was captured. Please check your microphone and try again.', 'error');
+          return;
+        }
 
         const blob = new Blob(chunks, { type: mimeType });
+        if (blob.size === 0) {
+          showToast('No audio was captured. Please check your microphone and try again.', 'error');
+          return;
+        }
         if (blob.size < 300) {
           showToast('Voice note was too short.', 'info');
           return;
