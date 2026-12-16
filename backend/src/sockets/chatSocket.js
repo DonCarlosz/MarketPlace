@@ -26,6 +26,32 @@ export const isUserOnline = (userId) => {
 
 export const getOnlineUserIds = () => Array.from(onlineUserSockets.keys());
 
+// Chat partners per user (short TTL cache) so presence is only shared with people
+// who actually have a conversation with that user, never broadcast to everyone.
+const PARTNER_CACHE_TTL_MS = 30 * 1000;
+const partnerCache = new Map();
+
+export const getChatPartnerIds = async (userId) => {
+  const uid = String(userId);
+  const hit = partnerCache.get(uid);
+  if (hit && Date.now() - hit.at < PARTNER_CACHE_TTL_MS) return hit.ids;
+  const convs = await Conversation.find({ participants: uid })
+    .sort({ lastMessageAt: -1 })
+    .limit(500)
+    .select('participants')
+    .lean();
+  const ids = new Set();
+  for (const c of convs) {
+    for (const p of c.participants || []) {
+      const pid = String(p);
+      if (pid !== uid) ids.add(pid);
+    }
+  }
+  partnerCache.set(uid, { ids, at: Date.now() });
+  if (partnerCache.size > 5000) partnerCache.delete(partnerCache.keys().next().value);
+  return ids;
+};
+
 export const setupChatSocket = (io) => {
   // Attach optional JWT authentication to every socket connection
   // Public feed broadcasts (listing_created, etc.) remain available to guests,
@@ -105,6 +131,14 @@ export const setupChatSocket = (io) => {
     }
   };
 
+  const emitPresenceToPartners = (uid, payload) => {
+    getChatPartnerIds(uid)
+      .then((ids) => {
+        for (const pid of ids) io.to(`user_${pid}`).emit('user_presence', payload);
+      })
+      .catch(() => {});
+  };
+
   const registerOnlineSocket = (socket, userId) => {
     if (!userId) return;
     const uid = String(userId);
@@ -118,7 +152,7 @@ export const setupChatSocket = (io) => {
 
     if (wasOffline) {
       const now = new Date();
-      io.emit('user_presence', { userId: uid, isOnline: true, lastSeenAt: now.toISOString() });
+      emitPresenceToPartners(uid, { userId: uid, isOnline: true, lastSeenAt: now.toISOString() });
       User.updateOne({ _id: uid }, { lastSeenAt: now }).catch(() => {});
       markPendingDeliveredForUser(uid);
     }
@@ -134,7 +168,7 @@ export const setupChatSocket = (io) => {
       onlineUserSockets.delete(uid);
       const now = new Date();
       User.updateOne({ _id: uid }, { lastSeenAt: now }).catch(() => {});
-      io.emit('user_presence', { userId: uid, isOnline: false, lastSeenAt: now.toISOString() });
+      emitPresenceToPartners(uid, { userId: uid, isOnline: false, lastSeenAt: now.toISOString() });
     }
   };
 
@@ -176,10 +210,12 @@ export const setupChatSocket = (io) => {
     socket.on('presence_query', async ({ userIds } = {}) => {
       try {
         if (!socket.userId || !Array.isArray(userIds) || userIds.length === 0) return;
+        // Only chat partners may see each other's presence
+        const partners = await getChatPartnerIds(socket.userId);
         const cleanIds = userIds
-          .filter((id) => typeof id === 'string' && /^[a-f0-9]{24}$/i.test(id))
+          .filter((id) => typeof id === 'string' && /^[a-f0-9]{24}$/i.test(id) && partners.has(id))
           .slice(0, 100);
-        if (!cleanIds.length) return;
+        if (!cleanIds.length) return socket.emit('presence_snapshot', {});
 
         const users = await User.find({ _id: { $in: cleanIds } })
           .select('_id lastSeenAt')

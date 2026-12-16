@@ -1,7 +1,9 @@
 import crypto from 'crypto';
+import mongoose from 'mongoose';
 import Listing from '../models/Listing.js';
 import User from '../models/User.js';
-import Review from '../models/Review.js';
+import ListingView from '../models/ListingView.js';
+import { computeSellerReviewStats } from '../services/reviewStatsService.js';
 import Conversation, { buildListingSnapshot } from '../models/Conversation.js';
 import { resolveCityCoordinates, calculateDistanceKm } from '../utils/geo.js';
 import { escapeRegex, isSafeImageUrl } from '../utils/sanitize.js';
@@ -52,6 +54,11 @@ const setHotCache = (store, key, data, ttlMs) => {
     store.delete(oldest);
   }
   store.set(key, { data, expiresAt: Date.now() + ttlMs });
+};
+
+// Favorite toggles only touch one listing's detail entry; the public feed cache stays warm
+export const invalidateListingDetail = (listingId) => {
+  if (listingId) detailHotCache.delete(String(listingId));
 };
 
 export const invalidateListingsCache = (listingId = null) => {
@@ -305,6 +312,19 @@ export const getListings = async (req, res, next) => {
 
 // @desc    Get single listing by ID (includes sellerStats + relatedListings in 1 single round-trip!)
 // @route   GET /api/listings/:id
+// Count a view only the first time a viewer opens a listing within 30 days. The unique
+// (listing, viewerKey) index makes the insert the dedupe check, so concurrent opens never double count.
+export const recordUniqueView = async (listingId, viewerKey) => {
+  try {
+    await ListingView.create({ listing: listingId, viewerKey });
+    await Listing.updateOne({ _id: listingId }, { $inc: { views: 1 } });
+    return true;
+  } catch (err) {
+    if (err?.code !== 11000) console.warn('[ListingView] tracking failed:', err?.message || err);
+    return false;
+  }
+};
+
 export const getListingById = async (req, res, next) => {
   try {
     const listingIdStr = String(req.params.id || '');
@@ -321,10 +341,7 @@ export const getListingById = async (req, res, next) => {
             .digest('hex')
             .slice(0, 16)}`;
 
-      Listing.updateOne(
-        { _id: docId, viewedBy: { $ne: viewerKey } },
-        { $addToSet: { viewedBy: viewerKey }, $inc: { views: 1 } }
-      ).catch(() => {});
+      recordUniqueView(docId, viewerKey);
     };
 
     // Fast path: serve hot cached detail + stats + related listings (<2ms!)
@@ -386,45 +403,29 @@ export const getListingById = async (req, res, next) => {
             })
           : Promise.all([
               Listing.countDocuments({ seller: sellerId, status: { $in: ['sold', 'completed'] } }).catch(() => 0),
-              Review.find({ seller: sellerId })
-                .select('stars ratingType itemAccuracy communication punctuality')
-                .lean()
-                .catch(() => []),
+              computeSellerReviewStats(sellerId).catch(() => null),
               Listing.countDocuments({ seller: sellerId, status: 'active' }).catch(() => 0),
-              Conversation.find({ receiver: sellerId }).select('status initiator').lean().catch(() => []),
-            ]).then(([itemsSoldCount, allReviews, activeListingsCount, receivedChats]) => {
-              const totalReviews = allReviews.length;
-              let positiveCount = 0;
-              let sumStars = 0;
-
-              allReviews.forEach((r) => {
-                let s = Number(r.stars);
-                if (isNaN(s) || s < 1) {
-                  s = r.ratingType === 'negative' ? 1 : r.ratingType === 'neutral' ? 3 : 5;
-                }
-                if (r.ratingType === 'negative' && s > 2) {
-                  s = Math.min(2, Math.round(((r.itemAccuracy || 2) + (r.communication || 2) + (r.punctuality || 2)) / 3));
-                }
-                sumStars += s;
-                if (r.ratingType === 'positive') {
-                  positiveCount++;
-                }
-              });
-
-              const hasReviews = totalReviews > 0;
-              const averageRating = hasReviews ? Number((sumStars / totalReviews).toFixed(1)) : null;
-              const positivePercentage = hasReviews ? Math.round((positiveCount / totalReviews) * 100) : null;
-
               // Reply Rate counts distinct buyers, not chats, so one buyer asking about several
               // items does not pull it down. A buyer counts as replied to if any of their chats
-              // with this seller was accepted.
-              const buyerReplyMap = new Map();
-              receivedChats.forEach((c, idx) => {
-                const buyerKey = c.initiator ? c.initiator.toString() : `unknown_${idx}`;
-                buyerReplyMap.set(buyerKey, Boolean(buyerReplyMap.get(buyerKey)) || c.status === 'accepted');
-              });
-              const totalReceivedChats = buyerReplyMap.size;
-              const acceptedChats = [...buyerReplyMap.values()].filter(Boolean).length;
+              // with this seller was accepted. Computed by aggregation, not by loading every chat.
+              Conversation.aggregate([
+                { $match: { receiver: new mongoose.Types.ObjectId(String(sellerId)) } },
+                {
+                  $group: {
+                    _id: '$initiator',
+                    accepted: { $max: { $cond: [{ $eq: ['$status', 'accepted'] }, 1, 0] } },
+                  },
+                },
+                { $group: { _id: null, buyers: { $sum: 1 }, accepted: { $sum: '$accepted' } } },
+              ]).catch(() => []),
+            ]).then(([itemsSoldCount, reviewStats, activeListingsCount, replyAgg]) => {
+              const totalReviews = reviewStats?.total || 0;
+              const hasReviews = totalReviews > 0;
+              const averageRating = hasReviews ? reviewStats.averageRating : null;
+              const positivePercentage = hasReviews ? reviewStats.positivePercentage : null;
+
+              const totalReceivedChats = replyAgg?.[0]?.buyers || 0;
+              const acceptedChats = replyAgg?.[0]?.accepted || 0;
               let responseBadge = 'New Seller';
               let responseRate = null;
               if (totalReceivedChats > 0) {
@@ -843,43 +844,43 @@ export const updateListingStatus = async (req, res, next) => {
 // @route   POST /api/listings/:id/favorite
 export const toggleFavorite = async (req, res, next) => {
   try {
-    const listingId = req.params.id;
-    const [user, listingExists] = await Promise.all([
-      User.findById(req.user._id),
-      Listing.findById(listingId).select('_id'),
-    ]);
-
-    if (!user) {
-      return res.status(404).json({ success: false, message: 'User not found' });
-    }
+    const listingId = String(req.params.id || '');
+    const userId = req.user._id;
+    const listingExists = await Listing.exists({ _id: listingId });
     if (!listingExists) {
       return res.status(404).json({ success: false, message: 'Listing not found' });
     }
 
-    if (!Array.isArray(user.favorites)) {
-      user.favorites = [];
+    // Optional desired state ({ favorite: true|false }) makes double taps and retries idempotent;
+    // without it the endpoint keeps its classic toggle behaviour.
+    let desired = typeof req.body?.favorite === 'boolean' ? req.body.favorite : null;
+    if (desired === null) {
+      desired = !(await User.exists({ _id: userId, favorites: listingId }));
     }
 
-    const isFav = user.favorites.some((fav) => fav.toString() === listingId);
+    // Atomic conditional update: only one request can ever flip the state
+    const result = desired
+      ? await User.updateOne({ _id: userId, favorites: { $ne: listingId } }, { $addToSet: { favorites: listingId } })
+      : await User.updateOne({ _id: userId, favorites: listingId }, { $pull: { favorites: listingId } });
 
-    if (isFav) {
-      user.favorites = user.favorites.filter((fav) => fav.toString() !== listingId);
-    } else {
-      user.favorites.push(listingId);
+    if (result.modifiedCount === 1) {
+      await Listing.updateOne(
+        desired ? { _id: listingId } : { _id: listingId, favoritesCount: { $gt: 0 } },
+        { $inc: { favoritesCount: desired ? 1 : -1 } }
+      );
+      invalidateListingDetail(listingId);
     }
 
-    await user.save();
-
-    // Always compute the exact real number of users currently watching this listing
-    const updatedFavoritesCount = await User.countDocuments({ favorites: listingId });
-    await Listing.updateOne({ _id: listingId }, { $set: { favoritesCount: updatedFavoritesCount } });
-    invalidateListingsCache(listingId);
+    const [freshUser, freshListing] = await Promise.all([
+      User.findById(userId).select('favorites').lean(),
+      Listing.findById(listingId).select('favoritesCount').lean(),
+    ]);
 
     res.json({
       success: true,
-      isFavorite: !isFav,
-      favorites: user.favorites,
-      favoritesCount: updatedFavoritesCount,
+      isFavorite: desired,
+      favorites: freshUser?.favorites || [],
+      favoritesCount: Math.max(0, freshListing?.favoritesCount || 0),
     });
   } catch (error) {
     next(error);
