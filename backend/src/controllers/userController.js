@@ -1,6 +1,8 @@
 import User from '../models/User.js';
 import Listing from '../models/Listing.js';
 import Review from '../models/Review.js';
+import { computeSellerReviewStats } from '../services/reviewStatsService.js';
+import { resolveReviewEligibility } from '../services/reviewEligibilityService.js';
 
 // @desc    Get public user profile and 12-month reputation scorecard
 // @route   GET /api/users/:id/profile
@@ -16,68 +18,23 @@ export const getUserProfile = async (req, res, next) => {
 
     const isOwnRequest = req.user?._id?.toString() === user._id.toString();
 
-    const now = new Date();
-    const oneMonthAgo = new Date(now.getTime() - 30 * 24 * 60 * 60 * 1000);
-    const sixMonthsAgo = new Date(now.getTime() - 180 * 24 * 60 * 60 * 1000);
-    const twelveMonthsAgo = new Date(now.getTime() - 365 * 24 * 60 * 60 * 1000);
-
-    const [allReviews, activeListingsCount, itemsSoldCount] = await Promise.all([
-      Review.find({ seller: user._id }).sort({ createdAt: -1 }).lean(),
+    const [stats, activeListingsCount, itemsSoldCount] = await Promise.all([
+      computeSellerReviewStats(user._id),
       Listing.countDocuments({ seller: user._id, status: 'active' }),
       Listing.countDocuments({ seller: user._id, status: { $in: ['sold', 'completed'] } }),
     ]);
 
-    const matrix = {
-      oneMonth: { positive: 0, neutral: 0, negative: 0 },
-      sixMonths: { positive: 0, neutral: 0, negative: 0 },
-      twelveMonths: { positive: 0, neutral: 0, negative: 0 },
-    };
-
-    let totalItemAccuracy = 0;
-    let totalCommunication = 0;
-    let totalPunctuality = 0;
-    let totalStars = 0;
-    let positiveCount = 0;
-    let neutralCount = 0;
-    let negativeCount = 0;
-
-    allReviews.forEach((rev) => {
-      const revDate = new Date(rev.createdAt);
-      const type =
-        rev.ratingType || (rev.stars >= 4 ? 'positive' : rev.stars === 3 ? 'neutral' : 'negative');
-
-      if (type === 'positive') positiveCount++;
-      else if (type === 'neutral') neutralCount++;
-      else if (type === 'negative') negativeCount++;
-
-      const acc = Number(rev.itemAccuracy) || 3;
-      const comm = Number(rev.communication) || 3;
-      const punct = Number(rev.punctuality) || 3;
-      let s = Number(rev.stars);
-      if (isNaN(s) || s < 1) s = type === 'negative' ? 1 : type === 'neutral' ? 3 : 5;
-
-      totalItemAccuracy += acc;
-      totalCommunication += comm;
-      totalPunctuality += punct;
-      totalStars += s;
-
-      if (revDate >= oneMonthAgo) matrix.oneMonth[type]++;
-      if (revDate >= sixMonthsAgo) matrix.sixMonths[type]++;
-      if (revDate >= twelveMonthsAgo) matrix.twelveMonths[type]++;
-    });
-
-    const totalReviews = allReviews.length;
+    const matrix = stats.matrix;
+    const totalReviews = stats.total;
     const hasReviews = totalReviews > 0;
+    const positiveCount = stats.positive;
+    const neutralCount = stats.neutral;
+    const negativeCount = stats.negative;
 
     // Unified honest metrics: never show fake 100% or 5.0 when totalReviews === 0
-    const positivePercentage = hasReviews ? Math.round((positiveCount / totalReviews) * 100) : null;
-    const averageRating = hasReviews ? Number((totalStars / totalReviews).toFixed(1)) : null;
-
-    const detailedRatings = {
-      itemAccuracy: hasReviews ? Number((totalItemAccuracy / totalReviews).toFixed(1)) : 0,
-      communication: hasReviews ? Number((totalCommunication / totalReviews).toFixed(1)) : 0,
-      punctuality: hasReviews ? Number((totalPunctuality / totalReviews).toFixed(1)) : 0,
-    };
+    const positivePercentage = hasReviews ? stats.positivePercentage : null;
+    const averageRating = hasReviews ? stats.averageRating : null;
+    const detailedRatings = stats.detailedRatings;
 
     res.json({
       success: true,
@@ -194,10 +151,15 @@ export const submitReview = async (req, res, next) => {
       });
     }
 
-    // Prevent duplicate review flooding by the same buyer on the same seller/listing
-    const duplicateFilter = listingId
-      ? { seller: sellerId, buyer: buyerId, listing: listingId }
-      : { seller: sellerId, buyer: buyerId, listing: null };
+    // Reviews require an active (accepted) chat with this seller about one of their listings
+    const eligibility = await resolveReviewEligibility({ buyerId, sellerId, listingId });
+    if (!eligibility.ok) {
+      return res.status(eligibility.status).json({ success: false, message: eligibility.message });
+    }
+    const reviewListingId = eligibility.listingId;
+
+    // One review per buyer, seller and listing (a repeat submission updates it)
+    const duplicateFilter = { seller: sellerId, buyer: buyerId, listing: reviewListingId };
 
     const existingReview = await Review.findOne(duplicateFilter);
 
@@ -236,7 +198,7 @@ export const submitReview = async (req, res, next) => {
       review = await Review.create({
         seller: sellerId,
         buyer: buyerId,
-        listing: listingId || null,
+        listing: reviewListingId,
         ratingType: validRatingType,
         stars: parsedStars,
         itemAccuracy: parsedAccuracy,
@@ -250,36 +212,17 @@ export const submitReview = async (req, res, next) => {
       .populate('buyer', 'name avatar location')
       .populate('listing', 'title price images');
 
-    // Synchronize cached feedback metrics on User model
-    const allReviews = await Review.find({ seller: sellerId }).lean();
-    let positive = 0;
-    let neutral = 0;
-    let negative = 0;
-    let sumAccuracy = 0;
-    let sumComm = 0;
-    let sumPunct = 0;
-
-    allReviews.forEach((r) => {
-      if (r.ratingType === 'positive') positive++;
-      else if (r.ratingType === 'neutral') neutral++;
-      else if (r.ratingType === 'negative') negative++;
-      sumAccuracy += r.itemAccuracy || 3;
-      sumComm += r.communication || 3;
-      sumPunct += r.punctuality || 3;
-    });
-
-    const total = allReviews.length;
-    const positivePercentage = total > 0 ? Math.round((positive / total) * 100) : 0;
-
+    // Synchronize cached feedback metrics on User model via a single aggregation
+    const stats = await computeSellerReviewStats(sellerId);
     await User.findByIdAndUpdate(sellerId, {
-      'feedbackScore.positive': positive,
-      'feedbackScore.neutral': neutral,
-      'feedbackScore.negative': negative,
-      'feedbackScore.totalReviews': total,
-      'feedbackScore.positivePercentage': positivePercentage,
-      'detailedRatings.itemAccuracy': total > 0 ? Number((sumAccuracy / total).toFixed(1)) : 0,
-      'detailedRatings.communication': total > 0 ? Number((sumComm / total).toFixed(1)) : 0,
-      'detailedRatings.punctuality': total > 0 ? Number((sumPunct / total).toFixed(1)) : 0,
+      'feedbackScore.positive': stats.positive,
+      'feedbackScore.neutral': stats.neutral,
+      'feedbackScore.negative': stats.negative,
+      'feedbackScore.totalReviews': stats.total,
+      'feedbackScore.positivePercentage': stats.positivePercentage,
+      'detailedRatings.itemAccuracy': stats.detailedRatings.itemAccuracy,
+      'detailedRatings.communication': stats.detailedRatings.communication,
+      'detailedRatings.punctuality': stats.detailedRatings.punctuality,
     });
 
     res.status(existingReview ? 200 : 201).json({

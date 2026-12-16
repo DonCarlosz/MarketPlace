@@ -3,12 +3,80 @@ import bcrypt from 'bcryptjs';
 import validator from 'validator';
 import User from '../models/User.js';
 import Otp from '../models/Otp.js';
-import { generateAccessToken, generateRefreshToken, verifyRefreshToken } from '../utils/token.js';
+import { issueSession, rotateRefreshToken, revokeRefreshToken, RefreshError } from '../services/refreshTokenService.js';
+import {
+  evaluateOtpSend,
+  applyOtpSend,
+  evaluateOtpAttempt,
+  applyOtpFailure,
+  evaluateLogin,
+  applyLoginFailure,
+  loadThrottle,
+  saveThrottle,
+  clearThrottle,
+  otpSendKey,
+  otpAttemptKey,
+  loginKey,
+  OTP_RESEND_COOLDOWN_MS,
+} from '../services/authThrottleService.js';
 import { sendOtpEmail } from '../utils/email.js';
 import { isSafeImageUrl } from '../utils/sanitize.js';
 import { deleteMediaAsset } from '../services/mediaStorageService.js';
 
 const MAX_OTP_ATTEMPTS = 5;
+
+const RESEND_COOLDOWN_SECONDS = Math.round(OTP_RESEND_COOLDOWN_MS / 1000);
+
+// Returns null (and responds 429 with retryAfter) when this email may not receive another code yet
+const guardOtpSend = async (purpose, email, res) => {
+  const state = await loadThrottle(otpSendKey(purpose, email));
+  const verdict = evaluateOtpSend(state);
+  if (!verdict.allowed) {
+    res.set('Retry-After', String(verdict.retryAfter));
+    res.status(429).json({
+      success: false,
+      retryAfter: verdict.retryAfter,
+      message:
+        verdict.reason === 'cooldown'
+          ? `Please wait ${verdict.retryAfter} seconds before requesting another code.`
+          : 'Daily verification code limit reached for this email. Please try again later.',
+    });
+    return null;
+  }
+  return state;
+};
+
+const recordOtpSend = (purpose, email, state) =>
+  saveThrottle(otpSendKey(purpose, email), applyOtpSend(state));
+
+// Per-email wrong-code budget that survives resends (a fresh code does not reset it)
+const guardOtpAttempt = async (purpose, email, res) => {
+  const state = await loadThrottle(otpAttemptKey(purpose, email));
+  const verdict = evaluateOtpAttempt(state);
+  if (!verdict.allowed) {
+    res.set('Retry-After', String(verdict.retryAfter));
+    res.status(429).json({
+      success: false,
+      retryAfter: verdict.retryAfter,
+      message: `Too many incorrect codes for this email. Try again in ${Math.ceil(verdict.retryAfter / 60)} minutes.`,
+    });
+    return null;
+  }
+  return state;
+};
+
+const sessionUserPayload = (user) => ({
+  _id: user._id.toString(),
+  id: user._id.toString(),
+  name: user.name,
+  email: user.email,
+  location: user.location,
+  avatar: user.avatar,
+  coverImage: user.coverImage || '',
+  role: user.role,
+  isVerified: user.isVerified,
+  favorites: user.favorites || [],
+});
 
 const generateSecureOtp = () => crypto.randomInt(100000, 1000000).toString();
 
@@ -63,6 +131,9 @@ export const sendSignupOtp = async (req, res, next) => {
       });
     }
 
+    const sendState = await guardOtpSend('signup', cleanEmail, res);
+    if (!sendState) return;
+
     // Generate cryptographically secure 6-digit numeric OTP
     const otp = generateSecureOtp();
 
@@ -100,9 +171,11 @@ export const sendSignupOtp = async (req, res, next) => {
       otp,
       purpose: 'signup',
     });
+    await recordOtpSend('signup', cleanEmail, sendState);
 
     res.json({
       success: true,
+      retryAfter: RESEND_COOLDOWN_SECONDS,
       message: `A 6-digit verification code has been sent to ${cleanEmail}. Please enter it to complete registration.`,
     });
   } catch (error) {
@@ -126,6 +199,9 @@ export const verifySignupOtp = async (req, res, next) => {
     const cleanEmail = email.toLowerCase().trim();
     const cleanOtp = otp.toString().trim();
 
+    const attemptState = await guardOtpAttempt('signup', cleanEmail, res);
+    if (!attemptState) return;
+
     const otpRecord = await Otp.findOne({ email: cleanEmail, purpose: 'signup' }).sort({
       createdAt: -1,
     });
@@ -146,6 +222,7 @@ export const verifySignupOtp = async (req, res, next) => {
     }
 
     if (!safeOtpCompare(otpRecord.otp, cleanOtp)) {
+      await saveThrottle(otpAttemptKey(otpRecord.purpose, cleanEmail), applyOtpFailure(attemptState));
       otpRecord.attempts = (otpRecord.attempts || 0) + 1;
       await otpRecord.save();
       const remaining = Math.max(0, MAX_OTP_ATTEMPTS - otpRecord.attempts);
@@ -191,30 +268,16 @@ export const verifySignupOtp = async (req, res, next) => {
     }
 
     await Otp.deleteMany({ email: cleanEmail, purpose: 'signup' });
+    await clearThrottle(otpAttemptKey('signup', cleanEmail));
 
-    const accessToken = generateAccessToken(user._id);
-    const refreshToken = generateRefreshToken(user._id);
-
-    user.refreshTokens.push({ token: refreshToken });
-    await user.save();
+    const { accessToken, refreshToken } = await issueSession(user);
 
     res.status(201).json({
       success: true,
       message: 'Email verified and account created successfully!',
       accessToken,
       refreshToken,
-      user: {
-        _id: user._id.toString(),
-        id: user._id.toString(),
-        name: user.name,
-        email: user.email,
-        location: user.location,
-        avatar: user.avatar,
-        coverImage: user.coverImage || '',
-        role: user.role,
-        isVerified: user.isVerified,
-        favorites: user.favorites || [],
-      },
+      user: sessionUserPayload(user),
     });
   } catch (error) {
     next(error);
@@ -242,12 +305,18 @@ export const sendForgotPasswordOtp = async (req, res, next) => {
       });
     }
 
+    // Cooldown applies whether or not the account exists so responses never reveal it
+    const sendState = await guardOtpSend('forgot_password', cleanEmail, res);
+    if (!sendState) return;
+
     const user = await User.findOne({ email: cleanEmail });
 
     // Prevent account enumeration: respond consistently even if account does not exist
     if (!user) {
+      await recordOtpSend('forgot_password', cleanEmail, sendState);
       return res.json({
         success: true,
+        retryAfter: RESEND_COOLDOWN_SECONDS,
         message: `If an account exists for ${cleanEmail}, a 6-digit password reset code has been sent.`,
       });
     }
@@ -269,9 +338,11 @@ export const sendForgotPasswordOtp = async (req, res, next) => {
       otp,
       purpose: 'forgot_password',
     });
+    await recordOtpSend('forgot_password', cleanEmail, sendState);
 
     res.json({
       success: true,
+      retryAfter: RESEND_COOLDOWN_SECONDS,
       message: `If an account exists for ${cleanEmail}, a 6-digit password reset code has been sent.`,
     });
   } catch (error) {
@@ -302,6 +373,9 @@ export const resetPasswordWithOtp = async (req, res, next) => {
     const cleanEmail = email.toLowerCase().trim();
     const cleanOtp = otp.toString().trim();
 
+    const attemptState = await guardOtpAttempt('forgot_password', cleanEmail, res);
+    if (!attemptState) return;
+
     const otpRecord = await Otp.findOne({
       email: cleanEmail,
       purpose: 'forgot_password',
@@ -323,6 +397,7 @@ export const resetPasswordWithOtp = async (req, res, next) => {
     }
 
     if (!safeOtpCompare(otpRecord.otp, cleanOtp)) {
+      await saveThrottle(otpAttemptKey(otpRecord.purpose, cleanEmail), applyOtpFailure(attemptState));
       otpRecord.attempts = (otpRecord.attempts || 0) + 1;
       await otpRecord.save();
       const remaining = Math.max(0, MAX_OTP_ATTEMPTS - otpRecord.attempts);
@@ -348,9 +423,11 @@ export const resetPasswordWithOtp = async (req, res, next) => {
     user.failedLoginAttempts = 0;
     user.lockUntil = null;
     user.refreshTokens = [];
+    user.tokenVersion = (Number(user.tokenVersion) || 0) + 1;
     await user.save();
 
     await Otp.deleteMany({ email: cleanEmail, purpose: 'forgot_password' });
+    await clearThrottle(otpAttemptKey('forgot_password', cleanEmail));
 
     res.json({
       success: true,
@@ -377,6 +454,9 @@ export const resendOtp = async (req, res, next) => {
     const validPurpose = purpose === 'forgot_password' ? 'forgot_password' : 'signup';
     const cleanEmail = email.toLowerCase().trim();
 
+    const sendState = await guardOtpSend(validPurpose, cleanEmail, res);
+    if (!sendState) return;
+
     const existingOtp = await Otp.findOne({ email: cleanEmail, purpose: validPurpose }).sort({
       createdAt: -1,
     });
@@ -402,9 +482,11 @@ export const resendOtp = async (req, res, next) => {
       otp: newOtp,
       purpose: validPurpose,
     });
+    await recordOtpSend(validPurpose, cleanEmail, sendState);
 
     res.json({
       success: true,
+      retryAfter: RESEND_COOLDOWN_SECONDS,
       message: `A new 6-digit verification code has been sent to ${cleanEmail}.`,
     });
   } catch (error) {
@@ -435,69 +517,44 @@ export const login = async (req, res, next) => {
     }
 
     const cleanEmail = email.toLowerCase().trim();
+
+    // Failed-login backoff is scoped to email + IP so an attacker elsewhere can never lock
+    // the real owner out of their account (no global account lockout).
+    const throttleKey = loginKey(cleanEmail, req.ip);
+    const throttleState = await loadThrottle(throttleKey);
+    const gate = evaluateLogin(throttleState);
+    if (!gate.allowed) {
+      res.set('Retry-After', String(gate.retryAfter));
+      return res.status(429).json({
+        success: false,
+        retryAfter: gate.retryAfter,
+        message: `Too many failed attempts. Try again in ${Math.ceil(gate.retryAfter / 60)} minute${gate.retryAfter > 60 ? 's' : ''}.`,
+      });
+    }
+
     const user = await User.findOne({ email: cleanEmail }).select('+password');
+    const isMatch = user ? await user.comparePassword(password) : false;
 
-    if (!user) {
+    if (!user || !isMatch) {
+      await saveThrottle(throttleKey, applyLoginFailure(throttleState));
       return res.status(401).json({
         success: false,
         message: 'Invalid email or password',
       });
     }
 
-    // Check account lockout
-    if (user.isLocked()) {
-      const minutesRemaining = Math.ceil((user.lockUntil - Date.now()) / (60 * 1000));
-      return res.status(423).json({
-        success: false,
-        message: `Account is temporarily locked due to excessive failed attempts. Try again in ${minutesRemaining} minutes.`,
-      });
-    }
-
-    const isMatch = await user.comparePassword(password);
-
-    if (!isMatch) {
-      await user.handleFailedLogin();
-      if (user.isLocked()) {
-        return res.status(423).json({
-          success: false,
-          message: 'Account temporarily locked for 15 minutes due to multiple failed login attempts.',
-        });
-      }
-      return res.status(401).json({
-        success: false,
-        message: 'Invalid email or password',
-      });
-    }
-
+    await clearThrottle(throttleKey);
+    // Clear any legacy account-wide lock fields from the old lockout scheme
     await user.resetFailedLogin();
 
-    const accessToken = generateAccessToken(user._id);
-    const refreshToken = generateRefreshToken(user._id);
-
-    // Keep up to 5 concurrent sessions
-    if (user.refreshTokens.length >= 5) {
-      user.refreshTokens.shift();
-    }
-    user.refreshTokens.push({ token: refreshToken });
-    await user.save();
+    const { accessToken, refreshToken } = await issueSession(user);
 
     res.json({
       success: true,
       message: 'Logged in successfully',
       accessToken,
       refreshToken,
-      user: {
-        _id: user._id.toString(),
-        id: user._id.toString(),
-        name: user.name,
-        email: user.email,
-        location: user.location,
-        avatar: user.avatar,
-        coverImage: user.coverImage || '',
-        role: user.role,
-        isVerified: user.isVerified,
-        favorites: user.favorites || [],
-      },
+      user: sessionUserPayload(user),
     });
   } catch (error) {
     next(error);
@@ -508,7 +565,7 @@ export const login = async (req, res, next) => {
 // @route   POST /api/auth/refresh
 export const refreshToken = async (req, res, next) => {
   try {
-    const { token } = req.body;
+    const { token } = req.body || {};
 
     if (typeof token !== 'string' || !token) {
       return res.status(401).json({
@@ -517,39 +574,20 @@ export const refreshToken = async (req, res, next) => {
       });
     }
 
-    let decoded;
-    try {
-      decoded = verifyRefreshToken(token);
-    } catch {
-      return res.status(403).json({
-        success: false,
-        message: 'Invalid or expired refresh token. Please log in again.',
-      });
-    }
-
-    const user = await User.findById(decoded.id);
-    if (!user) {
-      return res.status(404).json({
-        success: false,
-        message: 'User no longer exists',
-      });
-    }
-
-    const tokenExists = user.refreshTokens.some((t) => t.token === token);
-    if (!tokenExists) {
-      return res.status(403).json({
-        success: false,
-        message: 'Refresh token has been revoked. Please log in again.',
-      });
-    }
-
-    const newAccessToken = generateAccessToken(user._id);
+    // Rotates the refresh token (sliding 30-day window). Legacy plaintext entries are
+    // migrated to their SHA-256 hash here, so signed-in users are never logged out.
+    // Only clients that announce rotate: true receive a rotated token; older bundles keep theirs.
+    const session = await rotateRefreshToken(token, Date.now(), { rotate: req.body?.rotate === true });
 
     res.json({
       success: true,
-      accessToken: newAccessToken,
+      accessToken: session.accessToken,
+      ...(session.refreshToken ? { refreshToken: session.refreshToken } : {}),
     });
   } catch (error) {
+    if (error instanceof RefreshError) {
+      return res.status(error.status).json({ success: false, message: error.message });
+    }
     next(error);
   }
 };
@@ -561,9 +599,7 @@ export const logout = async (req, res, next) => {
     const { token } = req.body;
 
     if (typeof token === 'string' && token && req.user) {
-      await User.findByIdAndUpdate(req.user._id, {
-        $pull: { refreshTokens: { token } },
-      });
+      await revokeRefreshToken(req.user._id, token);
     }
 
     res.json({
@@ -652,10 +688,10 @@ export const updateProfile = async (req, res, next) => {
 
     // Orphan cleanup: delete old avatar/cover from Cloudinary or MongoDB Media when replaced or cleared
     if (avatar !== undefined && previousAvatar && previousAvatar !== updateFields.avatar) {
-      deleteMediaAsset(previousAvatar).catch(() => {});
+      deleteMediaAsset(previousAvatar, { ownerId: req.user._id }).catch(() => {});
     }
     if (coverImage !== undefined && previousCover && previousCover !== updateFields.coverImage) {
-      deleteMediaAsset(previousCover).catch(() => {});
+      deleteMediaAsset(previousCover, { ownerId: req.user._id }).catch(() => {});
     }
 
     res.json({

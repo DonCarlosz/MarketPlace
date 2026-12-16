@@ -1,5 +1,6 @@
 import { v2 as cloudinary } from 'cloudinary';
 import Media from '../models/Media.js';
+import MediaAsset from '../models/MediaAsset.js';
 import { evictCachedMedia } from '../routes/mediaRoutes.js';
 
 let configuredSignature = null;
@@ -24,6 +25,19 @@ function ensureCloudinaryConfigured() {
     configuredSignature = sig;
   }
   return true;
+}
+
+async function recordOwnership({ url, provider, publicId, resourceType = 'image', purpose, uploadedBy }) {
+  if (!url || !publicId) return;
+  try {
+    await MediaAsset.updateOne(
+      { url },
+      { $setOnInsert: { url, provider, publicId, resourceType, purpose, uploadedBy: uploadedBy || null } },
+      { upsert: true }
+    );
+  } catch (err) {
+    console.warn('[MediaOwnership] Failed to record owner:', err?.message || err);
+  }
 }
 
 function uploadBufferToCloudinary(buffer, options) {
@@ -62,6 +76,14 @@ export async function uploadImageAsset({
       });
 
       if (result?.secure_url) {
+        await recordOwnership({
+          url: result.secure_url,
+          provider: 'cloudinary',
+          publicId: result.public_id,
+          resourceType: 'image',
+          purpose: safePurpose,
+          uploadedBy,
+        });
         return {
           url: result.secure_url,
           provider: 'cloudinary',
@@ -82,6 +104,13 @@ export async function uploadImageAsset({
     size: buffer.length,
     width,
     height,
+    purpose: safePurpose,
+    uploadedBy,
+  });
+  await recordOwnership({
+    url: `/api/media/${filename}`,
+    provider: 'mongodb',
+    publicId: filename,
     purpose: safePurpose,
     uploadedBy,
   });
@@ -117,6 +146,14 @@ export async function uploadAudioAsset({
       });
 
       if (result?.secure_url) {
+        await recordOwnership({
+          url: result.secure_url,
+          provider: 'cloudinary',
+          publicId: result.public_id,
+          resourceType: 'video',
+          purpose: 'audio',
+          uploadedBy,
+        });
         return {
           url: result.secure_url,
           provider: 'cloudinary',
@@ -139,6 +176,14 @@ export async function uploadAudioAsset({
     purpose: 'audio',
     uploadedBy,
   });
+  await recordOwnership({
+    url: `/api/media/${filename}`,
+    provider: 'mongodb',
+    publicId: filename,
+    resourceType: 'video',
+    purpose: 'audio',
+    uploadedBy,
+  });
 
   return {
     url: `/api/media/${filename}`,
@@ -155,45 +200,69 @@ function parseCloudinaryUrl(url) {
   try {
     const parsed = new URL(url);
     // Pattern: /<cloud_name>/<resource_type>/upload/(v<digits>/)?<public_id>.<ext>
+    if (parsed.hostname !== 'res.cloudinary.com') return null;
     const match = parsed.pathname.match(
-      /^\/[^/]+\/(image|video|raw)\/upload\/(?:v\d+\/)?(.+)\.[^./]+$/i
+      /^\/([^/]+)\/(image|video|raw)\/upload\/(?:v\d+\/)?(.+)\.[^./]+$/i
     );
     if (!match) return null;
     return {
-      resourceType: match[1].toLowerCase(),
-      publicId: decodeURIComponent(match[2]),
+      cloudName: match[1].toLowerCase(),
+      resourceType: match[2].toLowerCase(),
+      publicId: decodeURIComponent(match[3]),
     };
   } catch {
     return null;
   }
 }
 
+const sameId = (a, b) => Boolean(a && b && a.toString() === b.toString());
+
 /**
- * Delete a single media asset from either Cloudinary or legacy MongoDB Media collection.
- * Safe no-op for external stock/Unsplash URLs; never throws.
+ * Delete a single media asset from Cloudinary or the MongoDB Media collection, but ONLY when:
+ *  (a) it lives in oBuy's own storage (Cloudinary "obuy/" folder on our cloud, or /api/media/), and
+ *  (b) its recorded uploader matches ownerId.
+ * Legacy assets with no recorded owner, external URLs and OAuth avatars are always left untouched.
+ * Never throws.
  */
-export async function deleteMediaAsset(url) {
+export async function deleteMediaAsset(url, { ownerId } = {}) {
   if (typeof url !== 'string' || !url.trim()) return false;
+  if (!ownerId) return false;
   const trimmed = url.trim();
 
   try {
-    // 1. Legacy MongoDB Media document
+    // 1. MongoDB Media document served from /api/media/<filename>
     const localMatch = trimmed.match(/\/api\/media\/([a-zA-Z0-9._-]+)$/);
     if (localMatch) {
-      evictCachedMedia(localMatch[1]);
-      const res = await Media.deleteOne({ filename: localMatch[1] });
-      return res.deletedCount > 0;
+      const filename = localMatch[1];
+      const res = await Media.deleteOne({ filename, uploadedBy: ownerId });
+      if (res.deletedCount > 0) {
+        evictCachedMedia(filename);
+        await MediaAsset.deleteOne({ provider: 'mongodb', publicId: filename }).catch(() => {});
+        return true;
+      }
+      return false;
     }
 
-    // 2. Cloudinary hosted asset
+    // 2. Cloudinary hosted asset inside our own cloud and obuy/ folder
     const cloudAsset = parseCloudinaryUrl(trimmed);
-    if (cloudAsset && ensureCloudinaryConfigured()) {
-      const res = await cloudinary.uploader.destroy(cloudAsset.publicId, {
-        resource_type: cloudAsset.resourceType,
-        invalidate: true,
-      });
-      return res?.result === 'ok' || res?.result === 'not found';
-    }
+    if (!cloudAsset || !ensureCloudinaryConfigured()) return false;
+    const cloudName = (process.env.CLOUDINARY_CLOUD_NAME || '').trim().toLowerCase();
+    if (cloudAsset.cloudName !== cloudName) return false;
+    if (!cloudAsset.publicId.startsWith('obuy/')) return false;
+
+    const record = await MediaAsset.findOne({
+      provider: 'cloudinary',
+      publicId: cloudAsset.publicId,
+    }).lean();
+    if (!record || !sameId(record.uploadedBy, ownerId)) return false;
+
+    const res = await cloudinary.uploader.destroy(cloudAsset.publicId, {
+      resource_type: cloudAsset.resourceType,
+      invalidate: true,
+    });
+    const ok = res?.result === 'ok' || res?.result === 'not found';
+    if (ok) await MediaAsset.deleteOne({ _id: record._id }).catch(() => {});
+    return ok;
   } catch (err) {
     console.warn(`[MediaCleanup] Failed to remove orphan asset "${trimmed}":`, err?.message || err);
   }
@@ -201,11 +270,13 @@ export async function deleteMediaAsset(url) {
 }
 
 /**
- * Delete an array of media URLs in parallel (non-blocking orphan cleanup).
+ * Delete an array of media URLs owned by ownerId in parallel (non-blocking orphan cleanup).
  */
-export async function deleteMediaAssets(urls = []) {
-  if (!Array.isArray(urls) || urls.length === 0) return;
+export async function deleteMediaAssets(urls = [], { ownerId } = {}) {
+  if (!Array.isArray(urls) || urls.length === 0 || !ownerId) return;
   const uniqueUrls = [...new Set(urls.filter((u) => typeof u === 'string' && u.trim()))];
   if (uniqueUrls.length === 0) return;
-  await Promise.allSettled(uniqueUrls.map((u) => deleteMediaAsset(u)));
+  await Promise.allSettled(uniqueUrls.map((u) => deleteMediaAsset(u, { ownerId })));
 }
+
+export const __test__ = { parseCloudinaryUrl };

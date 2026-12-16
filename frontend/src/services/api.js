@@ -87,8 +87,66 @@ API.interceptors.request.use(
   (error) => Promise.reject(error)
 );
 
-// Single-flight refresh promise to prevent parallel 401 refresh storms
+// ---------- Session refresh (single-flight) ----------
+// Only an explicit 401/403/404 from /auth/refresh means the session is really gone.
+// Network errors, timeouts, 429 and 5xx (offline, Render cold start) keep the session intact.
+export const isAuthRejection = (status) => status === 401 || status === 403 || status === 404;
+
+const clearStoredSession = () => {
+  localStorage.removeItem('accessToken');
+  localStorage.removeItem('refreshToken');
+  localStorage.removeItem('user');
+  syncSocketAuth(null);
+  try {
+    window.dispatchEvent(new CustomEvent('obuy:session-expired'));
+  } catch {
+    /* ignore */
+  }
+};
+
 let refreshPromise = null;
+
+const runRefresh = async (attempt = 0) => {
+  const usedToken = localStorage.getItem('refreshToken');
+  if (!usedToken) {
+    const err = new Error('No refresh token');
+    err.authInvalid = true;
+    throw err;
+  }
+  try {
+    const res = await axios.post(`${API_BASE_URL}/auth/refresh`, { token: usedToken, rotate: true }, { timeout: 35000 });
+    if (!res.data?.accessToken) throw new Error('Malformed refresh response');
+    localStorage.setItem('accessToken', res.data.accessToken);
+    // Refresh tokens rotate on every refresh: always keep the newest one
+    if (res.data.refreshToken) localStorage.setItem('refreshToken', res.data.refreshToken);
+    syncSocketAuth(res.data.accessToken);
+    return res.data.accessToken;
+  } catch (error) {
+    const status = error.response?.status;
+    if (isAuthRejection(status)) {
+      // Another tab may have rotated the token while this request was in flight: retry once with it
+      const latest = localStorage.getItem('refreshToken');
+      if (attempt === 0 && latest && latest !== usedToken) return runRefresh(1);
+      const err = new Error('Session expired');
+      err.authInvalid = true;
+      err.status = status;
+      throw err;
+    }
+    const err = new Error('Session refresh temporarily unavailable');
+    err.authInvalid = false;
+    err.status = status;
+    throw err;
+  }
+};
+
+export const refreshSession = () => {
+  if (!refreshPromise) {
+    refreshPromise = runRefresh().finally(() => {
+      refreshPromise = null;
+    });
+  }
+  return refreshPromise;
+};
 
 API.interceptors.response.use(
   (response) => response,
@@ -118,34 +176,19 @@ API.interceptors.response.use(
 
     if (status === 401 && originalRequest && !originalRequest._retry && !isAuthEndpoint) {
       originalRequest._retry = true;
-      const refreshToken = localStorage.getItem('refreshToken');
-
-      if (refreshToken) {
+      if (localStorage.getItem('refreshToken')) {
         try {
-          if (!refreshPromise) {
-            refreshPromise = axios
-              .post(`${API_BASE_URL}/auth/refresh`, { token: refreshToken })
-              .finally(() => {
-                refreshPromise = null;
-              });
+          const newAccessToken = await refreshSession();
+          originalRequest.headers.Authorization = `Bearer ${newAccessToken}`;
+          return API(originalRequest);
+        } catch (refreshError) {
+          if (refreshError?.authInvalid) {
+            clearStoredSession();
+            if (window.location.pathname !== '/' && window.location.pathname !== '/login') {
+              window.location.href = '/login';
+            }
           }
-
-          const res = await refreshPromise;
-
-          if (res.data?.accessToken) {
-            localStorage.setItem('accessToken', res.data.accessToken);
-            syncSocketAuth(res.data.accessToken);
-            originalRequest.headers.Authorization = `Bearer ${res.data.accessToken}`;
-            return API(originalRequest);
-          }
-        } catch {
-          localStorage.removeItem('accessToken');
-          localStorage.removeItem('refreshToken');
-          localStorage.removeItem('user');
-          syncSocketAuth(null);
-          if (window.location.pathname !== '/' && window.location.pathname !== '/login') {
-            window.location.href = '/login';
-          }
+          // Transient failure: keep tokens and cached user, the next request retries quietly
         }
       }
     }

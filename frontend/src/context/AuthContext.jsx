@@ -1,5 +1,5 @@
 import React, { createContext, useContext, useState, useEffect, useCallback, useMemo } from 'react';
-import API from '../services/api';
+import API, { isAuthRejection } from '../services/api';
 import { syncSocketAuth } from '../services/socket';
 import { clearUserRouteCaches } from '../utils/routeCache';
 import { clearChatCache } from '../utils/chatCache';
@@ -35,30 +35,75 @@ export const AuthProvider = ({ children }) => {
     setIsAuthModalOpen(false);
   }, []);
 
+  // The api interceptor fires this when the server explicitly rejects the refresh token
   useEffect(() => {
+    const onSessionExpired = () => {
+      clearUserRouteCaches();
+      clearChatCache();
+      setUser(null);
+    };
+    window.addEventListener('obuy:session-expired', onSessionExpired);
+    return () => window.removeEventListener('obuy:session-expired', onSessionExpired);
+  }, []);
+
+  useEffect(() => {
+    let cancelled = false;
+    let retryTimer = null;
+
+    const clearSession = () => {
+      setUser(null);
+      localStorage.removeItem('user');
+      localStorage.removeItem('accessToken');
+      localStorage.removeItem('refreshToken');
+      syncSocketAuth(null);
+    };
+
     const checkAuth = async () => {
       const token = localStorage.getItem('accessToken');
-      if (token) {
-        syncSocketAuth(token);
-        try {
-          const res = await API.get('/auth/me');
-          if (res.data?.success) {
-            const normalized = normalizeUser(res.data.user);
-            setUser(normalized);
-            localStorage.setItem('user', JSON.stringify(normalized));
-          }
-        } catch {
-          setUser(null);
-          localStorage.removeItem('user');
-          localStorage.removeItem('accessToken');
-          localStorage.removeItem('refreshToken');
-          syncSocketAuth(null);
-        }
+      if (!token) {
+        if (!cancelled) setLoading(false);
+        return;
       }
-      setLoading(false);
+      syncSocketAuth(token);
+      // A cached user paints the app immediately; /auth/me only confirms it in the background
+      if (localStorage.getItem('user') && !cancelled) setLoading(false);
+      try {
+        const res = await API.get('/auth/me');
+        if (!cancelled && res.data?.success) {
+          const normalized = normalizeUser(res.data.user);
+          setUser(normalized);
+          localStorage.setItem('user', JSON.stringify(normalized));
+        }
+      } catch (err) {
+        const status = err?.response?.status;
+        // Log out ONLY when the server explicitly rejects the session. A 401 here means the
+        // interceptor already tried to refresh; if it hit a transient error the refresh token
+        // is still stored, so we keep the session and retry quietly later.
+        const sessionGone =
+          isAuthRejection(status) && (status === 403 || !localStorage.getItem('refreshToken'));
+        if (sessionGone) {
+          if (!cancelled) clearSession();
+        } else if (!cancelled) {
+          // Offline, timeout, 429 or 5xx (e.g. Render cold start): keep cached user & tokens
+          const retry = () => {
+            if (!cancelled && localStorage.getItem('accessToken')) checkAuth();
+          };
+          if (typeof navigator !== 'undefined' && navigator.onLine === false) {
+            window.addEventListener('online', retry, { once: true });
+          } else {
+            retryTimer = setTimeout(retry, 15000);
+          }
+        }
+      } finally {
+        if (!cancelled) setLoading(false);
+      }
     };
 
     checkAuth();
+    return () => {
+      cancelled = true;
+      if (retryTimer) clearTimeout(retryTimer);
+    };
   }, []);
 
   const login = useCallback(async (email, password) => {

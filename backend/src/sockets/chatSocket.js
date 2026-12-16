@@ -1,7 +1,19 @@
 import Conversation from '../models/Conversation.js';
 import Message from '../models/Message.js';
 import User from '../models/User.js';
-import { verifyAccessToken } from '../utils/token.js';
+import { verifyAccessToken, isTokenVersionStale } from '../utils/token.js';
+
+// Verify an access token and its tokenVersion (revoked by password reset). Throws on failure.
+const resolveTokenUserId = async (token) => {
+  const decoded = verifyAccessToken(token);
+  const userId = decoded.id?.toString();
+  if (!userId) throw new Error('unauthorized');
+  if (typeof decoded.tv === 'number') {
+    const user = await User.findById(userId).select('tokenVersion').lean();
+    if (!user || isTokenVersionStale(decoded, user)) throw new Error('unauthorized');
+  }
+  return userId;
+};
 
 // Active sockets per userId so multi-tab sessions track online/lastSeen accurately
 const onlineUserSockets = new Map();
@@ -18,7 +30,7 @@ export const setupChatSocket = (io) => {
   // Attach optional JWT authentication to every socket connection
   // Public feed broadcasts (listing_created, etc.) remain available to guests,
   // while private chat and personal notification rooms enforce verified JWT auth.
-  io.use((socket, next) => {
+  io.use(async (socket, next) => {
     const token =
       socket.handshake.auth?.token ||
       (socket.handshake.headers?.authorization?.startsWith('Bearer ')
@@ -27,8 +39,7 @@ export const setupChatSocket = (io) => {
 
     if (token) {
       try {
-        const decoded = verifyAccessToken(token);
-        socket.userId = decoded.id?.toString() || null;
+        socket.userId = await resolveTokenUserId(token);
       } catch {
         socket.userId = null;
       }
@@ -123,6 +134,10 @@ export const setupChatSocket = (io) => {
     const prevId = socket.userId;
     if (prevId && prevId !== nextUserId) {
       socket.leave(`user_${prevId}`);
+      // Shared device switching accounts: never keep the previous user's private chat rooms
+      for (const room of [...socket.rooms]) {
+        if (room.startsWith('conv_')) socket.leave(room);
+      }
       unregisterOnlineSocket(socket, prevId);
     }
     socket.userId = nextUserId || null;
@@ -144,12 +159,9 @@ export const setupChatSocket = (io) => {
         syncUserRoom(socket, null);
         return;
       }
-      try {
-        const decoded = verifyAccessToken(token);
-        syncUserRoom(socket, decoded.id?.toString() || null);
-      } catch {
-        syncUserRoom(socket, null);
-      }
+      resolveTokenUserId(token)
+        .then((uid) => syncUserRoom(socket, uid))
+        .catch(() => syncUserRoom(socket, null));
     });
 
     // Query live online + lastSeen status for a set of chat partner userIds

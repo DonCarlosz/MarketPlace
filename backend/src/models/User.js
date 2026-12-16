@@ -73,12 +73,23 @@ const userSchema = new mongoose.Schema(
       type: Date,
       default: null,
     },
+    // Refresh token sessions. `token` holds the SHA-256 hash of the refresh JWT
+    // (legacy entries may still hold the plaintext JWT until their first refresh).
+    // No TTL index here: a TTL on an array subfield deletes the WHOLE user document.
     refreshTokens: [
       {
         token: { type: String, required: true },
-        createdAt: { type: Date, default: Date.now, expires: '30d' },
+        family: { type: String, default: '' },
+        createdAt: { type: Date, default: Date.now },
+        expiresAt: { type: Date, default: null },
+        rotatedAt: { type: Date, default: null },
       },
     ],
+    // Bumped on password reset/change to invalidate every outstanding access & refresh token
+    tokenVersion: {
+      type: Number,
+      default: 0,
+    },
     // Security & lockout fields
     failedLoginAttempts: {
       type: Number,
@@ -145,6 +156,7 @@ const userSchema = new mongoose.Schema(
 );
 
 userSchema.index({ 'location.coordinates': '2dsphere' });
+userSchema.index({ favorites: 1 });
 
 // Hash password before saving (skip if already a bcrypt hash)
 userSchema.pre('save', async function (next) {

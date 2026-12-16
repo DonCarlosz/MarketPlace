@@ -62,6 +62,11 @@ const reviewSchema = new mongoose.Schema(
 );
 
 reviewSchema.index({ seller: 1, createdAt: -1 });
+// One review per buyer, seller and listing. Partial so legacy reviews without a listing never block the build.
+reviewSchema.index(
+  { seller: 1, buyer: 1, listing: 1 },
+  { unique: true, partialFilterExpression: { listing: { $type: 'objectId' } } }
+);
 
 const Review = mongoose.model('Review', reviewSchema);
 export default Review;

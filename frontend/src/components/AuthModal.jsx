@@ -1,4 +1,4 @@
-import React, { useState } from 'react';
+import React, { useState, useEffect } from 'react';
 import { useAuth } from '../context/AuthContext';
 import BrandLogo from './BrandLogo';
 import ResponsiveSheet from './ResponsiveSheet';
@@ -43,6 +43,19 @@ export default function AuthModal() {
  const [statusMessage, setStatusMessage] = useState('');
  const [loading, setLoading] = useState(false);
  const [resending, setResending] = useState(false);
+ // Seconds until "Resend Code" is allowed again (server sends retryAfter)
+ const [resendCooldown, setResendCooldown] = useState(0);
+
+ useEffect(() => {
+ if (resendCooldown <= 0) return undefined;
+ const timer = setTimeout(() => setResendCooldown((s) => Math.max(0, s - 1)), 1000);
+ return () => clearTimeout(timer);
+ }, [resendCooldown]);
+
+ const startResendCooldown = (seconds) => {
+ const s = Math.ceil(Number(seconds) || 0);
+ if (s > 0) setResendCooldown(s);
+ };
  const [resetSuccess, setResetSuccess] = useState(false);
 
  const handleResetState = () => {
@@ -95,8 +108,10 @@ export default function AuthModal() {
  neighborhood,
  });
  setStatusMessage(res.message || `A 6-digit verification code was sent to ${email}`);
+ startResendCooldown(res.retryAfter);
  setAuthModalView('verify-signup');
  } catch (err) {
+ startResendCooldown(err.response?.data?.retryAfter);
  setError(err.response?.data?.message || 'Could not send verification email. Please try again.');
  } finally {
  setLoading(false);
@@ -135,8 +150,10 @@ export default function AuthModal() {
  try {
  const res = await sendForgotPasswordOtp(email);
  setStatusMessage(res.message || `A 6-digit password reset code was sent to ${email}`);
+ startResendCooldown(res.retryAfter);
  setAuthModalView('verify-forgot');
  } catch (err) {
+ startResendCooldown(err.response?.data?.retryAfter);
  setError(err.response?.data?.message || 'Failed to send password reset code. Please verify your email.');
  } finally {
  setLoading(false);
@@ -174,12 +191,15 @@ export default function AuthModal() {
 
  // Resend OTP helper
  const handleResend = async (purpose) => {
+ if (resendCooldown > 0) return;
  setError('');
  setResending(true);
  try {
  const res = await resendOtp(email, purpose);
  setStatusMessage(res.message || 'A new 6-digit code has been sent to your email.');
+ startResendCooldown(res.retryAfter || 60);
  } catch (err) {
+ startResendCooldown(err.response?.data?.retryAfter);
  setError(err.response?.data?.message || 'Could not resend code. Please wait a moment and try again.');
  } finally {
  setResending(false);
@@ -471,11 +491,11 @@ export default function AuthModal() {
  <button
  type="button"
  onClick={() => handleResend('signup')}
- disabled={resending}
+ disabled={resending || resendCooldown > 0}
  className="inline-flex items-center gap-1 text-brand-600 hover:text-brand-800 font-bold disabled:opacity-50 transition"
  >
  <RotateCw className={`w-3.5 h-3.5 ${resending ? 'animate-spin' : ''}`} />
- {resending ? 'Sending...' : 'Resend Code'}
+ {resending ? 'Sending...' : resendCooldown > 0 ? `Resend in ${resendCooldown}s` : 'Resend Code'}
  </button>
  </div>
  </form>
@@ -601,11 +621,11 @@ export default function AuthModal() {
  <button
  type="button"
  onClick={() => handleResend('forgot_password')}
- disabled={resending}
+ disabled={resending || resendCooldown > 0}
  className="inline-flex items-center gap-1 text-brand-600 hover:text-brand-800 font-bold disabled:opacity-50 transition"
  >
  <RotateCw className={`w-3.5 h-3.5 ${resending ? 'animate-spin' : ''}`} />
- {resending ? 'Sending...' : 'Resend Code'}
+ {resending ? 'Sending...' : resendCooldown > 0 ? `Resend in ${resendCooldown}s` : 'Resend Code'}
  </button>
  </div>
  </form>

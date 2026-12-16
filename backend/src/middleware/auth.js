@@ -1,5 +1,5 @@
 import User from '../models/User.js';
-import { verifyAccessToken } from '../utils/token.js';
+import { verifyAccessToken, isTokenVersionStale } from '../utils/token.js';
 
 export const protect = async (req, res, next) => {
   try {
@@ -23,6 +23,13 @@ export const protect = async (req, res, next) => {
       return res.status(401).json({
         success: false,
         message: 'The user belonging to this token no longer exists.',
+      });
+    }
+
+    if (isTokenVersionStale(decoded, user)) {
+      return res.status(401).json({
+        success: false,
+        message: 'Session has been revoked. Please log in again.',
       });
     }
 
@@ -51,7 +58,8 @@ export const optionalAuth = async (req, res, next) => {
     }
     if (token) {
       const decoded = verifyAccessToken(token);
-      req.user = await User.findById(decoded.id).select('-refreshTokens');
+      const user = await User.findById(decoded.id).select('-refreshTokens');
+      if (user && !isTokenVersionStale(decoded, user)) req.user = user;
     }
   } catch {
     // Ignore invalid token for optional auth

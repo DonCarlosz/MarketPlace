@@ -887,15 +887,17 @@ export const deleteConversation = async (req, res, next) => {
         messageType: 'voice',
         'voice.url': { $exists: true },
       })
-        .select('voice.url')
+        .select('voice.url sender')
         .lean();
-
-      const voiceUrls = voiceMsgs.map((m) => m.voice?.url).filter(Boolean);
 
       await Promise.all([
         Message.deleteMany({ conversation: conversation._id }),
         Conversation.deleteOne({ _id: conversation._id }),
-        voiceUrls.length > 0 ? deleteMediaAssets(voiceUrls) : Promise.resolve(),
+        Promise.allSettled(
+          voiceMsgs
+            .filter((m) => m.voice?.url && m.sender)
+            .map((m) => deleteMediaAssets([m.voice.url], { ownerId: m.sender }))
+        ),
       ]);
     } else {
       await conversation.save();
@@ -1004,32 +1006,45 @@ export const respondToOffer = async (req, res, next) => {
       });
     }
 
-    // Only pending offers can be acted upon
-    if (message.offer?.status && message.offer.status !== 'pending') {
-      return res.status(400).json({
+    let parsedCounter = 0;
+    if (action === 'counter') {
+      parsedCounter = Number(counterAmount);
+      if (!Number.isFinite(parsedCounter) || parsedCounter <= 0) {
+        return res.status(400).json({ success: false, message: 'Valid counter-offer amount is required' });
+      }
+    }
+
+    // Atomic state transition: only ONE response can ever win for a pending offer, even when
+    // both tabs or a double tap fire at the same time. Legacy offers with no status count as pending.
+    const offerUpdate =
+      action === 'accept'
+        ? { 'offer.status': 'accepted' }
+        : action === 'decline'
+          ? { 'offer.status': 'declined' }
+          : { 'offer.status': 'countered', 'offer.counterAmount': parsedCounter };
+    const claimed = await Message.findOneAndUpdate(
+      {
+        _id: message._id,
+        conversation: conversation._id,
+        messageType: 'offer',
+        sender: { $ne: req.user._id },
+        $or: [{ 'offer.status': 'pending' }, { 'offer.status': { $exists: false } }, { 'offer.status': null }],
+      },
+      { $set: offerUpdate },
+      { new: true }
+    );
+    if (!claimed) {
+      const current = await Message.findById(message._id).select('offer.status').lean();
+      return res.status(409).json({
         success: false,
-        message: `This offer has already been ${message.offer.status}.`,
+        message: `This offer has already been ${current?.offer?.status || 'answered'}.`,
+        status: current?.offer?.status || null,
       });
     }
 
     const otherParticipantId = conversation.participants.find((p) => p.toString() !== userIdStr);
     const actingUser = await User.findById(req.user._id).select('name avatar').lean();
-
-    let parsedCounter = 0;
-    const previousAmount = Number(message.offer.amount) || 0;
-    if (action === 'accept') {
-      message.offer.status = 'accepted';
-    } else if (action === 'decline') {
-      message.offer.status = 'declined';
-    } else if (action === 'counter') {
-      parsedCounter = Number(counterAmount);
-      if (!Number.isFinite(parsedCounter) || parsedCounter <= 0) {
-        return res.status(400).json({ success: false, message: 'Valid counter-offer amount is required' });
-      }
-      message.offer.status = 'countered';
-      message.offer.counterAmount = parsedCounter;
-    }
-    await message.save();
+    const previousAmount = Number(claimed.offer?.amount) || 0;
 
     const populatedMessage = await Message.findById(message._id).populate('sender', 'name avatar');
 
@@ -1371,7 +1386,7 @@ export const deleteMessage = async (req, res, next) => {
     await message.save();
 
     if (voiceUrlToClean) {
-      deleteMediaAssets([voiceUrlToClean]).catch(() => {});
+      deleteMediaAssets([voiceUrlToClean], { ownerId: message.sender }).catch(() => {});
     }
 
     const populated = await Message.findById(message._id).populate('sender', 'name avatar');

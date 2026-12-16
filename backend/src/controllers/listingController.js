@@ -652,7 +652,7 @@ export const updateListing = async (req, res, next) => {
       const retainedUrls = new Set((allowedUpdates.images || []).map((img) => img.url));
       const removedUrls = previousImageUrls.filter((u) => !retainedUrls.has(u));
       if (removedUrls.length > 0) {
-        deleteMediaAssets(removedUrls).catch(() => {});
+        deleteMediaAssets(removedUrls, { ownerId: listing.seller?._id || listing.seller }).catch(() => {});
       }
     }
 
@@ -710,7 +710,7 @@ export const deleteListing = async (req, res, next) => {
     await listing.deleteOne();
 
     if (orphanImageUrls.length > 0) {
-      deleteMediaAssets(orphanImageUrls).catch(() => {});
+      deleteMediaAssets(orphanImageUrls, { ownerId: listing.seller }).catch(() => {});
     }
 
     invalidateListingsCache(req.params.id);

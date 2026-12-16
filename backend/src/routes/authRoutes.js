@@ -13,14 +13,14 @@ import {
   resendOtp,
 } from '../controllers/authController.js';
 import { protect } from '../middleware/auth.js';
-import { authLimiter, otpLimiter } from '../middleware/rateLimiter.js';
+import { authLimiter, otpLimiter, refreshLimiter } from '../middleware/rateLimiter.js';
 
 const router = express.Router();
 
 // Standard Auth
 router.post('/register', authLimiter, register);
 router.post('/login', authLimiter, login);
-router.post('/refresh', authLimiter, refreshToken);
+router.post('/refresh', refreshLimiter, refreshToken);
 router.post('/logout', protect, logout);
 router.get('/me', protect, getMe);
 router.put('/me', protect, updateProfile);

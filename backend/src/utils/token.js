@@ -1,3 +1,4 @@
+import crypto from 'crypto';
 import jwt from 'jsonwebtoken';
 
 const getJwtSecret = () => {
@@ -20,17 +21,29 @@ export const verifyAccessToken = (token) => {
   return jwt.verify(token, getJwtSecret());
 };
 
-export const generateAccessToken = (userId) => {
-  return jwt.sign({ id: userId }, getJwtSecret(), {
+export const generateAccessToken = (userId, tokenVersion = 0) => {
+  return jwt.sign({ id: userId, tv: Number(tokenVersion) || 0 }, getJwtSecret(), {
     expiresIn: process.env.JWT_EXPIRES_IN || '1h',
   });
 };
 
-export const generateRefreshToken = (userId) => {
-  return jwt.sign({ id: userId }, getJwtRefreshSecret(), {
-    expiresIn: process.env.JWT_REFRESH_EXPIRES_IN || '7d',
-  });
+// Sliding refresh window: every rotation issues a fresh token valid for another 30 days.
+// A random jti guarantees two tokens minted in the same second never collide.
+export const generateRefreshToken = (userId, tokenVersion = 0) => {
+  return jwt.sign(
+    { id: userId, tv: Number(tokenVersion) || 0, jti: crypto.randomBytes(16).toString('hex') },
+    getJwtRefreshSecret(),
+    { expiresIn: process.env.JWT_REFRESH_EXPIRES_IN || '30d' }
+  );
 };
+
+export const hashToken = (token) =>
+  crypto.createHash('sha256').update(String(token || '')).digest('hex');
+
+// True when a decoded token carries a tokenVersion that no longer matches the user.
+// Tokens minted before tokenVersion existed (no tv claim) stay valid until they expire.
+export const isTokenVersionStale = (decoded, user) =>
+  typeof decoded?.tv === 'number' && decoded.tv !== (Number(user?.tokenVersion) || 0);
 
 export const verifyRefreshToken = (token) => {
   return jwt.verify(token, getJwtRefreshSecret());

@@ -1,4 +1,5 @@
 import mongoose from 'mongoose';
+import { runStartupMigrations } from './migrations.js';
 
 const connectDB = async (retryCount = 0) => {
   try {
@@ -11,6 +12,7 @@ const connectDB = async (retryCount = 0) => {
       socketTimeoutMS: 45000,
     });
     console.log(`MongoDB Connected: ${conn.connection.host}`);
+    runStartupMigrations().catch((err) => console.warn('[Migration] Startup migrations failed:', err?.message || err));
   } catch (error) {
     console.error(`Database connection error: ${error.message}`);
     if (retryCount < 5) {

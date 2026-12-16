@@ -174,6 +174,9 @@ export default function ChatPage() {
  const [counterMessageId, setCounterMessageId] = useState(null);
  const [counterAmount, setCounterAmount] = useState('');
  const [counterSubmitting, setCounterSubmitting] = useState(false);
+ // Offer ids with an accept/decline request in flight (blocks double taps)
+ const [offerActionPending, setOfferActionPending] = useState({});
+ const offerActionPendingRef = useRef({});
 
  // Safe Meetup Spot Preset Modal State
  const [meetupModalOpen, setMeetupModalOpen] = useState(false);
@@ -2279,7 +2282,19 @@ export default function ChatPage() {
  }, [meetupModalOpen]);
 
  // Respond to Offer (Accept / Decline)
+ const markOfferSettled = (messageId, status) => {
+ if (!status) return;
+ setMessages((prev) =>
+ prev.map((m) =>
+ m._id === messageId && m.offer ? { ...m, offer: { ...m.offer, status } } : m
+ )
+ );
+ };
+
  const handleRespondToOffer = async (messageId, action) => {
+ if (offerActionPendingRef.current[messageId]) return;
+ offerActionPendingRef.current[messageId] = true;
+ setOfferActionPending((prev) => ({ ...prev, [messageId]: true }));
  try {
  const res = await API.patch(`/chat/messages/${messageId}/offer`, { action });
  if (res.data?.success) {
@@ -2295,7 +2310,15 @@ export default function ChatPage() {
  }
  }
  } catch (err) {
+ if (err.response?.status === 409) markOfferSettled(messageId, err.response?.data?.status);
  showToast(err.response?.data?.message || 'Failed to process offer response.', 'error');
+ } finally {
+ delete offerActionPendingRef.current[messageId];
+ setOfferActionPending((prev) => {
+ const next = { ...prev };
+ delete next[messageId];
+ return next;
+ });
  }
  };
 
@@ -2336,6 +2359,10 @@ export default function ChatPage() {
  showToast('Counter-offer sent!', 'success');
  }
  } catch (err) {
+ if (err.response?.status === 409) {
+ markOfferSettled(counterMessageId, err.response?.data?.status);
+ setCounterModalOpen(false);
+ }
  showToast(err.response?.data?.message || 'Failed to send counter offer.', 'error');
  } finally {
  setCounterSubmitting(false);
@@ -3833,7 +3860,8 @@ export default function ChatPage() {
  <button
  type="button"
  onClick={() => handleRespondToOffer(msg._id, 'accept')}
- className="flex-1 py-2 px-2.5 rounded-xl bg-emerald-600 hover:bg-emerald-700 text-white text-xs font-bold transition flex items-center justify-center gap-1 cursor-pointer"
+ disabled={Boolean(offerActionPending[msg._id])}
+ className="flex-1 py-2 px-2.5 rounded-xl bg-emerald-600 hover:bg-emerald-700 text-white text-xs font-bold transition flex items-center justify-center gap-1 cursor-pointer disabled:opacity-60 disabled:cursor-not-allowed"
  >
  <Check className="w-3.5 h-3.5" />
  <span>Accept</span>
@@ -3845,7 +3873,8 @@ export default function ChatPage() {
  setCounterMessageId(msg._id);
  setCounterModalOpen(true);
  }}
- className="flex-1 py-2 px-2.5 rounded-xl bg-slate-100 hover:bg-slate-200 text-slate-800 border border-slate-200 text-xs font-bold transition flex items-center justify-center gap-1 cursor-pointer"
+ disabled={Boolean(offerActionPending[msg._id])}
+ className="flex-1 py-2 px-2.5 rounded-xl bg-slate-100 hover:bg-slate-200 text-slate-800 border border-slate-200 text-xs font-bold transition flex items-center justify-center gap-1 cursor-pointer disabled:opacity-60 disabled:cursor-not-allowed"
  >
  <RotateCcw className="w-3.5 h-3.5" />
  <span>Counter</span>
@@ -3854,7 +3883,8 @@ export default function ChatPage() {
  <button
  type="button"
  onClick={() => handleRespondToOffer(msg._id, 'decline')}
- className="py-2 px-2.5 rounded-xl bg-rose-50 hover:bg-rose-100 text-rose-700 border border-rose-200 text-xs font-bold transition flex items-center justify-center cursor-pointer"
+ disabled={Boolean(offerActionPending[msg._id])}
+ className="py-2 px-2.5 rounded-xl bg-rose-50 hover:bg-rose-100 text-rose-700 border border-rose-200 text-xs font-bold transition flex items-center justify-center cursor-pointer disabled:opacity-60 disabled:cursor-not-allowed"
  title="Decline"
  >
  <X className="w-3.5 h-3.5" />

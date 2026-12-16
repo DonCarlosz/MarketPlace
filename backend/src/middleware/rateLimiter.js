@@ -1,9 +1,27 @@
 import rateLimit from 'express-rate-limit';
+import { verifyAccessToken } from '../utils/token.js';
+
+// Key by authenticated user when possible so many people behind one carrier NAT / campus IP
+// do not share a single bucket. Anonymous traffic falls back to the client IP.
+export const userOrIpKey = (req) => {
+  if (req.user?._id) return `u:${req.user._id}`;
+  const header = req.headers?.authorization;
+  if (typeof header === 'string' && header.startsWith('Bearer ')) {
+    try {
+      const decoded = verifyAccessToken(header.slice(7));
+      if (decoded?.id) return `u:${decoded.id}`;
+    } catch {
+      /* expired or invalid: fall back to IP */
+    }
+  }
+  return `ip:${req.ip}`;
+};
 
 // Global API rate limiter: 250 requests per 15 minutes
 export const apiLimiter = rateLimit({
   windowMs: 15 * 60 * 1000,
   max: 250,
+  keyGenerator: userOrIpKey,
   standardHeaders: true,
   legacyHeaders: false,
   message: {
@@ -12,7 +30,7 @@ export const apiLimiter = rateLimit({
   },
 });
 
-// Strict auth limiter (login, refresh): 25 attempts per 15 minutes
+// Strict auth limiter (login, register): 25 attempts per 15 minutes per IP
 export const authLimiter = rateLimit({
   windowMs: 15 * 60 * 1000,
   max: 25,
@@ -21,6 +39,32 @@ export const authLimiter = rateLimit({
   message: {
     success: false,
     message: 'Too many authentication attempts from this IP, please try again later.',
+  },
+});
+
+// Token refresh limiter: generous and separate from login so multi-tab refreshes and
+// reconnect storms never lock users out of the login form (and vice versa)
+export const refreshLimiter = rateLimit({
+  windowMs: 15 * 60 * 1000,
+  max: 120,
+  standardHeaders: true,
+  legacyHeaders: false,
+  message: {
+    success: false,
+    message: 'Too many session refresh requests. Please wait a moment.',
+  },
+});
+
+// Review submission limiter, keyed per user
+export const reviewLimiter = rateLimit({
+  windowMs: 60 * 60 * 1000,
+  max: 10,
+  keyGenerator: userOrIpKey,
+  standardHeaders: true,
+  legacyHeaders: false,
+  message: {
+    success: false,
+    message: 'Too many reviews submitted. Please try again later.',
   },
 });
 
@@ -55,6 +99,7 @@ export const guestAiLimiter = rateLimit({
 export const aiLimiter = rateLimit({
   windowMs: 15 * 60 * 1000,
   max: 30,
+  keyGenerator: userOrIpKey,
   skip: (req) => !req.user?._id && req.path === '/chat',
   standardHeaders: true,
   legacyHeaders: false,
@@ -68,6 +113,7 @@ export const aiLimiter = rateLimit({
 export const uploadLimiter = rateLimit({
   windowMs: 15 * 60 * 1000,
   max: 30,
+  keyGenerator: userOrIpKey,
   standardHeaders: true,
   legacyHeaders: false,
   message: {
@@ -80,6 +126,7 @@ export const uploadLimiter = rateLimit({
 export const createListingLimiter = rateLimit({
   windowMs: 60 * 60 * 1000, // 1 hour
   max: 25,
+  keyGenerator: userOrIpKey,
   standardHeaders: true,
   legacyHeaders: false,
   message: {
