@@ -2,6 +2,7 @@ import { runListingLifecycleSweep } from '../services/listingLifecycleService.js
 import { flushPendingSavedSearchPushes } from '../services/savedSearchService.js';
 import { backfillListingLocations } from '../services/locationBackfillService.js';
 import { invalidateListingsCache } from '../controllers/listingController.js';
+import { backfillBumpedAt } from '../services/listingStatsService.js';
 
 const LIFECYCLE_INTERVAL_MS = 30 * 60 * 1000;
 const SAVED_SEARCH_FLUSH_INTERVAL_MS = 10 * 60 * 1000;
@@ -26,6 +27,18 @@ export function startBackgroundJobs({ io = null } = {}) {
 
   const runFlush = () =>
     flushPendingSavedSearchPushes().catch((err) => console.warn('[SavedSearch] flush failed:', err?.message || err));
+
+  // Older listings get bumpedAt = createdAt so the "Newest" order stays natural (one quick update)
+  setTimeout(() => {
+    backfillBumpedAt()
+      .then((n) => {
+        if (n) {
+          console.log(`[Bump] Dated ${n} older listings`);
+          invalidateListingsCache();
+        }
+      })
+      .catch((err) => console.warn('[Bump] backfill failed:', err?.message || err));
+  }, 3000).unref?.();
 
   setTimeout(() => {
     backfillListingLocations()

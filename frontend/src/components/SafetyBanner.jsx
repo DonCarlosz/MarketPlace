@@ -1,8 +1,12 @@
 import React, { useState } from 'react';
 import { ShieldAlert, X } from 'lucide-react';
+import useSafetyLang from '../hooks/useSafetyLang';
+import { safetyCopy } from '../utils/safetyCopy';
 
 export default function SafetyBanner() {
  const [dismissed, setDismissed] = useState(false);
+ const [lang] = useSafetyLang();
+ const sc = safetyCopy(lang);
 
  if (dismissed) return null;
 
@@ -13,23 +17,23 @@ export default function SafetyBanner() {
  {/* Desktop Badge */}
  <span className="hidden sm:inline-flex items-center gap-1 shrink-0 font-bold text-emerald-900 bg-emerald-200/60 px-2.5 py-0.5 rounded-full text-[11px]">
  <ShieldAlert className="w-3.5 h-3.5 text-emerald-700" />
- Zero-Liability & Safe Meetup Policy
+ {sc.bannerBadge}
  </span>
 
  {/* Mobile Badge */}
  <span className="sm:hidden inline-flex items-center gap-1 shrink-0 font-bold text-emerald-900 bg-emerald-200/60 px-2 py-0.5 rounded-full text-[10px]">
  <ShieldAlert className="w-3 h-3 text-emerald-700" />
- Safe Meetups
+ {sc.bannerBadgeShort}
  </span>
 
  {/* Desktop Message */}
  <p className="hidden md:block text-emerald-900 text-[11.5px] font-medium tracking-tight whitespace-nowrap overflow-hidden text-ellipsis">
- • All oBuy deals are peer-to-peer. Meet in open public spaces (plazas, malls, bank forecourts, police stations). • Never transfer money before inspecting items or confirming service scope in person.
+ {sc.bannerLong}
  </p>
 
  {/* Tablet & Mobile Message */}
  <p className="md:hidden text-emerald-900 text-[10px] sm:text-[10.5px] font-medium tracking-tight leading-snug">
- Meet in public. Inspect before paying.
+ {sc.bannerShort}
  </p>
  </div>
 

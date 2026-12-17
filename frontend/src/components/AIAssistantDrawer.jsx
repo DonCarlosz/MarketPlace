@@ -206,6 +206,40 @@ export default function AIAssistantDrawer() {
     };
   }, [isOpen]);
 
+  // Step aside when the launcher sits on top of a control marked data-ai-avoid
+  // (for example the Share / Report row on a listing on small screens)
+  const [yielding, setYielding] = useState(false);
+  useEffect(() => {
+    if (isOpen || typeof window === 'undefined') return undefined;
+    let frame = 0;
+    const check = () => {
+      frame = 0;
+      const launcher = launcherRef.current;
+      if (!launcher || isDraggingRef.current) return;
+      const a = launcher.getBoundingClientRect();
+      const pad = 8;
+      const hit = Array.from(document.querySelectorAll('[data-ai-avoid]')).some((el) => {
+        const b = el.getBoundingClientRect();
+        if (!b.width || !b.height) return false;
+        return a.left - pad < b.right && a.right + pad > b.left && a.top - pad < b.bottom && a.bottom + pad > b.top;
+      });
+      setYielding((prev) => (prev === hit ? prev : hit));
+    };
+    const schedule = () => {
+      if (!frame) frame = window.requestAnimationFrame(check);
+    };
+    schedule();
+    const settle = window.setTimeout(schedule, 600);
+    window.addEventListener('scroll', schedule, { passive: true });
+    window.addEventListener('resize', schedule);
+    return () => {
+      window.removeEventListener('scroll', schedule);
+      window.removeEventListener('resize', schedule);
+      window.clearTimeout(settle);
+      if (frame) window.cancelAnimationFrame(frame);
+    };
+  }, [isOpen, routeLocation.pathname, btnPos]);
+
   // Close on Escape key
   useEffect(() => {
     const handleKeyDown = (e) => {
@@ -342,11 +376,12 @@ export default function AIAssistantDrawer() {
               ? { position: 'fixed', left: `${btnPos.left}px`, top: `${btnPos.top}px`, zIndex: 40 }
               : undefined
           }
-          className={
+          className={`${
             btnPos
               ? 'select-none touch-none cursor-grab active:cursor-grabbing'
               : 'fixed bottom-20 md:bottom-6 right-4 sm:right-6 z-40 select-none touch-none cursor-grab active:cursor-grabbing'
-          }
+          } transition-opacity duration-200 ${yielding ? 'opacity-0 pointer-events-none' : 'opacity-100'}`}
+          aria-hidden={yielding || undefined}
         >
           <button
             type="button"

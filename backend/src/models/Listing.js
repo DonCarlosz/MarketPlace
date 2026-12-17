@@ -181,6 +181,17 @@ const listingSchema = new mongoose.Schema(
       type: Date,
       default: null,
     },
+    // G18: free weekly bump. The default "newest" feed sorts by bumpedAt, then createdAt.
+    bumpedAt: {
+      type: Date,
+      default: undefined,
+    },
+    // G17: unique views per Nigerian calendar day, last 14 days only (owner stats)
+    dailyViews: {
+      type: [{ _id: false, d: String, c: { type: Number, default: 0 } }],
+      default: undefined,
+      select: false,
+    },
     // Throttle for price drop pushes to people who saved the listing
     priceDropNotifiedAt: {
       type: Date,
@@ -215,6 +226,7 @@ listingSchema.index({ status: 1, mode: 1, category: 1, createdAt: -1 });
 listingSchema.index({ status: 1, seller: 1, createdAt: -1 });
 listingSchema.index({ status: 1, mode: 1, price: 1 });
 listingSchema.index({ status: 1, createdAt: -1 });
+listingSchema.index({ status: 1, mode: 1, bumpedAt: -1, createdAt: -1 });
 listingSchema.index({ status: 1, views: -1 });
 listingSchema.index({ status: 1, state: 1, lga: 1, createdAt: -1 });
 // Lifecycle job scans: only active listings with an expiry date

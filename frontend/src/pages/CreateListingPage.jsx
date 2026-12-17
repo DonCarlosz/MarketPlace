@@ -22,6 +22,9 @@ import {
 } from '../shared/taxonomy';
 import { NIGERIA_STATES, AREA_ALIASES, getState, inferStateLga } from '../shared/nigeria';
 import ResponsiveSheet from '../components/ResponsiveSheet';
+import BulkPostPanel from '../components/BulkPostPanel';
+import UploadTile from '../components/UploadTile';
+import usePhotoUploads from '../hooks/usePhotoUploads';
 import {
  Upload,
  X,
@@ -173,6 +176,8 @@ export default function CreateListingPage() {
  // Step 2: Media, Condition & Dynamic Specifics
  const [images, setImages] = useState([]);
  const [uploading, setUploading] = useState(false);
+ // Single listing (default) or Bulk post (new listings only)
+ const [postMode, setPostMode] = useState(() => (!editListingId && searchParams.get('bulk') === '1' ? 'bulk' : 'single'));
  const [condition, setCondition] = useState('good');
  const [hasFlaws, setHasFlaws] = useState(false);
  const [flawDescription, setFlawDescription] = useState('');
@@ -443,25 +448,17 @@ export default function CreateListingPage() {
 
  const fileKeys = Array.isArray(meta.files) ? meta.files : [];
  if (fileKeys.length > 0 && user) {
- setUploading(true);
- const formData = new FormData();
- let appended = 0;
- for (const key of fileKeys) {
+ const sharedFiles = [];
+ for (const key of fileKeys.slice(0, 12)) {
  const fileRes = await cache.match(key);
  if (!fileRes) continue;
  const blob = await fileRes.blob();
  const fileName = decodeURIComponent(fileRes.headers.get('X-File-Name') || 'shared-photo.jpg');
- formData.append('images', new File([blob], fileName, { type: blob.type || 'image/jpeg' }));
- appended += 1;
+ sharedFiles.push(new File([blob], fileName, { type: blob.type || 'image/jpeg' }));
  }
- if (appended > 0) {
- const upRes = await API.post('/upload', formData, {
- headers: { 'Content-Type': 'multipart/form-data' },
- });
- if (!cancelled && upRes.data?.success && upRes.data.images?.length > 0) {
- setImages((prev) => [...prev, ...upRes.data.images].slice(0, 12));
- showToast(`Imported ${upRes.data.images.length} shared photo${upRes.data.images.length > 1 ? 's' : ''} into your listing.`, 'success');
- }
+ if (!cancelled && sharedFiles.length > 0) {
+ photoUploads.addFiles(sharedFiles);
+ showToast(`Importing ${sharedFiles.length} shared photo${sharedFiles.length > 1 ? 's' : ''} into your listing.`, 'success');
  }
  }
 
@@ -482,43 +479,28 @@ export default function CreateListingPage() {
  };
  }, [searchParams, user, setSearchParams, showToast]);
 
- // Image Upload Handlers
- const handleImageUpload = async (e) => {
- const files = Array.from(e.target.files);
- if (!files.length) return;
-
- if (images.length + files.length > 12) {
- setError('You can upload a maximum of 12 photos per listing.');
- e.target.value = '';
- return;
- }
-
- setUploading(true);
- setError(null);
-
- const formData = new FormData();
- files.forEach((file) => formData.append('images', file));
-
- try {
- const res = await API.post('/upload', formData, {
- headers: { 'Content-Type': 'multipart/form-data' },
+ // Image Upload Handlers (G19: compress in the browser, upload each photo separately with
+ // progress, and retry only the ones that fail on a weak network)
+ const photoUploads = usePhotoUploads({
+ onUploaded: (image, item) => {
+ setImages((prev) => [...prev, image].slice(0, 12));
+ if (item?.id) photoUploads.remove(item.id);
+ },
  });
+ const pendingPhotos = photoUploads.items.filter((it) => it.status !== 'done');
 
- if (res.data?.success && res.data.images) {
- setImages((prev) => [...prev, ...res.data.images]);
- } else {
- setError('Image upload did not return any saved photos. Please try again.');
- }
- } catch (err) {
- console.error('Image upload failed:', err);
- setError(
- err.response?.data?.message ||
- 'Failed to upload photos. Ensure each image is JPG, PNG, or WebP under 8MB.'
- );
- } finally {
- setUploading(false);
+ const handleImageUpload = (e) => {
+ const files = Array.from(e.target.files || []);
  e.target.value = '';
+ if (!files.length) return;
+ const room = 12 - images.length - pendingPhotos.length;
+ if (room <= 0 || files.length > room) {
+ setError('You can upload a maximum of 12 photos per listing.');
+ if (room <= 0) return;
+ } else {
+ setError(null);
  }
+ photoUploads.addFiles(files.slice(0, Math.max(0, room)));
  };
 
  const removeImage = (index) => {
@@ -623,6 +605,11 @@ export default function CreateListingPage() {
 
  if (!termsAgreed) {
  setError('Please acknowledge the safe in-person meetup agreement before publishing.');
+ return;
+ }
+
+ if (photoUploads.busy) {
+ setError('Please wait for your photos to finish uploading.');
  return;
  }
 
@@ -773,10 +760,34 @@ export default function CreateListingPage() {
  ? 'Update your price, photos, specifics, or meetup details anytime without losing your chats or views.'
  : 'Publish pre-loved items, factory-sealed goods, or local handwork across Nigeria.'}
  </p>
+ {!isEditMode && (
+ <div className="mt-3 inline-flex p-0.5 rounded-xl bg-slate-100 sm:bg-slate-200/60 text-xs font-bold" role="tablist" aria-label="Posting mode">
+ {[
+ ['single', 'Single listing'],
+ ['bulk', 'Bulk post'],
+ ].map(([value, label]) => (
+ <button
+ key={value}
+ type="button"
+ role="tab"
+ aria-selected={postMode === value}
+ onClick={() => {
+ setPostMode(value);
+ setError(null);
+ }}
+ className={`px-3.5 py-1.5 rounded-lg transition cursor-pointer ${
+ postMode === value ? 'bg-white text-slate-900 border border-slate-200' : 'text-slate-500 hover:text-slate-800'
+ }`}
+ >
+ {label}
+ </button>
+ ))}
+ </div>
+ )}
  </div>
 
  {/* Stepper Progress Badges */}
- <div className="flex items-center gap-2 select-none">
+ <div className={`flex items-center gap-2 select-none ${postMode === 'bulk' ? 'hidden' : ''}`}>
  {/* Step 1 Pill */}
  <button
  type="button"
@@ -837,6 +848,8 @@ export default function CreateListingPage() {
  </div>
  </div>
 
+ {postMode === 'single' ? (
+ <>
  {/* Global Error Alert */}
  {error && (
  <div className="mx-4 sm:mx-0 mt-3 sm:mt-0 p-3.5 bg-rose-50 border border-rose-200 text-rose-800 rounded-xl text-xs flex items-center gap-2.5">
@@ -1120,22 +1133,26 @@ export default function CreateListingPage() {
  );
  })}
 
+ {/* Photos still compressing / uploading, or waiting for a retry */}
+ {pendingPhotos.map((item) => (
+ <UploadTile key={item.id} item={item} onRetry={photoUploads.retry} onRemove={photoUploads.remove} />
+ ))}
+
  {/* Add More Photos Dropzone */}
- {images.length < 12 && (
+ {images.length + pendingPhotos.length < 12 && (
  <label className="aspect-square rounded-2xl border-2 border-dashed border-slate-300 hover:border-brand-500 flex flex-col items-center justify-center cursor-pointer transition bg-slate-50 hover:bg-brand-50/40 p-2 text-center group">
  <input
  type="file"
  accept="image/*"
  multiple
  onChange={handleImageUpload}
- disabled={uploading}
  className="hidden"
  />
  <div className="w-9 h-9 rounded-xl bg-white border border-slate-200 group-hover:border-brand-300 group-hover:text-brand-600 text-slate-400 flex items-center justify-center mb-1 transition ">
  <Upload className="w-4 h-4" />
  </div>
  <span className="text-[10px] text-slate-600 font-bold">
- {uploading ? 'Uploading...' : 'Add Photos'}
+ {uploading || photoUploads.busy ? 'Add more' : 'Add Photos'}
  </span>
  <span className="text-[9px] text-slate-400 mt-0.5">Up to 12</span>
  </label>
@@ -1763,6 +1780,12 @@ export default function CreateListingPage() {
  </div>
  </div>
  </div>
+ </>
+ ) : (
+ <div className="max-w-3xl">
+ <BulkPostPanel user={user} showToast={showToast} navigate={navigate} />
+ </div>
+ )}
  </div>
 
  {/* AI Listing Wizard Co-Pilot Sheet / Modal */}

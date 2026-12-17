@@ -28,6 +28,13 @@ import {
 } from '../shared/nigeria.js';
 import { lifecycleFieldsForNewListing, LISTING_LIFETIME_DAYS } from '../services/listingLifecycleService.js';
 import { notifySavedSearchMatches } from '../services/savedSearchService.js';
+import {
+  recordDailyView,
+  buildFeedSort,
+  bumpStatus,
+  getSellerListingStats,
+  BUMP_COOLDOWN_DAYS,
+} from '../services/listingStatsService.js';
 import { notifyPriceDrop, shouldNotifyPriceDrop } from '../services/priceDropService.js';
 import { sendPushToUser } from '../services/pushService.js';
 import {
@@ -307,11 +314,7 @@ export const getListings = async (req, res, next) => {
     }
 
     // Sorting
-    let sortOption = { createdAt: -1 };
-    if (sort === 'oldest') sortOption = { createdAt: 1 };
-    else if (sort === 'price-low') sortOption = { price: 1 };
-    else if (sort === 'price-high') sortOption = { price: -1 };
-    else if (sort === 'popular') sortOption = { views: -1 };
+    const sortOption = buildFeedSort(sort);
 
     // Clamp pagination bounds to prevent unbounded DB dump DoS
     const safePage = Math.max(1, parseInt(page, 10) || 1);
@@ -412,6 +415,7 @@ export const recordUniqueView = async (listingId, viewerKey) => {
   try {
     await ListingView.create({ listing: listingId, viewerKey });
     await Listing.updateOne({ _id: listingId }, { $inc: { views: 1 } });
+    await recordDailyView(listingId).catch(() => {});
     return true;
   } catch (err) {
     if (err?.code !== 11000) console.warn('[ListingView] tracking failed:', err?.message || err);
@@ -696,6 +700,7 @@ export const createListing = async (req, res, next) => {
       state: place.state,
       lga: place.lga,
       ...lifecycleFieldsForNewListing(normalizedMode),
+      bumpedAt: new Date(),
       preferredMeetup:
         typeof preferredMeetup === 'string' && preferredMeetup.trim()
           ? preferredMeetup.trim().slice(0, 300)
@@ -1095,6 +1100,62 @@ const loadOwnedListing = async (req, res) => {
     return null;
   }
   return listing;
+};
+
+// @desc    Free weekly bump: move an active listing (goods or services) back to the top of "Newest"
+// @route   POST /api/listings/:id/bump
+export const bumpListing = async (req, res, next) => {
+  try {
+    const listing = await loadOwnedListing(req, res);
+    if (!listing) return;
+    const now = new Date();
+    const status = bumpStatus(listing, now);
+    if (!status.active) {
+      return res.status(400).json({ success: false, code: 'not_active', message: 'Only active listings can be bumped.' });
+    }
+    if (!status.eligible) {
+      return res.status(429).json({
+        success: false,
+        code: 'bump_cooldown',
+        message: `You can bump this listing once every ${BUMP_COOLDOWN_DAYS} days.`,
+        nextBumpAt: status.nextBumpAt,
+      });
+    }
+    // Atomic guard: a double tap cannot bump twice
+    const sameBase = listing.bumpedAt
+      ? { bumpedAt: listing.bumpedAt }
+      : { $or: [{ bumpedAt: { $exists: false } }, { bumpedAt: null }] };
+    const updated = await Listing.findOneAndUpdate(
+      { _id: listing._id, status: 'active', ...sameBase },
+      { $set: { bumpedAt: now } },
+      { new: true }
+    ).lean();
+    if (!updated) {
+      return res.status(429).json({
+        success: false,
+        code: 'bump_cooldown',
+        message: 'This listing was just bumped.',
+        nextBumpAt: bumpStatus({ status: 'active', bumpedAt: now }, now).nextBumpAt,
+      });
+    }
+    invalidateListingsCache(listing._id);
+    const next = bumpStatus(updated, now);
+    res.json({ success: true, message: 'Bumped to the top of Newest.', bumpedAt: updated.bumpedAt, nextBumpAt: next.nextBumpAt });
+  } catch (error) {
+    next(error);
+  }
+};
+
+// @desc    Owner-only 7-day stats for every listing the seller owns
+// @route   GET /api/listings/mine/stats
+export const getMyListingStats = async (req, res, next) => {
+  try {
+    const stats = await getSellerListingStats(req.user._id);
+    res.set('Cache-Control', 'private, no-store');
+    res.json({ success: true, windowDays: 7, stats });
+  } catch (error) {
+    next(error);
+  }
 };
 
 const SERVICE_LIFECYCLE_MESSAGE = 'Services never expire. They stay up until you pause or delete them.';

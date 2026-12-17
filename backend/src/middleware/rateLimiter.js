@@ -110,9 +110,11 @@ export const aiLimiter = rateLimit({
 });
 
 // Upload limiter to prevent bandwidth/memory abuse: 30 uploads per 15 minutes
+// Photos are now uploaded one per request (G19: per-photo progress and retry), so a 20-photo
+// bulk post plus a few retries must fit in one window. Files are compressed in the browser first.
 export const uploadLimiter = rateLimit({
   windowMs: 15 * 60 * 1000,
-  max: 30,
+  max: 80,
   keyGenerator: userOrIpKey,
   standardHeaders: true,
   legacyHeaders: false,

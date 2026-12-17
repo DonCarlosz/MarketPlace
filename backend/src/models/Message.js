@@ -59,6 +59,21 @@ const messageSchema = new mongoose.Schema(
       lat: { type: Number },
       lng: { type: Number },
       notes: { type: String, default: '' },
+      // G16: proposals are answered by the other person, then either side can check in
+      status: { type: String, enum: ['proposed', 'accepted', 'declined'], default: undefined },
+      respondedAt: { type: Date, default: undefined },
+      scheduledFor: { type: Date, default: undefined },
+      arrivals: {
+        type: [
+          {
+            _id: false,
+            user: { type: mongoose.Schema.Types.ObjectId, ref: 'User' },
+            name: { type: String, default: '' },
+            arrivedAt: { type: Date, default: Date.now },
+          },
+        ],
+        default: undefined,
+      },
     },
     replyTo: {
       messageId: {

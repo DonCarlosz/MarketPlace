@@ -21,6 +21,8 @@ import {
   deleteMessage,
   toggleReaction,
   markVoicePlayed,
+  respondToMeetup,
+  checkInMeetup,
 } from '../controllers/chatController.js';
 import { protect } from '../middleware/auth.js';
 import { aiLimiter } from '../middleware/rateLimiter.js';
@@ -49,6 +51,10 @@ router.patch('/messages/:id/played', markVoicePlayed);
 
 // In-Chat Offer Response
 router.patch('/messages/:id/offer', respondToOffer);
+
+// Safe meetup: accept / decline and "I've arrived" check-in
+router.patch('/messages/:id/meetup', respondToMeetup);
+router.post('/messages/:id/arrived', checkInMeetup);
 
 // Message request acceptance, decline & chat deletion
 router.patch('/conversations/:id/accept', acceptConversation);

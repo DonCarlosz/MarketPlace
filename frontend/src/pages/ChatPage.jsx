@@ -25,6 +25,10 @@ import MessageTicks from '../components/chat/MessageTicks';
 import MessageActionSheet from '../components/chat/MessageActionSheet';
 import ListingStatusChip from '../components/chat/ListingStatusChip';
 import ListingThumb from '../components/chat/ListingThumb';
+import SafetyLangToggle from '../components/SafetyLangToggle';
+import useSafetyLang from '../hooks/useSafetyLang';
+import { safetyCopy, chatFlagText } from '../utils/safetyCopy';
+import { SITE_URL } from '../utils/seo';
 import {
   formatBubbleTime,
   formatDateSeparator,
@@ -85,6 +89,11 @@ import {
   ArrowDown,
   Pause,
   Play,
+  Share2,
+  Navigation,
+  Clock,
+  Copy,
+  Flag,
 } from 'lucide-react';
 
 const DRAFTS_STORAGE_KEY = 'obuy_chat_drafts_v1';
@@ -132,6 +141,32 @@ const LEGACY_SCAM_PATTERN =
 const DEFAULT_SAFETY_NOTE =
  'Stay safe: never pay transport fees or send money before inspecting in person. Keep deals in oBuy chat.';
 const SENDER_SAFETY_NOTE = 'A safety tip is shown with this message. Keep payments and contact details in oBuy chat.';
+
+// G16 meetup helpers (mirror backend/src/services/meetupService.js)
+const MEETUP_FOLLOW_UP_AFTER_MS = 60 * 60 * 1000;
+const MEETUP_FOLLOW_UP_DISMISSED_KEY = 'obuy_meetup_followup_dismissed';
+const meetupStatusOf = (meetup) =>
+  meetup?.status === 'accepted' || meetup?.status === 'declined' ? meetup.status : 'proposed';
+const isMeetupFollowUpDue = (meetup, now = Date.now()) => {
+  if (meetupStatusOf(meetup) !== 'accepted') return false;
+  if (Array.isArray(meetup.arrivals) && meetup.arrivals.length > 0) return true;
+  const when = meetup.scheduledFor ? new Date(meetup.scheduledFor).getTime() : NaN;
+  return Number.isFinite(when) && now >= when + MEETUP_FOLLOW_UP_AFTER_MS;
+};
+const formatMeetupTime = (value) => {
+  if (!value) return '';
+  const d = new Date(value);
+  if (Number.isNaN(d.getTime())) return '';
+  return d.toLocaleString('en-NG', { weekday: 'short', day: 'numeric', month: 'short', hour: 'numeric', minute: '2-digit', hour12: true });
+};
+const readDismissedFollowUps = () => {
+  try {
+    const raw = JSON.parse(localStorage.getItem(MEETUP_FOLLOW_UP_DISMISSED_KEY) || '[]');
+    return Array.isArray(raw) ? raw.slice(-50) : [];
+  } catch {
+    return [];
+  }
+};
 
 export default function ChatPage() {
   const { user, openAuthModal } = useAuth();
@@ -211,6 +246,12 @@ export default function ChatPage() {
  // Safe Meetup Spot Preset Modal State
  const [meetupModalOpen, setMeetupModalOpen] = useState(false);
  const [meetupSubmitting, setMeetupSubmitting] = useState(false);
+ const [meetupWhen, setMeetupWhen] = useState('');
+ const [meetupBusyId, setMeetupBusyId] = useState(null);
+ const [shareMeetupMsg, setShareMeetupMsg] = useState(null);
+ const [dismissedFollowUps, setDismissedFollowUps] = useState(readDismissedFollowUps);
+ const [safetyLang] = useSafetyLang();
+ const sc = safetyCopy(safetyLang);
  const [smartSpots, setSmartSpots] = useState([]);
  const [loadingSmartSpots, setLoadingSmartSpots] = useState(false);
  const [locationStatus, setLocationStatus] = useState('idle'); // 'detecting' | 'gps' | 'fallback' | 'manual'
@@ -2443,6 +2484,9 @@ export default function ChatPage() {
  distance: spot.distance,
  lat: spot.lat,
  lng: spot.lng,
+ ...(meetupWhen && !Number.isNaN(new Date(meetupWhen).getTime())
+ ? { scheduledFor: new Date(meetupWhen).toISOString() }
+ : {}),
  },
  });
 
@@ -2452,6 +2496,7 @@ export default function ChatPage() {
  return [...prev, res.data.message];
  });
  setMeetupModalOpen(false);
+ setMeetupWhen('');
  }
  } catch (err) {
  showToast(err.response?.data?.message || 'Failed to send meetup proposal.', 'error');
@@ -2459,6 +2504,103 @@ export default function ChatPage() {
  setMeetupSubmitting(false);
  }
  };
+
+ // Accept / decline, check-in: swap in the updated card and append the system pill once
+ const applyMeetupResult = (data) => {
+ if (!data?.message?._id) return;
+ setMessages((prev) => {
+ let next = prev.map((m) => (m._id === data.message._id ? data.message : m));
+ if (data.systemMessage?._id && !next.some((m) => m._id === data.systemMessage._id)) {
+ next = [...next, data.systemMessage];
+ }
+ return next;
+ });
+ };
+
+ const handleRespondMeetup = async (msg, action) => {
+ if (!msg?._id || meetupBusyId) return;
+ setMeetupBusyId(msg._id);
+ try {
+ const res = await API.patch(`/chat/messages/${msg._id}/meetup`, { action });
+ if (res.data?.success) {
+ applyMeetupResult(res.data);
+ if (action === 'accept') hapticSuccess();
+ }
+ } catch (err) {
+ showToast(err.response?.data?.message || 'Could not update this meetup.', 'error');
+ } finally {
+ setMeetupBusyId(null);
+ }
+ };
+
+ const handleMeetupArrived = async (msg) => {
+ if (!msg?._id || meetupBusyId) return;
+ setMeetupBusyId(msg._id);
+ try {
+ const res = await API.post(`/chat/messages/${msg._id}/arrived`);
+ if (res.data?.success) {
+ applyMeetupResult(res.data);
+ hapticSuccess();
+ showToast(`${otherUser?.name?.split(' ')[0] || 'They'} can see that you have arrived.`, 'success');
+ }
+ } catch (err) {
+ showToast(err.response?.data?.message || 'Could not check you in.', 'error');
+ } finally {
+ setMeetupBusyId(null);
+ }
+ };
+
+ const buildMeetupSummary = (msg) => {
+ const meetup = msg?.meetup || {};
+ const role = isConvSeller(activeConversation) ? 'buyer' : 'seller';
+ const title = activeConversation?.listing?.title || 'an item';
+ const spot = [meetup.spotName, meetup.address].filter(Boolean).join(', ') || 'a public spot';
+ const when = formatMeetupTime(meetup.scheduledFor);
+ const link = activeListingId ? `${SITE_URL}/listing/${activeListingId}` : SITE_URL;
+ return `I am meeting a ${role} from oBuy for ${title} at ${spot}${when ? ` (${when})` : ''}. Link: ${link}`;
+ };
+
+ const handleNativeShareMeetup = async (msg) => {
+ const text = buildMeetupSummary(msg);
+ try {
+ await navigator.share({ title: 'My oBuy meetup', text });
+ setShareMeetupMsg(null);
+ } catch (err) {
+ if (err?.name !== 'AbortError') showToast('Sharing is not available here. Try WhatsApp or Copy.', 'info');
+ }
+ };
+
+ const handleCopyMeetup = async (msg) => {
+ const text = buildMeetupSummary(msg);
+ try {
+ await navigator.clipboard.writeText(text);
+ showToast('Meetup details copied.', 'success');
+ setShareMeetupMsg(null);
+ } catch {
+ showToast('Could not copy. Long-press the text to copy it.', 'error');
+ }
+ };
+
+ const dismissFollowUp = (messageId) => {
+ setDismissedFollowUps((prev) => {
+ const next = [...prev.filter((id) => id !== messageId), messageId].slice(-50);
+ try {
+ localStorage.setItem(MEETUP_FOLLOW_UP_DISMISSED_KEY, JSON.stringify(next));
+ } catch {
+ // ignore storage errors
+ }
+ return next;
+ });
+ };
+
+ // Only the newest confirmed meetup in this chat carries the follow-up strip
+ const latestAcceptedMeetupId = useMemo(() => {
+ for (let idx = messages.length - 1; idx >= 0; idx -= 1) {
+ const m = messages[idx];
+ if (m?.messageType === 'meetup_proposal' && meetupStatusOf(m.meetup) === 'accepted') return m._id;
+ }
+ return null;
+ }, [messages]);
 
  // Trigger smart meetup discovery when modal opens
  useEffect(() => {
@@ -3552,9 +3694,12 @@ export default function ChatPage() {
  </div>
 
  {safetyExpanded && (
- <p className="text-[11px] text-emerald-900 leading-snug pt-1 border-t border-emerald-200/70">
- <strong>Safety Rule:</strong> Inspect the item in person at a busy public spot before paying. Never wire advance transport or commitment fees.
+ <div className="flex items-start justify-between gap-2 pt-1 border-t border-emerald-200/70">
+ <p className="text-[11px] text-emerald-900 leading-snug">
+ <strong>{sc.chatRuleLabel}</strong> {sc.chatRule}
  </p>
+ <SafetyLangToggle tone="emerald" className="shrink-0 mt-0.5" />
+ </div>
  )}
  </div>
 
@@ -4126,45 +4271,177 @@ export default function ChatPage() {
  );
  }
 
- // 3. Safe Meetup Proposal Card
+ // 3. Safe Meetup Proposal Card (G16: confirm, share with someone you trust, check in)
  if (msg.messageType === 'meetup_proposal') {
+ const meetup = msg.meetup || {};
+ const meetupStatus = meetupStatusOf(meetup);
+ const arrivals = Array.isArray(meetup.arrivals) ? meetup.arrivals : [];
+ const myArrival = arrivals.find((a) => String(a.user?._id || a.user) === currentUserId);
+ const whenLabel = formatMeetupTime(meetup.scheduledFor);
+ const cardBusy = meetupBusyId === msg._id;
+ const canAnswer = meetupStatus === 'proposed' && !isMe && !isSelfConversation && !msg._optimisticStatus;
+ const amBuyer = !isConvSeller(activeConversation);
+ const showFollowUp =
+ amBuyer &&
+ msg._id === latestAcceptedMeetupId &&
+ !dismissedFollowUps.includes(msg._id) &&
+ isMeetupFollowUpDue(meetup);
+ const statusChip =
+ meetupStatus === 'accepted'
+ ? { label: 'Confirmed', cls: 'bg-emerald-600 text-white' }
+ : meetupStatus === 'declined'
+ ? { label: 'Declined', cls: 'bg-slate-200 text-slate-600' }
+ : { label: 'Proposed', cls: 'bg-white text-emerald-800 border border-emerald-200' };
  return renderBubbleWrapper(
+ <div className={`flex flex-col gap-1.5 ${isMe ? 'items-end' : 'items-start'}`}>
  <div
  className={`w-[270px] sm:w-[320px] max-w-[88vw] rounded-2xl overflow-hidden border bg-white text-slate-900 ${
  isMe ? 'border-brand-200/90' : 'border-slate-200'
- }`}
+ } ${meetupStatus === 'declined' ? 'opacity-75' : ''}`}
  >
- <div className="flex items-center gap-1.5 px-3.5 py-2.5 bg-emerald-50/80 border-b border-emerald-100 text-xs font-bold text-emerald-900">
+ <div className="flex items-center justify-between gap-2 px-3.5 py-2.5 bg-emerald-50/80 border-b border-emerald-100 text-xs font-bold text-emerald-900">
+ <span className="flex items-center gap-1.5 min-w-0">
  <MapPin className="w-3.5 h-3.5 text-blue-500 shrink-0" />
- <span>Safe Public Exchange Spot</span>
+ <span className="truncate">Safe meetup spot</span>
+ </span>
+ <span className={`shrink-0 px-2 py-0.5 rounded-full text-[10px] font-bold ${statusChip.cls}`}>{statusChip.label}</span>
  </div>
 
  <div className="p-3.5 space-y-2">
  <div className="space-y-0.5">
- <span className="font-black text-sm text-slate-900 block">
- {msg.meetup?.spotName || 'Designated Public Location'}
+ <span className={`font-black text-sm text-slate-900 block ${meetupStatus === 'declined' ? 'line-through decoration-slate-400' : ''}`}>
+ {meetup.spotName || 'Designated Public Location'}
  </span>
- {msg.meetup?.address && (
- <span className="block text-xs text-slate-600">
- {msg.meetup.address}
+ {meetup.address && <span className="block text-xs text-slate-600">{meetup.address}</span>}
+ {(whenLabel || meetup.distance) && (
+ <span className="flex items-center gap-2 text-[11px] text-slate-500 font-semibold pt-0.5">
+ {whenLabel && (
+ <span className="inline-flex items-center gap-1">
+ <Clock className="w-3 h-3 text-slate-400" />
+ {whenLabel}
  </span>
  )}
- {msg.meetup?.distance && (
- <span className="text-[11px] text-slate-500 font-semibold block pt-0.5">
- {msg.meetup.distance}
+ {meetup.distance && <span>{meetup.distance}</span>}
  </span>
  )}
  </div>
 
- <p className="text-[11px] text-slate-500 leading-relaxed pt-2 border-t border-slate-100">
- Inspect item in person before making payment. Never wire funds upfront.
+ {canAnswer && (
+ <div className="grid grid-cols-2 gap-2 pt-1">
+ <button
+ type="button"
+ disabled={cardBusy}
+ onClick={() => handleRespondMeetup(msg, 'decline')}
+ className="py-2 rounded-xl border border-slate-200 text-slate-700 text-xs font-bold hover:bg-slate-50 transition cursor-pointer disabled:opacity-60"
+ >
+ Decline
+ </button>
+ <button
+ type="button"
+ disabled={cardBusy}
+ onClick={() => handleRespondMeetup(msg, 'accept')}
+ className="py-2 rounded-xl bg-emerald-600 hover:bg-emerald-700 text-white text-xs font-bold transition cursor-pointer disabled:opacity-60 inline-flex items-center justify-center gap-1"
+ >
+ {cardBusy ? <Loader2 className="w-3.5 h-3.5 animate-spin" /> : <Check className="w-3.5 h-3.5" />}
+ Accept
+ </button>
+ </div>
+ )}
+ {meetupStatus === 'proposed' && isMe && !isSelfConversation && (
+ <p className="text-[11px] text-slate-500">Waiting for {otherUser?.name?.split(' ')[0] || 'them'} to confirm.</p>
+ )}
+
+ {meetupStatus === 'accepted' && (
+ <div className="space-y-2 pt-1">
+ <div className="grid grid-cols-2 gap-2">
+ <button
+ type="button"
+ onClick={() => setShareMeetupMsg(msg)}
+ className="py-2 rounded-xl border border-slate-200 text-slate-800 text-xs font-bold hover:bg-slate-50 transition cursor-pointer inline-flex items-center justify-center gap-1.5"
+ >
+ <Share2 className="w-3.5 h-3.5 text-slate-500" />
+ Share meetup
+ </button>
+ <button
+ type="button"
+ disabled={Boolean(myArrival) || cardBusy || isSelfConversation}
+ onClick={() => handleMeetupArrived(msg)}
+ className={`py-2 rounded-xl text-xs font-bold transition inline-flex items-center justify-center gap-1.5 ${
+ myArrival
+ ? 'bg-emerald-50 text-emerald-800 border border-emerald-200 cursor-default'
+ : 'bg-slate-900 hover:bg-slate-800 text-white cursor-pointer disabled:opacity-60'
+ }`}
+ >
+ {cardBusy ? (
+ <Loader2 className="w-3.5 h-3.5 animate-spin" />
+ ) : myArrival ? (
+ <Check className="w-3.5 h-3.5" />
+ ) : (
+ <Navigation className="w-3.5 h-3.5" />
+ )}
+ {myArrival ? 'Arrived' : "I've arrived"}
+ </button>
+ </div>
+ {arrivals.length > 0 && (
+ <div className="space-y-0.5">
+ {arrivals.map((a) => (
+ <p key={String(a.user?._id || a.user)} className="text-[11px] text-emerald-800 flex items-center gap-1">
+ <CheckCircle2 className="w-3 h-3 text-emerald-600 shrink-0" />
+ <span className="truncate">
+ {String(a.user?._id || a.user) === currentUserId ? 'You' : a.name || 'They'} arrived
+ {a.arrivedAt ? ` at ${new Date(a.arrivedAt).toLocaleTimeString('en-NG', { hour: 'numeric', minute: '2-digit', hour12: true })}` : ''}
+ </span>
  </p>
+ ))}
+ </div>
+ )}
+ </div>
+ )}
+
+ <p className="text-[11px] text-slate-500 leading-relaxed pt-2 border-t border-slate-100">{sc.meetupCardNote}</p>
 
  <div className="flex items-center justify-end gap-1 text-[10px] text-slate-400">
  <span>{timeLabel}</span>
  {isMe && <MessageTicks status={tickStatus} />}
  </div>
  </div>
+ </div>
+
+ {showFollowUp && (
+ <div className="w-[270px] sm:w-[320px] max-w-[88vw] px-3 py-2.5 rounded-2xl bg-white border border-slate-200 text-xs">
+ <div className="flex items-center justify-between gap-2">
+ <span className="font-bold text-slate-900">Did your meetup go well?</span>
+ <button
+ type="button"
+ onClick={() => dismissFollowUp(msg._id)}
+ aria-label="Dismiss"
+ className="p-0.5 rounded-full text-slate-400 hover:text-slate-700 hover:bg-slate-100 transition cursor-pointer"
+ >
+ <X className="w-3.5 h-3.5" />
+ </button>
+ </div>
+ <div className="flex items-center gap-2 mt-2">
+ {otherUserId && (
+ <Link
+ to={`/usr/${otherUserId}?review=1`}
+ className="flex-1 inline-flex items-center justify-center gap-1 py-1.5 rounded-xl bg-slate-900 hover:bg-slate-800 text-white font-bold transition"
+ >
+ <Star className="w-3.5 h-3.5" />
+ Leave a review
+ </Link>
+ )}
+ {activeListingId && (
+ <Link
+ to={`/listing/${activeListingId}?report=1`}
+ className="flex-1 inline-flex items-center justify-center gap-1 py-1.5 rounded-xl border border-slate-200 text-slate-700 hover:bg-slate-50 font-bold transition"
+ >
+ <Flag className="w-3.5 h-3.5 text-slate-500" />
+ Report an issue
+ </Link>
+ )}
+ </div>
+ </div>
+ )}
  </div>
  );
  }
@@ -4211,9 +4488,17 @@ export default function ChatPage() {
  msg.content &&
  LEGACY_SCAM_PATTERN.test(msg.content);
  const receiverSafetyNote = !isMe
- ? serverFlag?.message || (legacySuspicious ? DEFAULT_SAFETY_NOTE : '')
+ ? serverFlag
+ ? safetyLang === 'en'
+ ? serverFlag.message || chatFlagText(serverFlag, 'en')
+ : chatFlagText(serverFlag, safetyLang)
+ : legacySuspicious
+ ? safetyLang === 'en'
+ ? DEFAULT_SAFETY_NOTE
+ : sc.chatHigh
+ : ''
  : '';
- const senderSafetyNote = isMe && serverFlag ? SENDER_SAFETY_NOTE : '';
+ const senderSafetyNote = isMe && serverFlag ? (safetyLang === 'en' ? SENDER_SAFETY_NOTE : sc.chatSenderNote) : '';
 
  return renderBubbleWrapper(
  <div className={`flex flex-col ${isMe ? 'items-end' : 'items-start'}`}>
@@ -4236,7 +4521,8 @@ export default function ChatPage() {
  {receiverSafetyNote && (
  <div className="mt-1.5 max-w-[82vw] sm:max-w-[420px] px-2.5 py-2 rounded-xl bg-amber-50 border border-amber-200 text-amber-900 text-[11px] flex items-start gap-2">
  <ShieldAlert className="w-3.5 h-3.5 text-amber-600 shrink-0 mt-0.5" />
- <span className="leading-snug">{receiverSafetyNote}</span>
+ <span className="leading-snug flex-1">{receiverSafetyNote}</span>
+ <SafetyLangToggle tone="amber" className="shrink-0 -my-0.5" />
  </div>
  )}
  {senderSafetyNote && (
@@ -4797,6 +5083,54 @@ export default function ChatPage() {
  </form>
  </ResponsiveSheet>
 
+ {/* G16 Share meetup with someone you trust */}
+ <ResponsiveSheet
+ open={Boolean(shareMeetupMsg)}
+ onClose={() => setShareMeetupMsg(null)}
+ title="Share meetup"
+ description="Let someone you trust know where you are going"
+ maxWidth="max-w-md"
+ bodyClassName="px-5 pt-3 pb-6 sm:p-6 space-y-4"
+ >
+ {shareMeetupMsg && (
+ <>
+ <p className="p-3 rounded-2xl bg-slate-50 border border-slate-200 text-xs text-slate-700 leading-relaxed select-text break-words">
+ {buildMeetupSummary(shareMeetupMsg)}
+ </p>
+ <div className={`grid gap-2 ${typeof navigator !== 'undefined' && navigator.share ? 'grid-cols-3' : 'grid-cols-2'}`}>
+ {typeof navigator !== 'undefined' && navigator.share && (
+ <button
+ type="button"
+ onClick={() => handleNativeShareMeetup(shareMeetupMsg)}
+ className="py-2.5 rounded-xl bg-slate-900 hover:bg-slate-800 text-white text-xs font-bold inline-flex items-center justify-center gap-1.5 transition cursor-pointer"
+ >
+ <Share2 className="w-3.5 h-3.5" />
+ Share
+ </button>
+ )}
+ <a
+ href={`https://wa.me/?text=${encodeURIComponent(buildMeetupSummary(shareMeetupMsg))}`}
+ target="_blank"
+ rel="noopener noreferrer"
+ onClick={() => setShareMeetupMsg(null)}
+ className="py-2.5 rounded-xl border border-slate-200 text-slate-800 hover:bg-slate-50 text-xs font-bold inline-flex items-center justify-center gap-1.5 transition"
+ >
+ <MessageSquare className="w-3.5 h-3.5 text-emerald-600" />
+ WhatsApp
+ </a>
+ <button
+ type="button"
+ onClick={() => handleCopyMeetup(shareMeetupMsg)}
+ className="py-2.5 rounded-xl border border-slate-200 text-slate-800 hover:bg-slate-50 text-xs font-bold inline-flex items-center justify-center gap-1.5 transition cursor-pointer"
+ >
+ <Copy className="w-3.5 h-3.5 text-slate-500" />
+ Copy
+ </button>
+ </div>
+ </>
+ )}
+ </ResponsiveSheet>
+
  {/* Smart Geo-AI Safe Meetup Spot Sheet / Modal */}
  <ResponsiveSheet
  open={meetupModalOpen}
@@ -4837,6 +5171,21 @@ export default function ChatPage() {
  Select a well-known public exchange spot nearby so both parties can inspect safely before payment.
  </p>
  </div>
+
+ {/* Optional meetup time (shown on the card and in the shared summary) */}
+ <label className="flex items-center justify-between gap-3 text-xs">
+ <span className="font-semibold text-slate-600 flex items-center gap-1.5 shrink-0">
+ <Clock className="w-3.5 h-3.5 text-slate-400" />
+ When <span className="font-normal text-slate-400">(optional)</span>
+ </span>
+ <input
+ type="datetime-local"
+ value={meetupWhen}
+ min={new Date(Date.now() - new Date().getTimezoneOffset() * 60000).toISOString().slice(0, 16)}
+ onChange={(e) => setMeetupWhen(e.target.value)}
+ className="min-w-0 flex-1 max-w-[220px] px-2.5 py-1.5 rounded-xl border border-slate-200 bg-white text-slate-800 text-xs focus:outline-none focus:border-slate-400"
+ />
+ </label>
 
  {/* Location Status & Fallback Search Bar */}
  <div className="space-y-2">

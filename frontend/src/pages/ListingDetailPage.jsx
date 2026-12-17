@@ -1,5 +1,5 @@
 import React, { useState, useEffect } from 'react';
-import { useParams, useNavigate, Link } from 'react-router-dom';
+import { useParams, useNavigate, Link, useSearchParams } from 'react-router-dom';
 import API, { resolveMediaUrl } from '../services/api';
 import { listingDetailCache } from '../utils/routeCache';
 import { useAuth } from '../context/AuthContext';
@@ -13,6 +13,9 @@ import PhotoLightbox from '../components/PhotoLightbox';
 import ResponsiveSheet from '../components/ResponsiveSheet';
 import { hapticTap } from '../utils/haptics';
 import MarkSoldSheet from '../components/MarkSoldSheet';
+import SafetyLangToggle from '../components/SafetyLangToggle';
+import useSafetyLang from '../hooks/useSafetyLang';
+import { safetyCopy, safetyTipsFor } from '../utils/safetyCopy';
 import { categoryLabel, getSpecKeysForCategory, getSpecLabel, isPhysicalMode } from '../shared/taxonomy';
 import { formatPlace } from '../shared/nigeria';
 import { buildWhatsAppShareUrl, shareOrDownloadStatusCard, listingShareUrl } from '../utils/shareCard';
@@ -86,6 +89,19 @@ export default function ListingDetailPage() {
  const [shareSheetOpen, setShareSheetOpen] = useState(false);
  const [cardBusy, setCardBusy] = useState(false);
  const [markSoldOpen, setMarkSoldOpen] = useState(false);
+ const [safetyLang] = useSafetyLang();
+ const sc = safetyCopy(safetyLang);
+ const [searchParams, setSearchParams] = useSearchParams();
+
+ // Deep link from chat "Report an issue": /listing/:id?report=1 opens the report sheet once
+ useEffect(() => {
+ if (searchParams.get('report') !== '1') return;
+ setReportModalOpen(true);
+ const next = new URLSearchParams(searchParams);
+ next.delete('report');
+ setSearchParams(next, { replace: true });
+ // eslint-disable-next-line react-hooks/exhaustive-deps
+ }, [searchParams]);
 
  const handleToggleOwnStatus = async () => {
  if (!listing?._id) return;
@@ -667,7 +683,7 @@ export default function ListingDetailPage() {
  )}
  </div>
 
- <div className="pt-2.5 border-t border-slate-100 flex items-center justify-between text-xs text-slate-500">
+ <div data-ai-avoid className="pt-2.5 border-t border-slate-100 flex items-center justify-between text-xs text-slate-500">
  {!isOwnListing ? (
  <button
  type="button"
@@ -795,7 +811,7 @@ export default function ListingDetailPage() {
  <div className="flex items-center justify-between gap-3">
  <div className="flex items-center gap-2 text-emerald-900 font-bold text-xs uppercase tracking-wider">
  <Shield className="w-4 h-4 text-emerald-700 shrink-0" />
- <span>Inspect before you pay</span>
+ <span>{sc.bandTitle}</span>
  </div>
  <button
  type="button"
@@ -805,13 +821,11 @@ export default function ListingDetailPage() {
  }}
  className="text-[11px] font-bold text-emerald-800 hover:text-emerald-950 underline decoration-emerald-300 underline-offset-2 transition-colors cursor-pointer shrink-0"
  >
- Safety tips
+ {sc.bandLink}
  </button>
  </div>
  <p className="text-xs text-emerald-900/90 leading-relaxed">
- {listing.mode === 'service'
- ? 'Agree the scope and price in chat, then pay only when you are satisfied with the work.'
- : 'Meet in a busy public place and check the item in person before you send any money.'}
+ {listing.mode === 'service' ? sc.bandService : sc.bandGoods}
  </p>
  </section>
  </div>
@@ -1140,22 +1154,16 @@ export default function ListingDetailPage() {
  <ResponsiveSheet
  open={safetyTipsOpen}
  onClose={() => setSafetyTipsOpen(false)}
- title="Safety tips"
- description="Simple rules for every oBuy meetup"
+ title={sc.tipsTitle}
+ description={sc.tipsDescription}
  maxWidth="max-w-md"
  bodyClassName="px-5 pt-3 pb-6 sm:p-6"
  >
+ <div className="flex justify-end -mt-1 mb-3">
+ <SafetyLangToggle />
+ </div>
  <ol className="space-y-3.5">
- {[
- 'Meet in a busy, well-lit public place, like a mall or bank plaza.',
- listing.mode === 'service'
- ? 'Agree the scope of work and check it is done well before sending any money.'
- : 'Inspect and test the item thoroughly before sending any money.',
- listing.mode === 'service'
- ? 'Never pay transport fees, commitment fees or deposits before meeting the provider.'
- : 'Never pay transport fees, commitment fees or deposits before seeing the item.',
- 'Verify bank transfers inside your own banking app. Never trust SMS alerts or screenshots alone.',
- ].map((tip, idx) => (
+ {safetyTipsFor(safetyLang, listing.mode).map((tip, idx) => (
  <li key={idx} className="flex items-start gap-3">
  <span className="w-5 h-5 rounded-full bg-emerald-50 border border-emerald-200 text-emerald-800 text-[11px] font-bold flex items-center justify-center shrink-0 mt-px">
  {idx + 1}
@@ -1169,7 +1177,7 @@ export default function ListingDetailPage() {
  onClick={() => setSafetyTipsOpen(false)}
  className="mt-5 w-full py-2.5 text-xs font-bold text-slate-700 border border-slate-200 hover:bg-slate-50 rounded-xl transition cursor-pointer"
  >
- Got it
+ {sc.gotIt}
  </button>
  </ResponsiveSheet>
 

@@ -13,6 +13,8 @@ import {
   confirmListingAvailable,
   getListingBuyers,
   markListingSold,
+  bumpListing,
+  getMyListingStats,
 } from '../controllers/listingController.js';
 import { protect, optionalAuth } from '../middleware/auth.js';
 import { createListingLimiter } from '../middleware/rateLimiter.js';
@@ -21,6 +23,7 @@ const router = express.Router();
 
 router.get('/', optionalAuth, getListings);
 router.get('/user/my-listings', protect, getMyListings);
+router.get('/mine/stats', protect, getMyListingStats);
 router.get('/user/favorites', protect, getFavorites);
 router.get('/:id', optionalAuth, getListingById);
 router.post('/', protect, createListingLimiter, createListing);
@@ -33,5 +36,6 @@ router.post('/:id/renew', protect, renewListing);
 router.post('/:id/confirm-available', protect, confirmListingAvailable);
 router.get('/:id/buyers', protect, getListingBuyers);
 router.post('/:id/mark-sold', protect, markListingSold);
+router.post('/:id/bump', protect, bumpListing);
 
 export default router;

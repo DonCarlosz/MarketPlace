@@ -38,7 +38,26 @@ import {
  SlidersHorizontal,
  Share2,
  RotateCcw,
+ Eye,
+ ArrowUp,
 } from 'lucide-react';
+
+const BUMP_COOLDOWN_MS = 7 * 24 * 60 * 60 * 1000;
+
+// Days left until this listing can be bumped again (0 means ready)
+function bumpDaysLeft(listing, now = Date.now()) {
+ const base = new Date(listing?.bumpedAt || listing?.createdAt || 0).getTime();
+ if (!Number.isFinite(base) || base <= 0) return 0;
+ const left = base + BUMP_COOLDOWN_MS - now;
+ return left > 0 ? Math.ceil(left / (24 * 60 * 60 * 1000)) : 0;
+}
+
+function compactCount(n) {
+ const v = Number(n) || 0;
+ if (v >= 10000) return `${Math.round(v / 1000)}k`;
+ if (v >= 1000) return `${(v / 1000).toFixed(1).replace(/\.0$/, '')}k`;
+ return String(v);
+}
 
 export default function ProfilePage() {
  const { userId } = useParams();
@@ -71,6 +90,9 @@ export default function ProfilePage() {
  }); // 'active' | 'favorites' | 'sold' | 'reviews'
  const [markSoldListing, setMarkSoldListing] = useState(null);
  const [lifecycleBusyId, setLifecycleBusyId] = useState(null);
+ // G17 owner insights and G18 weekly bump
+ const [listingStats, setListingStats] = useState({});
+ const [bumpBusyId, setBumpBusyId] = useState(null);
 
  // Edit Profile State
  const [editing, setEditing] = useState(false);
@@ -476,6 +498,48 @@ export default function ProfilePage() {
  const mergeListing = (updated) => {
  if (!updated?._id) return;
  setListings((prev) => prev.map((item) => (item._id === updated._id ? { ...item, ...updated } : item)));
+ };
+
+ // Private 7 day numbers for the owner's own active listings
+ const activeIdsKey = isOwnProfile
+ ? listings
+ .filter((l) => l.status === 'active')
+ .map((l) => l._id)
+ .sort()
+ .join(',')
+ : '';
+ useEffect(() => {
+ if (!isOwnProfile || !currentUserId || !activeIdsKey) return undefined;
+ let cancelled = false;
+ API.get('/listings/mine/stats')
+ .then((res) => {
+ if (!cancelled && res.data?.success) setListingStats(res.data.stats || {});
+ })
+ .catch(() => {});
+ return () => {
+ cancelled = true;
+ };
+ }, [isOwnProfile, currentUserId, activeIdsKey]);
+
+ const handleBumpListing = async (listingId) => {
+ if (bumpBusyId) return;
+ setBumpBusyId(listingId);
+ try {
+ const res = await API.post(`/listings/${listingId}/bump`);
+ if (res.data?.success) {
+ mergeListing({ _id: listingId, bumpedAt: res.data.bumpedAt });
+ showToast('Bumped to the top of Newest. You can bump it again in 7 days.', 'success');
+ }
+ } catch (err) {
+ const data = err.response?.data;
+ if (data?.code === 'bump_cooldown' && data.nextBumpAt) {
+ // Server knows better (another device bumped it): sync the timer
+ mergeListing({ _id: listingId, bumpedAt: new Date(new Date(data.nextBumpAt).getTime() - BUMP_COOLDOWN_MS).toISOString() });
+ }
+ showToast(data?.message || 'Could not bump this listing.', 'error');
+ } finally {
+ setBumpBusyId(null);
+ }
  };
 
  // Goods lifecycle (never shown for services)
@@ -1180,6 +1244,9 @@ export default function ProfilePage() {
  listing.mode === 'second-hand' &&
  Boolean(listing.stillAvailablePromptedAt);
  const busy = lifecycleBusyId === listing._id;
+ const showInsights = tab === 'active' && isOwnProfile && !expired && listing.status === 'active';
+ const stats = showInsights ? listingStats[listing._id] : null;
+ const daysLeft = showInsights ? bumpDaysLeft(listing) : 0;
  return (
  <div key={listing._id} className="flex flex-col gap-1.5">
  <div className={expired ? 'opacity-55' : ''}>
@@ -1218,6 +1285,52 @@ export default function ProfilePage() {
  {busy ? <Loader2 className="w-3 h-3 animate-spin" /> : <RotateCcw className="w-3 h-3" />}
  <span>Renew</span>
  </button>
+ </div>
+ )}
+ {showInsights && (
+ <div className="px-2 py-1.5 rounded-lg bg-white border border-slate-200 text-[11px] text-slate-500 space-y-1">
+ <div className="flex items-center justify-between gap-1.5">
+ <span className="flex items-center gap-2 min-w-0 tabular-nums" title="Views, saves and chats in the last 7 days">
+ <span className="inline-flex items-center gap-0.5" aria-label="Views in the last 7 days">
+ <Eye className="w-3 h-3 text-slate-400" />
+ {stats ? compactCount(stats.views7d) : '-'}
+ </span>
+ <span className="inline-flex items-center gap-0.5" aria-label="Saves">
+ <Heart className="w-3 h-3 text-slate-400" />
+ {stats ? compactCount(stats.saves) : '-'}
+ </span>
+ <span className="inline-flex items-center gap-0.5" aria-label="Chats in the last 7 days">
+ <MessageSquare className="w-3 h-3 text-slate-400" />
+ {stats ? compactCount(stats.chats7d) : '-'}
+ </span>
+ </span>
+ <span className="text-[10px] font-semibold text-slate-400 shrink-0">7d</span>
+ </div>
+ <div className="flex items-center justify-between gap-1.5 pt-1 border-t border-slate-100">
+ {daysLeft > 0 ? (
+ <span className="text-slate-400 whitespace-nowrap">Next bump in {daysLeft}d</span>
+ ) : (
+ <button
+ type="button"
+ disabled={bumpBusyId === listing._id}
+ onClick={() => handleBumpListing(listing._id)}
+ className="inline-flex items-center gap-1 font-bold text-slate-900 hover:text-brand-600 transition cursor-pointer disabled:opacity-60"
+ title="Move this listing to the top of Newest. Free once a week."
+ >
+ {bumpBusyId === listing._id ? <Loader2 className="w-3 h-3 animate-spin" /> : <ArrowUp className="w-3 h-3" />}
+ <span>Bump</span>
+ </button>
+ )}
+ </div>
+ {stats?.tip === 'more_photos' && (
+ <Link
+ to={`/edit/${listing._id}`}
+ className="flex items-start gap-1 text-[10.5px] leading-snug font-semibold text-brand-600 hover:text-brand-700"
+ >
+ <ImageIcon className="w-3 h-3 shrink-0 mt-px" />
+ <span>Add more photos to get more replies</span>
+ </Link>
+ )}
  </div>
  )}
  {askStillAvailable && (

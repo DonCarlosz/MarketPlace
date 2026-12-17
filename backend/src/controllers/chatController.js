@@ -10,6 +10,12 @@ import { isSafeImageUrl } from '../utils/sanitize.js';
 import { isUserOnline } from '../sockets/chatSocket.js';
 import { scoreChatMessage, toSafetyFlag } from '../utils/chatSafety.js';
 import { touchListingActivity } from '../services/listingLifecycleService.js';
+import {
+  sanitizeMeetupInput,
+  canRespondToMeetup,
+  canCheckIn,
+  buildArrivalText,
+} from '../services/meetupService.js';
 
 const ALLOWED_REACTION_EMOJIS = new Set(['👍', '❤️', '😂', '🤝', '🙏', '🔥', '😮', '😢']);
 const EDIT_WINDOW_MS = 15 * 60 * 1000; // 15 minutes
@@ -642,9 +648,10 @@ export const sendMessage = async (req, res, next) => {
         content = `Price Offer: ₦${amount.toLocaleString()}${cleanOffer.note ? ` ("${cleanOffer.note}")` : ''}`;
       }
     } else if (messageType === 'meetup_proposal') {
-      if (!meetup?.spotName || typeof meetup.spotName !== 'string') {
+      if (!meetup?.spotName || typeof meetup.spotName !== 'string' || !meetup.spotName.trim()) {
         return res.status(400).json({ success: false, message: 'Meetup spot name is required' });
       }
+      meetup = sanitizeMeetupInput(meetup);
       if (!content.trim()) {
         content = `Suggested Public Meetup: ${meetup.spotName}${meetup.address ? ` (${meetup.address})` : ''}`;
       }
@@ -1588,6 +1595,158 @@ export const markVoicePlayed = async (req, res, next) => {
     }
 
     res.json({ success: true, message: populated });
+  } catch (error) {
+    next(error);
+  }
+};
+
+// ---------------------------------------------------------------------------
+// G16: Safe meetup answers and arrival check-in
+// ---------------------------------------------------------------------------
+
+const MEETUP_ERROR = {
+  not_found: [404, 'Meetup proposal not found.'],
+  own_proposal: [403, 'The other person answers your meetup suggestion.'],
+  already_answered: [409, 'This meetup suggestion has already been answered.'],
+  not_accepted: [400, 'Check in is available once the meetup is accepted.'],
+  already_arrived: [409, 'You already checked in for this meetup.'],
+};
+
+const sendMeetupError = (res, code) => {
+  const [status, message] = MEETUP_ERROR[code] || [400, 'Could not update this meetup.'];
+  return res.status(status).json({ success: false, code, message });
+};
+
+const loadMeetupContext = async (req) => {
+  const message = await Message.findById(req.params.id);
+  if (!message || message.messageType !== 'meetup_proposal' || message.deletedForEveryone) return { message: null };
+  const conversation = await Conversation.findById(message.conversation).populate('listing', 'title seller');
+  const userIdStr = req.user._id.toString();
+  const isParticipant = conversation?.participants.some((p) => p.toString() === userIdStr);
+  return { message, conversation, isParticipant, userIdStr };
+};
+
+// @desc    Accept or decline a meetup suggestion (the receiver only)
+// @route   PATCH /api/chat/messages/:id/meetup   body: { action: 'accept' | 'decline' }
+export const respondToMeetup = async (req, res, next) => {
+  try {
+    const action = req.body?.action;
+    if (!['accept', 'decline'].includes(action)) {
+      return res.status(400).json({ success: false, message: 'Invalid action' });
+    }
+    const { message, conversation, isParticipant, userIdStr } = await loadMeetupContext(req);
+    if (!message) return sendMeetupError(res, 'not_found');
+    if (!isParticipant) return res.status(403).json({ success: false, message: 'Unauthorized' });
+    const check = canRespondToMeetup(message, req.user._id);
+    if (!check.ok) return sendMeetupError(res, check.code);
+
+    const nextStatus = action === 'accept' ? 'accepted' : 'declined';
+    // Atomic: one answer wins even with a double tap or two open tabs
+    const claimed = await Message.findOneAndUpdate(
+      {
+        _id: message._id,
+        sender: { $ne: req.user._id },
+        $or: [{ 'meetup.status': 'proposed' }, { 'meetup.status': { $exists: false } }, { 'meetup.status': null }],
+      },
+      { $set: { 'meetup.status': nextStatus, 'meetup.respondedAt': new Date() } },
+      { new: true }
+    );
+    if (!claimed) return sendMeetupError(res, 'already_answered');
+
+    const actingUser = await User.findById(req.user._id).select('name avatar').lean();
+    const spot = message.meetup?.spotName || 'the meetup spot';
+    const systemMsg = await Message.create({
+      conversation: conversation._id,
+      sender: req.user._id,
+      content: action === 'accept' ? `Meetup confirmed at ${spot}` : `Meetup at ${spot} was declined`,
+      messageType: 'system',
+      readBy: [req.user._id],
+    });
+    conversation.lastMessage = systemMsg._id;
+    conversation.lastMessageAt = new Date();
+    if (conversation.status === 'pending') conversation.status = 'accepted';
+    await conversation.save();
+
+    const populatedMessage = await Message.findById(message._id).populate('sender', 'name avatar');
+    const populatedSystem = await Message.findById(systemMsg._id).populate('sender', 'name avatar');
+    const io = req.app.get('io');
+    const otherParticipantId = conversation.participants.find((p) => p.toString() !== userIdStr);
+    if (io) {
+      io.to(`conv_${conversation._id}`).emit('message_updated', populatedMessage);
+      io.to(`conv_${conversation._id}`).emit('receive_message', populatedSystem);
+    }
+    emitUserNotification(io, otherParticipantId, {
+      conversationId: conversation._id.toString(),
+      message: populatedSystem,
+      senderId: userIdStr,
+      senderName: actingUser?.name || 'oBuy Member',
+      senderAvatar: actingUser?.avatar || '',
+      listingTitle: conversation.listing?.title || 'oBuy Listing',
+      preview: populatedSystem.content,
+      messageType: 'system',
+      isRequest: false,
+      createdAt: populatedSystem.createdAt,
+    });
+
+    res.json({ success: true, message: populatedMessage, systemMessage: populatedSystem });
+  } catch (error) {
+    next(error);
+  }
+};
+
+// @desc    "I've arrived" check-in on an accepted meetup (either side, once each)
+// @route   POST /api/chat/messages/:id/arrived
+export const checkInMeetup = async (req, res, next) => {
+  try {
+    const { message, conversation, isParticipant, userIdStr } = await loadMeetupContext(req);
+    if (!message) return sendMeetupError(res, 'not_found');
+    if (!isParticipant) return res.status(403).json({ success: false, message: 'Unauthorized' });
+    const check = canCheckIn(message, req.user._id);
+    if (!check.ok) return sendMeetupError(res, check.code);
+
+    const actingUser = await User.findById(req.user._id).select('name avatar').lean();
+    const firstName = String(actingUser?.name || 'oBuy member').split(' ')[0];
+    const arrivedAt = new Date();
+    const claimed = await Message.findOneAndUpdate(
+      { _id: message._id, 'meetup.status': 'accepted', 'meetup.arrivals.user': { $ne: req.user._id } },
+      { $push: { 'meetup.arrivals': { user: req.user._id, name: firstName, arrivedAt } } },
+      { new: true }
+    );
+    if (!claimed) return sendMeetupError(res, 'already_arrived');
+
+    const systemMsg = await Message.create({
+      conversation: conversation._id,
+      sender: req.user._id,
+      content: buildArrivalText(firstName, message.meetup),
+      messageType: 'system',
+      readBy: [req.user._id],
+    });
+    conversation.lastMessage = systemMsg._id;
+    conversation.lastMessageAt = arrivedAt;
+    await conversation.save();
+
+    const populatedMessage = await Message.findById(message._id).populate('sender', 'name avatar');
+    const populatedSystem = await Message.findById(systemMsg._id).populate('sender', 'name avatar');
+    const io = req.app.get('io');
+    const otherParticipantId = conversation.participants.find((p) => p.toString() !== userIdStr);
+    if (io) {
+      io.to(`conv_${conversation._id}`).emit('message_updated', populatedMessage);
+      io.to(`conv_${conversation._id}`).emit('receive_message', populatedSystem);
+    }
+    emitUserNotification(io, otherParticipantId, {
+      conversationId: conversation._id.toString(),
+      message: populatedSystem,
+      senderId: userIdStr,
+      senderName: actingUser?.name || 'oBuy Member',
+      senderAvatar: actingUser?.avatar || '',
+      listingTitle: conversation.listing?.title || 'oBuy Listing',
+      preview: populatedSystem.content,
+      messageType: 'system',
+      isRequest: false,
+      createdAt: populatedSystem.createdAt,
+    });
+
+    res.json({ success: true, arrivedAt, message: populatedMessage, systemMessage: populatedSystem });
   } catch (error) {
     next(error);
   }
