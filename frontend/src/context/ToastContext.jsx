@@ -14,13 +14,14 @@ export const ToastProvider = ({ children }) => {
     setToast(null);
   }, []);
 
-  const showToast = useCallback((text, type = 'info') => {
+  const showToast = useCallback((text, type = 'info', options = {}) => {
     if (!text) return;
     if (timerRef.current) clearTimeout(timerRef.current);
     setToast({ id: Date.now(), text, type });
+    const duration = Number(options?.duration) > 0 ? Number(options.duration) : 3600;
     timerRef.current = setTimeout(() => {
       setToast(null);
-    }, 3600);
+    }, duration);
   }, []);
 
   useEffect(() => {

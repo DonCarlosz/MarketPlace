@@ -6,6 +6,7 @@ import { useAuth } from '../context/AuthContext';
 import { useFavorites } from '../context/FavoritesContext';
 import { useToast } from '../context/ToastContext';
 import { formatPrice } from '../utils/format';
+import { applyListingSeo, buildListingShareText, buildListingShareUrl } from '../utils/seo';
 import SafetyBanner from '../components/SafetyBanner';
 import ListingCard from '../components/ListingCard';
 import PhotoLightbox from '../components/PhotoLightbox';
@@ -74,6 +75,7 @@ export default function ListingDetailPage() {
  const [actionLoading, setActionLoading] = useState(false);
  const [shareFeedback, setShareFeedback] = useState(false);
  const [statusUpdating, setStatusUpdating] = useState(false);
+ const [safetyTipsOpen, setSafetyTipsOpen] = useState(false);
 
  const handleToggleOwnStatus = async () => {
  if (!listing?._id) return;
@@ -99,13 +101,15 @@ export default function ListingDetailPage() {
 
  const handleShareListing = async () => {
  hapticTap();
- const url = window.location.href;
- const priceLabel = listing?.price ? ` (${formatPrice(listing.price)})` : '';
+ if (!listing?._id) return;
+ // Clean canonical link (no query params) so WhatsApp / X render the rich preview card
+ const url = buildListingShareUrl(listing);
+ const shareText = buildListingShareText(listing);
  if (navigator.share) {
  try {
  await navigator.share({
  title: listing?.title || 'oBuy Listing',
- text: `Check out "${listing?.title}"${priceLabel} on oBuy`,
+ text: shareText,
  url,
  });
  return;
@@ -116,7 +120,7 @@ export default function ListingDetailPage() {
  }
  if (navigator.clipboard) {
  try {
- await navigator.clipboard.writeText(url);
+ await navigator.clipboard.writeText(`${shareText}\n${url}`);
  setShareFeedback(true);
  showToast('Listing link copied to clipboard.', 'success');
  setTimeout(() => setShareFeedback(false), 2000);
@@ -125,6 +129,12 @@ export default function ListingDetailPage() {
  }
  }
  };
+
+ // SEO: per-listing title, description, canonical & Product JSON-LD (restored on leave)
+ useEffect(() => {
+ if (!listing?._id) return undefined;
+ return applyListingSeo(listing);
+ }, [listing]);
 
  useEffect(() => {
  const cached = id ? listingDetailCache.get(id) : null;
@@ -376,8 +386,8 @@ export default function ListingDetailPage() {
  </div>
 
  {/* Mobile-First Hierarchy Grid:
-     Mobile (< lg): 1. Edge-to-Edge Gallery -> 2. Title, Price & CTAs -> 3. Seller Row -> 4. Specifics & Description -> 5. Inspection Guarantee
-     Desktop (lg+): Left 7 cols (Gallery + Specifics/Description), Right 5 cols (Pricing/CTA + Seller + Guarantee) */}
+     Mobile (< lg): 1. Edge-to-Edge Gallery -> 2. Title, Price & CTAs -> 3. Seller Row -> 4. Specifics & Description -> 5. Inspect Before You Pay
+     Desktop (lg+): Left 7 cols (Gallery + Specifics/Description), Right 5 cols (Pricing/CTA + Seller + Inspect Before You Pay) */}
  <div className="grid grid-cols-1 lg:grid-cols-12 lg:gap-8 items-start">
  {/* 1. Image Gallery (Full-bleed on mobile, framed on lg+) */}
  <section className="lg:col-span-7 lg:row-start-1 bg-white border-b border-slate-200 lg:border lg:rounded-2xl overflow-hidden">
@@ -475,7 +485,7 @@ export default function ListingDetailPage() {
  )}
  </section>
 
- {/* 2. Right Column on Desktop / Immediately Below Gallery on Mobile: Price, CTAs, Seller, Guarantee */}
+ {/* 2. Right Column on Desktop / Immediately Below Gallery on Mobile: Price, CTAs, Seller, Inspect Before You Pay */}
  <div className="lg:col-span-5 lg:col-start-8 lg:row-start-1 lg:row-span-2 lg:space-y-5">
  {/* Pricing & Action Band (flat on mobile, framed on lg+) */}
  <section className="bg-white border-b border-slate-200 lg:border lg:rounded-2xl px-4 sm:px-6 py-5 space-y-4">
@@ -704,14 +714,28 @@ export default function ListingDetailPage() {
  )}
  </section>
 
- {/* oBuy Inspection Guarantee Band */}
+ {/* Inspect Before You Pay Band (honest guidance, no escrow promise) */}
  <section className="bg-emerald-50/80 border-y border-emerald-200/80 lg:border lg:rounded-2xl mt-2 lg:mt-0 px-4 sm:px-5 py-4 space-y-2">
+ <div className="flex items-center justify-between gap-3">
  <div className="flex items-center gap-2 text-emerald-900 font-bold text-xs uppercase tracking-wider">
  <Shield className="w-4 h-4 text-emerald-700 shrink-0" />
- <span>oBuy Inspection Guarantee</span>
+ <span>Inspect before you pay</span>
+ </div>
+ <button
+ type="button"
+ onClick={() => {
+ hapticTap();
+ setSafetyTipsOpen(true);
+ }}
+ className="text-[11px] font-bold text-emerald-800 hover:text-emerald-950 underline decoration-emerald-300 underline-offset-2 transition-colors cursor-pointer shrink-0"
+ >
+ Safety tips
+ </button>
  </div>
  <p className="text-xs text-emerald-900/90 leading-relaxed">
- Meet in an open public space and inspect physically before paying. Zero upfront card charges or wire transfer risks.
+ {listing.mode === 'service'
+ ? 'Agree the scope and price in chat, then pay only when you are satisfied with the work.'
+ : 'Meet in a busy public place and check the item in person before you send any money.'}
  </p>
  </section>
  </div>
@@ -955,6 +979,43 @@ export default function ListingDetailPage() {
  </button>
  </form>
  )}
+ </ResponsiveSheet>
+
+ {/* Safety Tips Sheet / Modal */}
+ <ResponsiveSheet
+ open={safetyTipsOpen}
+ onClose={() => setSafetyTipsOpen(false)}
+ title="Safety tips"
+ description="Simple rules for every oBuy meetup"
+ maxWidth="max-w-md"
+ bodyClassName="px-5 pt-3 pb-6 sm:p-6"
+ >
+ <ol className="space-y-3.5">
+ {[
+ 'Meet in a busy, well-lit public place, like a mall or bank plaza.',
+ listing.mode === 'service'
+ ? 'Agree the scope of work and check it is done well before sending any money.'
+ : 'Inspect and test the item thoroughly before sending any money.',
+ listing.mode === 'service'
+ ? 'Never pay transport fees, commitment fees or deposits before meeting the provider.'
+ : 'Never pay transport fees, commitment fees or deposits before seeing the item.',
+ 'Verify bank transfers inside your own banking app. Never trust SMS alerts or screenshots alone.',
+ ].map((tip, idx) => (
+ <li key={idx} className="flex items-start gap-3">
+ <span className="w-5 h-5 rounded-full bg-emerald-50 border border-emerald-200 text-emerald-800 text-[11px] font-bold flex items-center justify-center shrink-0 mt-px">
+ {idx + 1}
+ </span>
+ <span className="text-xs text-slate-700 leading-relaxed">{tip}</span>
+ </li>
+ ))}
+ </ol>
+ <button
+ type="button"
+ onClick={() => setSafetyTipsOpen(false)}
+ className="mt-5 w-full py-2.5 text-xs font-bold text-slate-700 border border-slate-200 hover:bg-slate-50 rounded-xl transition cursor-pointer"
+ >
+ Got it
+ </button>
  </ResponsiveSheet>
 
  {/* Report Listing Sheet / Modal */}

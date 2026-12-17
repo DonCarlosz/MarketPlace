@@ -575,10 +575,23 @@ export default function CreateListingPage() {
  marketListingsCache.clear();
  landingRouteCache.clear();
  profileRouteCache.clear();
+ const reusedPhoto = Array.isArray(res.data.warnings) && res.data.warnings.includes('reused_photo');
+ if (reusedPhoto) {
+ // Soft nudge only: the listing is live, we just encourage real photos
+ showToast(
+ `${isEditMode ? 'Changes saved.' : 'Listing published.'} ${
+ res.data.warningMessages?.[0] ||
+ 'One of your photos looks like a stock or reused image. Real photos of your actual item build trust and sell faster.'
+ }`,
+ 'info',
+ { duration: 8000 }
+ );
+ } else {
  showToast(
  isEditMode ? 'Listing changes saved successfully.' : 'Listing published successfully!',
  'success'
  );
+ }
  navigate(`/listing/${targetId}`);
  }
  } catch (err) {
@@ -589,6 +602,8 @@ export default function CreateListingPage() {
  ? 'Failed to update listing. Please try again.'
  : 'Failed to publish listing. Please try again.')
  );
+ // Server-side checks (prohibited content, duplicate photo, new-account limit) surface in the top alert
+ window.scrollTo({ top: 0, behavior: 'smooth' });
  } finally {
  setSubmitting(false);
  }

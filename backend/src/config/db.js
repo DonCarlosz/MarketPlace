@@ -1,5 +1,6 @@
 import mongoose from 'mongoose';
 import { runStartupMigrations } from './migrations.js';
+import { backfillListingImageHashes } from '../services/listingIntegrityService.js';
 
 const connectDB = async (retryCount = 0) => {
   try {
@@ -13,6 +14,12 @@ const connectDB = async (retryCount = 0) => {
     });
     console.log(`MongoDB Connected: ${conn.connection.host}`);
     runStartupMigrations().catch((err) => console.warn('[Migration] Startup migrations failed:', err?.message || err));
+    // Fingerprint photos of older listings in the background (paced, non-blocking)
+    if (process.env.DISABLE_IMAGE_HASH_BACKFILL !== 'true') {
+      setTimeout(() => {
+        backfillListingImageHashes().catch(() => {});
+      }, 20000).unref?.();
+    }
   } catch (error) {
     console.error(`Database connection error: ${error.message}`);
     if (retryCount < 5) {

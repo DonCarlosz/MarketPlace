@@ -24,6 +24,7 @@ import mediaRoutes from './routes/mediaRoutes.js';
 import userRoutes from './routes/userRoutes.js';
 import aiRoutes from './routes/aiRoutes.js';
 import notificationRoutes from './routes/notificationRoutes.js';
+import seoRoutes from './routes/seoRoutes.js';
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
@@ -191,6 +192,9 @@ app.get('/api/health', (req, res) => {
     service: 'oBuy API',
   });
 });
+
+// Crawler link previews (/og/listing/:id, /og/user/:userId, /og/image/:name.jpg) & live sitemap.xml
+app.use('/', seoRoutes);
 
 // API Routes
 app.use('/api/auth', authRoutes);

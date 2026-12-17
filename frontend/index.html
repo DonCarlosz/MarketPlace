@@ -18,6 +18,35 @@
 
     <title>oBuy: Second-Hand, New Items & Local Services</title>
     <meta name="description" content="oBuy is your local community marketplace in Nigeria for buying and selling second-hand goods, brand-new items, and booking local services with safe in-person meetups." />
+
+    <!-- Link previews (WhatsApp, X, Telegram, Facebook, iMessage) & search -->
+    <meta property="og:site_name" content="oBuy" />
+    <meta property="og:locale" content="en_NG" />
+    <meta property="og:type" content="website" />
+    <meta property="og:url" content="https://obuy.vercel.app/" />
+    <meta property="og:title" content="oBuy: Second-Hand, New Items & Local Services" />
+    <meta property="og:description" content="Buy and sell second-hand and brand-new items, and book trusted local services across Nigeria. Meet in public and inspect before you pay." />
+    <meta property="og:image" content="https://obuy.vercel.app/og-default.png" />
+    <meta property="og:image:secure_url" content="https://obuy.vercel.app/og-default.png" />
+    <meta property="og:image:type" content="image/png" />
+    <meta property="og:image:width" content="1200" />
+    <meta property="og:image:height" content="630" />
+    <meta property="og:image:alt" content="oBuy: Buy, sell and book local services across Nigeria" />
+    <meta name="twitter:card" content="summary_large_image" />
+    <meta name="twitter:title" content="oBuy: Second-Hand, New Items & Local Services" />
+    <meta name="twitter:description" content="Buy and sell second-hand and brand-new items, and book trusted local services across Nigeria. Meet in public and inspect before you pay." />
+    <meta name="twitter:image" content="https://obuy.vercel.app/og-default.png" />
+    <meta name="robots" content="index, follow, max-image-preview:large" />
+    <script>
+      // Canonical URL per route (query strings and preview hosts collapse onto the production URL)
+      (function () {
+        var link = document.createElement('link');
+        link.rel = 'canonical';
+        link.id = 'canonical-link';
+        link.href = 'https://obuy.vercel.app' + (window.location.pathname || '/');
+        document.head.appendChild(link);
+      })();
+    </script>
     <link rel="preconnect" href="https://marketplace-5wy3.onrender.com" crossorigin />
     <link rel="preconnect" href="https://res.cloudinary.com" crossorigin />
     <link rel="dns-prefetch" href="https://images.unsplash.com" />

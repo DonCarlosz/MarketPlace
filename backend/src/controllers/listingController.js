@@ -8,6 +8,15 @@ import Conversation, { buildListingSnapshot } from '../models/Conversation.js';
 import { resolveCityCoordinates, calculateDistanceKm } from '../utils/geo.js';
 import { escapeRegex, isSafeImageUrl } from '../utils/sanitize.js';
 import { deleteMediaAssets } from '../services/mediaStorageService.js';
+import { moderateListingText, buildModerationErrorPayload } from '../utils/contentModeration.js';
+import { computeBandsForHashes } from '../utils/imageHash.js';
+import {
+  hashListingImages,
+  checkImageDuplicates,
+  checkNewAccountPostingCap,
+  DUPLICATE_LISTING_MESSAGE,
+  REUSED_PHOTO_WARNING,
+} from '../services/listingIntegrityService.js';
 
 // Lean card projection for grid/feed endpoints (skips 2000-char descriptions, specs, and extra photos)
 const LISTING_CARD_PROJECTION = {
@@ -526,6 +535,38 @@ export const createListing = async (req, res, next) => {
 
     const normalizedMode = ['second-hand', 'new', 'service'].includes(mode) ? mode : 'second-hand';
 
+    // G5: prohibited item & scam phrase filter (title, description, service scope)
+    const moderation = moderateListingText(title, description, serviceType);
+    if (!moderation.allowed) {
+      return res.status(400).json(buildModerationErrorPayload(moderation));
+    }
+
+    // G5: temporary posting cap for accounts younger than 7 days
+    const postingCap = await checkNewAccountPostingCap(req.user);
+    if (!postingCap.allowed) {
+      return res.status(429).json({
+        success: false,
+        code: 'new_account_posting_limit',
+        message: postingCap.message,
+      });
+    }
+
+    // G5: perceptual photo fingerprints (resilient: failures never block publishing)
+    const cleanImages = sanitizeImagesList(images);
+    const imageHashes = await hashListingImages(cleanImages);
+    const duplicateCheck = await checkImageDuplicates({
+      sellerId: req.user._id,
+      hashes: imageHashes,
+      mode: normalizedMode,
+    });
+    if (duplicateCheck.duplicateOfOwn) {
+      return res.status(400).json({
+        success: false,
+        code: 'duplicate_listing_photo',
+        message: DUPLICATE_LISTING_MESSAGE,
+      });
+    }
+
     // Clean itemSpecifics string map
     const cleanSpecifics = {};
     if (itemSpecifics && typeof itemSpecifics === 'object' && !Array.isArray(itemSpecifics)) {
@@ -552,7 +593,9 @@ export const createListing = async (req, res, next) => {
       serviceType: typeof serviceType === 'string' ? serviceType.trim().slice(0, 80) : '',
       availabilityNotes:
         typeof availabilityNotes === 'string' ? availabilityNotes.trim().slice(0, 300) : '',
-      images: sanitizeImagesList(images),
+      images: cleanImages,
+      imageHashes,
+      imageHashBands: computeBandsForHashes(imageHashes),
       itemSpecifics: cleanSpecifics,
       flawDescription: typeof flawDescription === 'string' ? flawDescription.trim().slice(0, 500) : '',
       acceptsOffers: acceptsOffers !== undefined ? Boolean(acceptsOffers) : true,
@@ -583,10 +626,14 @@ export const createListing = async (req, res, next) => {
       io.emit('listing_created', populatedListing);
     }
 
+    const warnings = duplicateCheck.reusedFromOthers ? [REUSED_PHOTO_WARNING.code] : [];
+
     res.status(201).json({
       success: true,
       message: 'Listing published successfully',
       listing: populatedListing,
+      warnings,
+      ...(warnings.length ? { warningMessages: [REUSED_PHOTO_WARNING.message] } : {}),
     });
   } catch (error) {
     next(error);
@@ -695,6 +742,46 @@ export const updateListing = async (req, res, next) => {
       };
     }
 
+    // G5: re-run the prohibited content filter on the final title / description
+    if (allowedUpdates.title || allowedUpdates.description || allowedUpdates.serviceType) {
+      const moderation = moderateListingText(
+        allowedUpdates.title ?? listing.title,
+        allowedUpdates.description ?? listing.description,
+        allowedUpdates.serviceType ?? listing.serviceType
+      );
+      if (!moderation.allowed) {
+        return res.status(400).json(buildModerationErrorPayload(moderation));
+      }
+    }
+
+    // G5: re-fingerprint photos only when the photo set actually changed
+    let updateWarnings = [];
+    const effectiveMode = allowedUpdates.mode || listing.mode;
+    if (Array.isArray(images)) {
+      const nextUrls = (allowedUpdates.images || []).map((img) => img.url);
+      const photosChanged =
+        nextUrls.length !== previousImageUrls.length || nextUrls.some((u, i) => u !== previousImageUrls[i]);
+      if (photosChanged) {
+        const imageHashes = await hashListingImages(allowedUpdates.images || []);
+        const duplicateCheck = await checkImageDuplicates({
+          sellerId: listing.seller,
+          hashes: imageHashes,
+          mode: effectiveMode,
+          excludeListingId: listing._id,
+        });
+        if (duplicateCheck.duplicateOfOwn && listing.status === 'active') {
+          return res.status(400).json({
+            success: false,
+            code: 'duplicate_listing_photo',
+            message: DUPLICATE_LISTING_MESSAGE,
+          });
+        }
+        if (duplicateCheck.reusedFromOthers) updateWarnings = [REUSED_PHOTO_WARNING.code];
+        allowedUpdates.imageHashes = imageHashes;
+        allowedUpdates.imageHashBands = computeBandsForHashes(imageHashes);
+      }
+    }
+
     listing = await Listing.findByIdAndUpdate(
       req.params.id,
       { $set: allowedUpdates },
@@ -721,6 +808,8 @@ export const updateListing = async (req, res, next) => {
       success: true,
       message: 'Listing updated successfully',
       listing,
+      warnings: updateWarnings,
+      ...(updateWarnings.length ? { warningMessages: [REUSED_PHOTO_WARNING.message] } : {}),
     });
   } catch (error) {
     next(error);
@@ -818,6 +907,18 @@ export const updateListingStatus = async (req, res, next) => {
 
     if (listing.seller.toString() !== req.user._id.toString() && req.user.role !== 'admin') {
       return res.status(403).json({ success: false, message: 'Unauthorized' });
+    }
+
+    // G5: new accounts keep the active-listing cap when re-activating a listing
+    if (status === 'active' && listing.status !== 'active' && listing.seller.toString() === req.user._id.toString()) {
+      const postingCap = await checkNewAccountPostingCap(req.user, { countRecent: false });
+      if (!postingCap.allowed) {
+        return res.status(429).json({
+          success: false,
+          code: 'new_account_posting_limit',
+          message: postingCap.message,
+        });
+      }
     }
 
     listing.status = status;

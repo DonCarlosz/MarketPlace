@@ -1,0 +1,14 @@
+# oBuy: Nigeria's local marketplace for second-hand items, brand-new goods and services
+User-agent: *
+Allow: /
+Disallow: /messages
+Disallow: /settings
+Disallow: /auth
+Disallow: /login
+Disallow: /register
+Disallow: /create
+Disallow: /edit/
+Disallow: /favorites
+Disallow: /profile$
+
+Sitemap: https://obuy.vercel.app/sitemap.xml

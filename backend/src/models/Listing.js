@@ -67,6 +67,19 @@ const listingSchema = new mongoose.Schema(
         caption: { type: String, default: '' },
       },
     ],
+    // Perceptual fingerprints (64-bit dHash, 16 hex chars) of listing photos, used to
+    // detect same-seller reposts and reused/stock photos. Never sent to clients.
+    imageHashes: {
+      type: [String],
+      default: undefined,
+      select: false,
+    },
+    // 7 pigeonhole bands per hash for indexed near-duplicate candidate lookup
+    imageHashBands: {
+      type: [String],
+      default: undefined,
+      select: false,
+    },
     // Structured Specifications & Flaws
     itemSpecifics: {
       type: Map,
@@ -154,6 +167,8 @@ listingSchema.index({ status: 1, seller: 1, createdAt: -1 });
 listingSchema.index({ status: 1, mode: 1, price: 1 });
 listingSchema.index({ status: 1, createdAt: -1 });
 listingSchema.index({ status: 1, views: -1 });
+listingSchema.index({ imageHashes: 1 });
+listingSchema.index({ imageHashBands: 1, status: 1 });
 
 const Listing = mongoose.model('Listing', listingSchema);
 export default Listing;

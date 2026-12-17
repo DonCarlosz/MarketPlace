@@ -96,6 +96,17 @@ export default function ProfilePage() {
  onConfirm: () => {},
  });
 
+ // SEO: public storefront tab title (restored when leaving the profile)
+ const publicShopName = !isOwnProfile ? profileData?.name : null;
+ useEffect(() => {
+ if (!publicShopName) return undefined;
+ const previousTitle = document.title;
+ document.title = `${publicShopName}'s Shop on oBuy`;
+ return () => {
+ document.title = previousTitle;
+ };
+ }, [publicShopName]);
+
  // Fetch Profile & Reputation Data in parallel with Stale-While-Revalidate cache
  useEffect(() => {
  if (!targetUserId) {

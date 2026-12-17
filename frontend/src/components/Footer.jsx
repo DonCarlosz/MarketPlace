@@ -52,7 +52,7 @@ export default function Footer() {
       title: 'About oBuy',
       links: [
         { label: 'Community Guidelines', static: true },
-        { label: 'Safe Trading Guarantee', static: true },
+        { label: 'Safe Trading Tips', static: true },
         { label: 'Privacy Policy', static: true },
         { label: 'Terms of Service', static: true },
       ],
