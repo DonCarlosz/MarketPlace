@@ -30,6 +30,12 @@ const savedSearchSchema = new mongoose.Schema(
       maxPrice: { type: Number, default: null },
       condition: { type: String, default: '' },
       specs: { type: Map, of: String, default: {} },
+      // Optional distance filter: radius in km around an anchor ([lng, lat], rounded to ~100 m)
+      radiusKm: { type: Number, default: null },
+      near: {
+        type: new mongoose.Schema({ coordinates: { type: [Number], default: undefined }, label: { type: String, default: '' } }, { _id: false }),
+        default: null,
+      },
     },
     // Stable fingerprint of query + filters, used to stop the same search being saved twice
     signature: {

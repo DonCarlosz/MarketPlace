@@ -1,3 +1,4 @@
+import { attachBulkBatchCounts } from '../services/bulkBatchService.js';
 import User from '../models/User.js';
 import Listing from '../models/Listing.js';
 import Review from '../models/Review.js';
@@ -82,6 +83,7 @@ export const getUserListings = async (req, res, next) => {
       .sort({ createdAt: -1 })
       .populate('seller', 'name avatar location isVerified')
       .lean();
+    await attachBulkBatchCounts(listings);
 
     res.json({
       success: true,

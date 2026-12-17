@@ -15,6 +15,7 @@ import {
   markListingSold,
   bumpListing,
   getMyListingStats,
+  getBulkBatch,
 } from '../controllers/listingController.js';
 import { protect, optionalAuth } from '../middleware/auth.js';
 import { createListingLimiter } from '../middleware/rateLimiter.js';
@@ -24,6 +25,7 @@ const router = express.Router();
 router.get('/', optionalAuth, getListings);
 router.get('/user/my-listings', protect, getMyListings);
 router.get('/mine/stats', protect, getMyListingStats);
+router.get('/bulk-batch/:batchId', protect, getBulkBatch);
 router.get('/user/favorites', protect, getFavorites);
 router.get('/:id', optionalAuth, getListingById);
 router.post('/', protect, createListingLimiter, createListing);

@@ -1,3 +1,5 @@
+import { attachBulkBatchCounts } from '../services/bulkBatchService.js';
+import { parseRadiusKm, parseLngLat, buildRadiusQuery } from '../utils/feedGeo.js';
 import crypto from 'crypto';
 import mongoose from 'mongoose';
 import Listing from '../models/Listing.js';
@@ -64,6 +66,8 @@ const LISTING_CARD_PROJECTION = {
   seller: 1,
   acceptsOffers: 1,
   allowsDelivery: 1,
+  bulkBatchId: 1,
+  postedVia: 1,
   images: { $slice: 1 },
 };
 
@@ -106,6 +110,20 @@ export const invalidateListingsCache = (listingId = null) => {
   } else {
     detailHotCache.clear();
   }
+};
+
+// Drop photo URLs that another listing still shows, so media cleanup never breaks it
+const withoutUrlsInUse = async (urls, excludeListingId) => {
+  if (!urls.length) return urls;
+  const users = await Listing.find(
+    { _id: { $ne: excludeListingId }, 'images.url': { $in: urls } },
+    { 'images.url': 1 }
+  )
+    .lean()
+    .catch(() => null);
+  if (users === null) return [];
+  const inUse = new Set(users.flatMap((l) => (l.images || []).map((img) => img.url)));
+  return urls.filter((u) => !inUse.has(u));
 };
 
 // Sanitize images array for create/update listing
@@ -292,25 +310,19 @@ export const getListings = async (req, res, next) => {
     // Keyword search is resolved below with the hybrid $text + partial-word strategy
     const searchTerm = typeof search === 'string' ? search.trim().slice(0, 100) : '';
 
-    // Resolve user coordinates for proximity & distance calculation
-    let userCoords = null;
-    if (lat && lng && !isNaN(Number(lat)) && !isNaN(Number(lng))) {
-      userCoords = [Number(lng), Number(lat)];
-    } else if (typeof userCity === 'string' && userCity && userCity !== 'All Locations') {
+    // Resolve the distance anchor (GPS or a chosen place) for proximity & distance calculation
+    let userCoords = parseLngLat(lng, lat);
+    if (!userCoords && typeof userCity === 'string' && userCity && userCity !== 'All Locations') {
       userCoords = resolveCityCoordinates(userCity);
-    } else if (req.user?.location?.coordinates?.length === 2 && req.user.location.coordinates[0] !== 0) {
+    } else if (!userCoords && req.user?.location?.coordinates?.length === 2 && req.user.location.coordinates[0] !== 0) {
       userCoords = req.user.location.coordinates;
     }
 
-    // Geospatial search: filter within radiusKm if not 'all'
-    if (userCoords && radiusKm && radiusKm !== 'all' && !isNaN(Number(radiusKm))) {
-      const clampedRadius = Math.max(1, Math.min(2000, Number(radiusKm)));
-      const radiusInRadians = clampedRadius / 6378.1;
-      query['location.coordinates'] = {
-        $geoWithin: {
-          $centerSphere: [userCoords, radiusInRadians],
-        },
-      };
+    // Distance filter: only when a radius is set ("Anywhere" never geo filters).
+    // Any custom value is accepted and clamped to 1 to 1000 km.
+    const radius = parseRadiusKm(radiusKm);
+    if (userCoords && radius) {
+      query['location.coordinates'] = buildRadiusQuery(userCoords, radius);
     }
 
     // Sorting
@@ -329,7 +341,7 @@ export const getListings = async (req, res, next) => {
       filters: keyParts,
       search: searchTerm.toLowerCase(),
       coords: coordsKey,
-      radiusKm,
+      radiusKm: userCoords && radius ? radius : null,
       sort,
     });
     const hotCacheKey = `${queryKey}|${safePage}|${safeLimit}`;
@@ -371,6 +383,7 @@ export const getListings = async (req, res, next) => {
     const hasMore = pageDocs.length > safeLimit;
     const listings = hasMore ? pageDocs.slice(0, safeLimit) : pageDocs;
     const total = Math.max(countedTotal ?? 0, skip + listings.length + (hasMore ? 1 : 0));
+    await attachBulkBatchCounts(listings);
 
     // Attach calculated distance in km if userCoords are known
     const listingsWithDistance = listings.map((item) => {
@@ -480,7 +493,13 @@ export const getListingById = async (req, res, next) => {
 
     const cachedSellerStats = sellerId ? getHotCache(sellerStatsHotCache, sellerId) : null;
 
-    const [realWatchingCount, relatedListings, computedSellerStats] = await Promise.all([
+    // Bulk post siblings: the other active items the seller published in the same batch
+    const batchQuery =
+      listing.bulkBatchId && sellerId
+        ? { seller: sellerId, bulkBatchId: listing.bulkBatchId, status: 'active', _id: { $ne: listing._id } }
+        : null;
+
+    const [realWatchingCount, relatedListings, computedSellerStats, batchItems] = await Promise.all([
       User.countDocuments({ favorites: listing._id }).catch(() => listing.favoritesCount || 0),
       Listing.find(relatedQuery, LISTING_CARD_PROJECTION)
         .populate('seller', 'name avatar location isVerified createdAt')
@@ -549,6 +568,9 @@ export const getListingById = async (req, res, next) => {
               setHotCache(sellerStatsHotCache, sellerId, stats, SELLER_STATS_CACHE_TTL_MS);
               return stats;
             }),
+      batchQuery
+        ? Listing.find(batchQuery, LISTING_CARD_PROJECTION).sort({ createdAt: 1, _id: 1 }).limit(20).lean().catch(() => [])
+        : Promise.resolve([]),
     ]);
 
     if (listing.favoritesCount !== realWatchingCount) {
@@ -559,7 +581,11 @@ export const getListingById = async (req, res, next) => {
     const detailPayload = {
       success: true,
       listing,
-      relatedListings,
+      relatedListings: batchItems.length
+        ? relatedListings.filter((r) => !batchItems.some((b) => String(b._id) === String(r._id)))
+        : relatedListings,
+      batchItems,
+      bulkBatchCount: listing.bulkBatchId ? batchItems.length + 1 : 0,
       sellerStats: computedSellerStats,
     };
 
@@ -601,7 +627,9 @@ export const createListing = async (req, res, next) => {
       preferredMeetup,
       state,
       lga,
+      bulkBatchId,
     } = req.body;
+    const batchId = parseBulkBatchId(bulkBatchId);
 
     if (!title || !description || price === undefined || !category || !city) {
       return res.status(400).json({
@@ -656,6 +684,8 @@ export const createListing = async (req, res, next) => {
       sellerId: req.user._id,
       hashes: imageHashes,
       mode: normalizedMode,
+      // Items of one bulk post are often shot on the same table or rail, so siblings never count as reposts
+      excludeBatchId: batchId,
     });
     if (duplicateCheck.duplicateOfOwn) {
       return res.status(400).json({
@@ -701,6 +731,7 @@ export const createListing = async (req, res, next) => {
       lga: place.lga,
       ...lifecycleFieldsForNewListing(normalizedMode),
       bumpedAt: new Date(),
+      ...(batchId ? { bulkBatchId: batchId, postedVia: 'bulk' } : {}),
       preferredMeetup:
         typeof preferredMeetup === 'string' && preferredMeetup.trim()
           ? preferredMeetup.trim().slice(0, 300)
@@ -887,6 +918,7 @@ export const updateListing = async (req, res, next) => {
           hashes: imageHashes,
           mode: effectiveMode,
           excludeListingId: listing._id,
+          excludeBatchId: listing.bulkBatchId || null,
         });
         if (duplicateCheck.duplicateOfOwn && listing.status === 'active') {
           return res.status(400).json({
@@ -910,13 +942,16 @@ export const updateListing = async (req, res, next) => {
     // Orphan cleanup: purge any photos removed during edit from Cloudinary / MongoDB Media
     if (Array.isArray(images)) {
       const retainedUrls = new Set((allowedUpdates.images || []).map((img) => img.url));
-      const removedUrls = previousImageUrls.filter((u) => !retainedUrls.has(u));
+      const removedUrls = await withoutUrlsInUse(
+        previousImageUrls.filter((u) => !retainedUrls.has(u)),
+        listing._id
+      );
       if (removedUrls.length > 0) {
         deleteMediaAssets(removedUrls, { ownerId: listing.seller?._id || listing.seller }).catch(() => {});
       }
     }
 
-    invalidateListingsCache(listing._id);
+    invalidateListingsCache(listing.bulkBatchId ? null : listing._id);
 
     // G9: price drop push to people who saved this listing (>= 5% drop, throttled)
     if (allowedUpdates.price !== undefined && shouldNotifyPriceDrop(previousPrice, allowedUpdates.price)) {
@@ -963,7 +998,11 @@ export const deleteListing = async (req, res, next) => {
       });
     }
 
-    const orphanImageUrls = (listing.images || []).map((img) => img?.url).filter(Boolean);
+    // Photos moved to another listing (e.g. combined in the Bulk editor) are kept
+    const orphanImageUrls = await withoutUrlsInUse(
+      (listing.images || []).map((img) => img?.url).filter(Boolean),
+      listing._id
+    );
 
     // Keep every chat about this listing, but remember what it was so the inbox can show
     // "Listing removed" with the old title and price instead of a broken link.
@@ -983,7 +1022,7 @@ export const deleteListing = async (req, res, next) => {
       deleteMediaAssets(orphanImageUrls, { ownerId: listing.seller }).catch(() => {});
     }
 
-    invalidateListingsCache(req.params.id);
+    invalidateListingsCache(listing.bulkBatchId ? null : req.params.id);
 
     const io = req.app.get('io');
     if (io) {
@@ -999,11 +1038,33 @@ export const deleteListing = async (req, res, next) => {
   }
 };
 
+// Bulk batch ids come from the browser: short, url safe, never trusted as anything else
+export const parseBulkBatchId = (raw) =>
+  typeof raw === 'string' && /^[A-Za-z0-9_-]{6,64}$/.test(raw.trim()) ? raw.trim() : null;
+
+// @desc    All of the signed-in seller's listings from one Bulk post batch (oldest first)
+// @route   GET /api/listings/bulk-batch/:batchId
+export const getBulkBatch = async (req, res, next) => {
+  try {
+    const batchId = parseBulkBatchId(req.params.batchId);
+    if (!batchId) return res.status(400).json({ success: false, message: 'Invalid batch.' });
+    const listings = await Listing.find({ seller: req.user._id, bulkBatchId: batchId })
+      .sort({ createdAt: 1, _id: 1 })
+      .lean();
+    res.set('Cache-Control', 'private, no-store');
+    res.json({ success: true, batchId, count: listings.length, listings });
+  } catch (error) {
+    next(error);
+  }
+};
+
 // @desc    Get user's own listings
 // @route   GET /api/listings/user/my-listings
 export const getMyListings = async (req, res, next) => {
   try {
     const listings = await Listing.find({ seller: req.user._id }).sort({ createdAt: -1 }).lean();
+    // The owner sees every item of a batch, whatever its status
+    await attachBulkBatchCounts(listings, { statuses: null });
     res.json({
       success: true,
       count: listings.length,
@@ -1066,7 +1127,7 @@ export const updateListingStatus = async (req, res, next) => {
     listing.status = status;
     await listing.save();
 
-    invalidateListingsCache(listing._id);
+    invalidateListingsCache(listing.bulkBatchId ? null : listing._id);
 
     const io = req.app.get('io');
     if (io) {
@@ -1138,7 +1199,7 @@ export const bumpListing = async (req, res, next) => {
         nextBumpAt: bumpStatus({ status: 'active', bumpedAt: now }, now).nextBumpAt,
       });
     }
-    invalidateListingsCache(listing._id);
+    invalidateListingsCache(listing.bulkBatchId ? null : listing._id);
     const next = bumpStatus(updated, now);
     res.json({ success: true, message: 'Bumped to the top of Newest.', bumpedAt: updated.bumpedAt, nextBumpAt: next.nextBumpAt });
   } catch (error) {
@@ -1191,7 +1252,7 @@ export const renewListing = async (req, res, next) => {
     listing.lastActivityAt = now;
     listing.stillAvailablePromptedAt = null;
     await listing.save();
-    invalidateListingsCache(listing._id);
+    invalidateListingsCache(listing.bulkBatchId ? null : listing._id);
     if (wasExpired) emitStatus(req, listing);
     res.json({ success: true, message: `Renewed for ${LISTING_LIFETIME_DAYS} days.`, listing });
   } catch (error) {
@@ -1301,7 +1362,7 @@ export const markListingSold = async (req, res, next) => {
     listing.soldTo = buyerId;
     listing.stillAvailablePromptedAt = null;
     await listing.save();
-    invalidateListingsCache(listing._id);
+    invalidateListingsCache(listing.bulkBatchId ? null : listing._id);
     emitStatus(req, listing);
 
     if (buyerId) {

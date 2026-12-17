@@ -230,12 +230,15 @@ export default function AIAssistantDrawer() {
     };
     schedule();
     const settle = window.setTimeout(schedule, 600);
+    // Bars that appear without a scroll (for example the Bulk post selection bar) are caught by a light poll
+    const poll = window.setInterval(schedule, 700);
     window.addEventListener('scroll', schedule, { passive: true });
     window.addEventListener('resize', schedule);
     return () => {
       window.removeEventListener('scroll', schedule);
       window.removeEventListener('resize', schedule);
       window.clearTimeout(settle);
+      window.clearInterval(poll);
       if (frame) window.cancelAnimationFrame(frame);
     };
   }, [isOpen, routeLocation.pathname, btnPos]);

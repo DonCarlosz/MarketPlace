@@ -23,19 +23,18 @@ import {
 import { NIGERIA_STATES, AREA_ALIASES, getState, inferStateLga } from '../shared/nigeria';
 import ResponsiveSheet from '../components/ResponsiveSheet';
 import BulkPostPanel from '../components/BulkPostPanel';
+import WizardStepper from '../components/listing/WizardStepper';
+import ModeCards from '../components/listing/ModeCards';
 import UploadTile from '../components/UploadTile';
 import usePhotoUploads from '../hooks/usePhotoUploads';
 import {
  Upload,
  X,
- RefreshCw,
  Sparkles,
- Wrench,
  MapPin,
  AlertCircle,
  Eye,
  CheckCircle2,
- ChevronRight,
  Star,
  Camera,
  Info,
@@ -108,6 +107,9 @@ const SAFE_MEETUP_PRESETS = [
  },
 ];
 
+const SINGLE_STEPS = [{ label: 'Item' }, { label: 'Specifics' }, { label: 'Pricing' }];
+const BULK_STEPS = [{ label: 'Photos' }, { label: 'Group' }, { label: 'Details & Publish', short: 'Details' }];
+const BULK_EDIT_STEPS = [{ label: 'Photos' }, { label: 'Group' }, { label: 'Details & Save', short: 'Details' }];
 const NIGERIAN_CITIES = NIGERIAN_CITY_LIST.filter((c) => c !== 'All Locations');
 
 const titleCase = (value) => value.replace(/\b([a-z])/g, (m) => m.toUpperCase());
@@ -178,6 +180,12 @@ export default function CreateListingPage() {
  const [uploading, setUploading] = useState(false);
  // Single listing (default) or Bulk post (new listings only)
  const [postMode, setPostMode] = useState(() => (!editListingId && searchParams.get('bulk') === '1' ? 'bulk' : 'single'));
+ // Bulk post wizard steps (1 Photos, 2 Group, 3 Details & Publish) and the batch being edited, if any
+ const [bulkStep, setBulkStep] = useState(1);
+ const [bulkMaxStep, setBulkMaxStep] = useState(1);
+ const [editBatchId, setEditBatchId] = useState(null);
+ const [listingBatchId, setListingBatchId] = useState(null);
+ const forceSingleEdit = searchParams.get('single') === '1';
  const [condition, setCondition] = useState('good');
  const [hasFlaws, setHasFlaws] = useState(false);
  const [flawDescription, setFlawDescription] = useState('');
@@ -329,6 +337,16 @@ export default function CreateListingPage() {
  return;
  }
 
+ // Bulk-posted items open the whole batch in the Bulk editor, unless the seller chose "Edit just this item"
+ setListingBatchId(existing.bulkBatchId || null);
+ if (existing.bulkBatchId && !forceSingleEdit) {
+ setEditBatchId(existing.bulkBatchId);
+ setPostMode('bulk');
+ } else {
+ setEditBatchId(null);
+ setPostMode('single');
+ }
+
  const resolvedMode = ['second-hand', 'new', 'service'].includes(existing.mode)
  ? existing.mode
  : 'second-hand';
@@ -398,7 +416,7 @@ export default function CreateListingPage() {
  return () => {
  cancelled = true;
  };
- }, [isEditMode, editListingId, user, navigate, showToast]);
+ }, [isEditMode, editListingId, user, navigate, showToast, forceSingleEdit]);
 
  // Smart Category Keyword Suggestions (Create Mode only so Edit Mode never overwrites saved category)
  useEffect(() => {
@@ -753,13 +771,43 @@ export default function CreateListingPage() {
  <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3 bg-white sm:bg-transparent px-4 py-4 sm:px-0 sm:pt-0 sm:pb-3 border-b border-slate-200">
  <div>
  <h1 className="text-2xl sm:text-3xl font-black text-slate-900 tracking-tight">
- {isEditMode ? 'Edit Listing' : 'Create a Listing'}
+ {isEditMode ? (editBatchId ? 'Edit Batch' : 'Edit Listing') : 'Create a Listing'}
  </h1>
  <p className="text-xs sm:text-sm text-slate-500 mt-0.5">
  {isEditMode
- ? 'Update your price, photos, specifics, or meetup details anytime without losing your chats or views.'
+ ? editBatchId
+ ? 'Every item from this bulk post in one place. Edit, add or remove items, then save once.'
+ : 'Update your price, photos, specifics, or meetup details anytime without losing your chats or views.'
+ : postMode === 'bulk'
+ ? 'Post many goods at once. Each photo becomes its own listing, shown to buyers as one drop.'
  : 'Publish pre-loved items, factory-sealed goods, or local handwork across Nigeria.'}
  </p>
+ {isEditMode && editBatchId && (
+ <button
+ type="button"
+ onClick={() => {
+ const next = new URLSearchParams(searchParams);
+ next.set('single', '1');
+ setSearchParams(next, { replace: true });
+ }}
+ className="mt-2 inline-flex items-center gap-1 text-xs font-bold text-brand-600 hover:text-brand-700 cursor-pointer"
+ >
+ Edit just this item
+ </button>
+ )}
+ {isEditMode && !editBatchId && listingBatchId && (
+ <button
+ type="button"
+ onClick={() => {
+ const next = new URLSearchParams(searchParams);
+ next.delete('single');
+ setSearchParams(next, { replace: true });
+ }}
+ className="mt-2 inline-flex items-center gap-1 text-xs font-bold text-brand-600 hover:text-brand-700 cursor-pointer"
+ >
+ Edit the whole batch
+ </button>
+ )}
  {!isEditMode && (
  <div className="mt-3 inline-flex p-0.5 rounded-xl bg-slate-100 sm:bg-slate-200/60 text-xs font-bold" role="tablist" aria-label="Posting mode">
  {[
@@ -786,66 +834,24 @@ export default function CreateListingPage() {
  )}
  </div>
 
- {/* Stepper Progress Badges */}
- <div className={`flex items-center gap-2 select-none ${postMode === 'bulk' ? 'hidden' : ''}`}>
- {/* Step 1 Pill */}
- <button
- type="button"
- onClick={() => (isEditMode || step > 1) && setStep(1)}
- className={`flex items-center gap-2 px-3 py-1.5 rounded-xl text-xs font-bold transition ${
- step === 1
- ? 'bg-brand-500 text-white '
- : isEditMode || step > 1
- ? 'bg-emerald-50 text-emerald-700 border border-emerald-200 cursor-pointer'
- : 'bg-slate-100 text-slate-400 cursor-not-allowed'
- }`}
- >
- <span className="w-4 h-4 rounded-full flex items-center justify-center text-[10px] bg-black/15">
- {step > 1 ? <Check className="w-3 h-3 stroke-[3]" /> : '1'}
- </span>
- <span>Item</span>
- </button>
-
- <ChevronRight className="w-3.5 h-3.5 text-slate-300" />
-
- {/* Step 2 Pill */}
- <button
- type="button"
- onClick={() => (isEditMode || step > 2) && setStep(2)}
- className={`flex items-center gap-2 px-3 py-1.5 rounded-xl text-xs font-bold transition ${
- step === 2
- ? 'bg-brand-500 text-white '
- : isEditMode || step > 2
- ? 'bg-emerald-50 text-emerald-700 border border-emerald-200 cursor-pointer'
- : 'bg-slate-100 text-slate-400 cursor-not-allowed'
- }`}
- >
- <span className="w-4 h-4 rounded-full flex items-center justify-center text-[10px] bg-black/15">
- {step > 2 ? <Check className="w-3 h-3 stroke-[3]" /> : '2'}
- </span>
- <span>Specifics</span>
- </button>
-
- <ChevronRight className="w-3.5 h-3.5 text-slate-300" />
-
- {/* Step 3 Pill */}
- <button
- type="button"
- onClick={() => isEditMode && setStep(3)}
- className={`flex items-center gap-2 px-3 py-1.5 rounded-xl text-xs font-bold transition ${
- step === 3
- ? 'bg-brand-500 text-white '
- : isEditMode
- ? 'bg-emerald-50 text-emerald-700 border border-emerald-200 cursor-pointer'
- : 'bg-slate-100 text-slate-400 cursor-default'
- }`}
- >
- <span className="w-4 h-4 rounded-full flex items-center justify-center text-[10px] bg-black/15">
- 3
- </span>
- <span>Pricing</span>
- </button>
- </div>
+ {/* Stepper: the same component for Single listing and Bulk post, labels swap with the mode */}
+ {postMode === 'bulk' ? (
+ <WizardStepper
+ steps={editBatchId ? BULK_EDIT_STEPS : BULK_STEPS}
+ current={bulkStep}
+ isReachable={(n) => n <= bulkMaxStep}
+ isDone={(n) => n < bulkMaxStep}
+ onSelect={setBulkStep}
+ />
+ ) : (
+ <WizardStepper
+ steps={SINGLE_STEPS}
+ current={step}
+ isReachable={(n) => isEditMode || step > n}
+ isDone={(n) => step > n}
+ onSelect={setStep}
+ />
+ )}
  </div>
 
  {postMode === 'single' ? (
@@ -903,79 +909,7 @@ export default function CreateListingPage() {
  <span className="text-[11px] text-slate-500 font-medium">Choose how you want to list</span>
  </div>
 
- <div className="grid grid-cols-1 sm:grid-cols-3 gap-3">
- {/* Second-Hand */}
- <button
- type="button"
- onClick={() => handleModeChange('second-hand')}
- className={`p-4 rounded-2xl border-2 text-left transition cursor-pointer relative ${
- mode === 'second-hand'
- ? 'border-brand-600 bg-brand-50/50 text-brand-950 ring-2 ring-brand-100'
- : 'border-slate-200 hover:border-slate-300 text-slate-700 bg-white'
- }`}
- >
- <div className="w-9 h-9 rounded-xl bg-brand-100 text-brand-700 flex items-center justify-center mb-2.5">
- <RefreshCw className="w-4 h-4" />
- </div>
- <h4 className="text-sm font-bold">Second-hand</h4>
- <p className="text-[11px] text-slate-500 mt-1 leading-snug">
- Pre-loved graded gadgets, furniture, road bikes, tools
- </p>
- {mode === 'second-hand' && (
- <div className="absolute top-3 right-3 w-5 h-5 rounded-full bg-brand-600 text-white flex items-center justify-center">
- <Check className="w-3 h-3 stroke-[3]" />
- </div>
- )}
- </button>
-
- {/* Brand New */}
- <button
- type="button"
- onClick={() => handleModeChange('new')}
- className={`p-4 rounded-2xl border-2 text-left transition cursor-pointer relative ${
- mode === 'new'
- ? 'border-emerald-600 bg-emerald-50/50 text-emerald-950 ring-2 ring-emerald-100'
- : 'border-slate-200 hover:border-slate-300 text-slate-700 bg-white'
- }`}
- >
- <div className="w-9 h-9 rounded-xl bg-emerald-100 text-emerald-700 flex items-center justify-center mb-2.5">
- <Sparkles className="w-4 h-4" />
- </div>
- <h4 className="text-sm font-bold">Brand-New</h4>
- <p className="text-[11px] text-slate-500 mt-1 leading-snug">
- Factory-sealed electronics, boutique fashion, crafts
- </p>
- {mode === 'new' && (
- <div className="absolute top-3 right-3 w-5 h-5 rounded-full bg-emerald-600 text-white flex items-center justify-center">
- <Check className="w-3 h-3 stroke-[3]" />
- </div>
- )}
- </button>
-
- {/* Services */}
- <button
- type="button"
- onClick={() => handleModeChange('service')}
- className={`p-4 rounded-2xl border-2 text-left transition cursor-pointer relative ${
- mode === 'service'
- ? 'border-sky-600 bg-sky-50/50 text-sky-950 ring-2 ring-sky-100'
- : 'border-slate-200 hover:border-slate-300 text-slate-700 bg-white'
- }`}
- >
- <div className="w-9 h-9 rounded-xl bg-sky-100 text-sky-700 flex items-center justify-center mb-2.5">
- <Wrench className="w-4 h-4" />
- </div>
- <h4 className="text-sm font-bold">Local Services</h4>
- <p className="text-[11px] text-slate-500 mt-1 leading-snug">
- Barbers, braiders, mechanics, phone repair, tutors
- </p>
- {mode === 'service' && (
- <div className="absolute top-3 right-3 w-5 h-5 rounded-full bg-sky-600 text-white flex items-center justify-center">
- <Check className="w-3 h-3 stroke-[3]" />
- </div>
- )}
- </button>
- </div>
+ <ModeCards value={mode} onChange={handleModeChange} />
  </div>
 
  {/* 1.2 Title Input with Live Length Indicator */}
@@ -1697,7 +1631,7 @@ export default function CreateListingPage() {
  </div>
 
  {/* Right Sticky Column: Live Listing Card Preview (4 Columns) */}
- <div className="hidden lg:block lg:col-span-4">
+ <div className="hidden lg:block lg:col-span-4 lg:self-stretch">
  <div className="sticky top-24 space-y-4">
  <div className="flex items-center gap-1.5 text-xs font-bold text-slate-700 uppercase tracking-wider">
  <Eye className="w-4 h-4 text-brand-600" />
@@ -1782,9 +1716,18 @@ export default function CreateListingPage() {
  </div>
  </>
  ) : (
- <div className="max-w-3xl">
- <BulkPostPanel user={user} showToast={showToast} navigate={navigate} />
- </div>
+ <BulkPostPanel
+ key={editBatchId || 'new-batch'}
+ user={user}
+ showToast={showToast}
+ navigate={navigate}
+ step={bulkStep}
+ setStep={setBulkStep}
+ maxStep={bulkMaxStep}
+ setMaxStep={setBulkMaxStep}
+ editBatchId={isEditMode ? editBatchId : null}
+ focusId={isEditMode ? editListingId : null}
+ />
  )}
  </div>
 

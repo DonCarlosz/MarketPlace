@@ -165,7 +165,7 @@ export const REUSED_PHOTO_WARNING = {
  * Different seller + matching photo => soft "reused_photo" warning only.
  * Services are never hard blocked: providers legitimately reuse a work sample or logo.
  */
-export const checkImageDuplicates = async ({ sellerId, hashes, mode, excludeListingId = null }) => {
+export const checkImageDuplicates = async ({ sellerId, hashes, mode, excludeListingId = null, excludeBatchId = null }) => {
   const result = { duplicateOfOwn: false, reusedFromOthers: false };
   const usable = (hashes || []).filter(isInformativeHash);
   if (usable.length === 0 || mongoose.connection.readyState !== 1) return result;
@@ -183,6 +183,8 @@ export const checkImageDuplicates = async ({ sellerId, hashes, mode, excludeList
             mode: { $ne: 'service' },
             imageHashes: { $exists: true, $ne: [] },
             ...excludeFilter,
+            // Moving a photo between items of the same Bulk post batch is not a duplicate
+            ...(excludeBatchId ? { bulkBatchId: { $ne: excludeBatchId } } : {}),
           })
             .select('+imageHashes')
             .limit(500)

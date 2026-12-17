@@ -1,14 +1,13 @@
 import React from 'react';
 import { RotateCcw, X, AlertCircle } from 'lucide-react';
-import { formatSaving } from '../utils/imageCompress';
 
-/** One in-flight photo: preview, thin progress bar, size saving, and Retry when it failed. */
+/** One in-flight photo: preview, thin progress bar, and Retry when it failed. Compression stays silent. */
 export default function UploadTile({ item, onRetry, onRemove, className = '' }) {
   const failed = item.status === 'failed';
   const pct = Math.round((item.progress || 0) * 100);
   const label =
     item.status === 'compressing'
-      ? 'Compressing'
+      ? 'Preparing'
       : item.status === 'uploading'
         ? `${pct}%`
         : item.status === 'queued'
@@ -37,10 +36,7 @@ export default function UploadTile({ item, onRetry, onRemove, className = '' }) 
                 style={{ width: `${item.status === 'compressing' ? 8 : Math.max(4, pct)}%` }}
               />
             </div>
-            <div className="mt-1 flex items-center justify-between text-[9px] font-semibold text-white">
-              <span>{label}</span>
-              {item.finalSize && item.compressed ? <span className="truncate ml-1">{formatSaving(item.originalSize, item.finalSize)}</span> : null}
-            </div>
+            <div className="mt-1 text-[9px] font-semibold text-white">{label}</div>
           </>
         )}
       </div>

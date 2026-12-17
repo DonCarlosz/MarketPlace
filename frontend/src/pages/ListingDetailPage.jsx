@@ -1,6 +1,6 @@
 import React, { useState, useEffect } from 'react';
 import { useParams, useNavigate, Link, useSearchParams } from 'react-router-dom';
-import API, { resolveMediaUrl } from '../services/api';
+import API, { resolveMediaUrl, optimizeImageUrl } from '../services/api';
 import { listingDetailCache } from '../utils/routeCache';
 import { useAuth } from '../context/AuthContext';
 import { useFavorites } from '../context/FavoritesContext';
@@ -45,6 +45,7 @@ import {
  Download,
  Link2,
  Loader2,
+ Layers,
 } from 'lucide-react';
 
 export default function ListingDetailPage() {
@@ -61,6 +62,8 @@ export default function ListingDetailPage() {
  const [listing, setListing] = useState(() => cachedItem?.listing || null);
  const [relatedListings, setRelatedListings] = useState(() => cachedItem?.related || []);
  const [sellerStats, setSellerStats] = useState(() => cachedItem?.sellerStats || null);
+ // Other active items from the same Bulk post (the seller's "drop")
+ const [batchItems, setBatchItems] = useState(() => cachedItem?.batchItems || []);
  const [loading, setLoading] = useState(() => !cachedItem);
 
  const sellerId = (listing?.seller?._id || listing?.seller?.id || listing?.seller)?.toString();
@@ -198,11 +201,13 @@ export default function ListingDetailPage() {
  setListing(cached.listing);
  setRelatedListings(cached.related || []);
  setSellerStats(cached.sellerStats || null);
+ setBatchItems(cached.batchItems || []);
  setLoading(false);
  if (isFreshHit) {
  return undefined;
  }
  } else {
+ setBatchItems([]);
  setLoading(true);
  }
 
@@ -213,8 +218,10 @@ export default function ListingDetailPage() {
  if (!cancelled && res.data?.success) {
  const fetchedListing = res.data.listing;
  const fetchedStats = res.data.sellerStats || null;
+ const fetchedBatch = Array.isArray(res.data.batchItems) ? res.data.batchItems : [];
  setListing(fetchedListing);
  setSellerStats(fetchedStats);
+ setBatchItems(fetchedBatch);
 
  // Use backend-bundled relatedListings (single round-trip! Eliminates 3s sequential waterfall)
  let related = Array.isArray(res.data.relatedListings) ? res.data.relatedListings : null;
@@ -240,7 +247,7 @@ export default function ListingDetailPage() {
 
  if (!cancelled) {
  setRelatedListings(related);
- listingDetailCache.set(id, { listing: fetchedListing, related, sellerStats: fetchedStats });
+ listingDetailCache.set(id, { listing: fetchedListing, related, sellerStats: fetchedStats, batchItems: fetchedBatch });
  }
  }
  } catch (err) {
@@ -401,6 +408,8 @@ export default function ListingDetailPage() {
  )
  )
  : ['https://images.unsplash.com/photo-1584438784894-089d6a62b8fa?auto=format&fit=crop&w=1000&q=80'];
+
+ const batchCount = listing.bulkBatchId ? batchItems.length + 1 : 0;
 
  const specificEntries =
  listing.itemSpecifics && typeof listing.itemSpecifics === 'object'
@@ -584,6 +593,19 @@ export default function ListingDetailPage() {
  <Clock className="w-3 h-3 text-slate-400" />
  <span>Posted {new Date(listing.createdAt).toLocaleDateString()}</span>
  </span>
+ {batchCount > 1 && (
+ <a
+ href="#batch-drop"
+ onClick={(e) => {
+ e.preventDefault();
+ document.getElementById('batch-drop')?.scrollIntoView({ behavior: 'smooth', block: 'center' });
+ }}
+ className="inline-flex items-center gap-1 bg-brand-50 text-brand-700 border border-brand-100 px-2.5 py-0.5 rounded-full text-[11px] font-bold"
+ >
+ <Layers className="w-3 h-3" />
+ <span>Batch · {batchCount} items</span>
+ </a>
+ )}
  </div>
 
  <div>
@@ -707,6 +729,59 @@ export default function ListingDetailPage() {
  </button>
  </div>
  </section>
+
+ {/* Bulk drop: every other item from the same batch, one swipe away */}
+ {batchCount > 1 && (
+ <section
+ id="batch-drop"
+ className="bg-white border-y border-slate-200 lg:border lg:rounded-2xl mt-2 lg:mt-0 py-4 space-y-3 scroll-mt-24"
+ >
+ <div className="flex items-center justify-between gap-3 px-4 sm:px-5">
+ <div className="min-w-0">
+ <h3 className="text-xs font-bold text-slate-900 uppercase tracking-wider flex items-center gap-1.5">
+ <Layers className="w-3.5 h-3.5 text-brand-600" />
+ Part of a {batchCount}-item bulk drop
+ </h3>
+ <p className="text-[11px] text-slate-500 mt-0.5">
+ {isOwnListing ? 'You posted these together in one bulk post.' : `Posted together by ${listing.seller?.name || 'this seller'}. Ask about several in one chat.`}
+ </p>
+ </div>
+ {isOwnListing && (
+ <Link
+ to={`/edit/${listing._id}`}
+ className="shrink-0 inline-flex items-center gap-1 text-[11px] font-bold text-brand-600 hover:text-brand-700"
+ >
+ <Edit3 className="w-3.5 h-3.5" />
+ Edit batch
+ </Link>
+ )}
+ </div>
+ <div className="flex gap-2.5 overflow-x-auto px-4 sm:px-5 scroll-px-4 sm:scroll-px-5 pb-1 snap-x no-scrollbar">
+ <div className="snap-start shrink-0 w-28">
+ <div className="relative aspect-square rounded-xl overflow-hidden border-2 border-brand-600 ring-2 ring-brand-100 bg-slate-100">
+ {images[0] && <img src={optimizeImageUrl(images[0], 240)} alt="" className="w-full h-full object-cover" loading="lazy" decoding="async" />}
+ <span className="absolute bottom-1 left-1 bg-brand-600 text-white text-[9px] font-bold px-1.5 py-0.5 rounded">Viewing</span>
+ </div>
+ <div className="mt-1.5 text-xs font-black text-slate-900 truncate">{formatPrice(listing.price, listing.priceType)}</div>
+ <div className="text-[11px] text-slate-500 truncate">{listing.title}</div>
+ </div>
+ {batchItems.map((item) => {
+ const cover = item.images?.[0]?.url ? optimizeImageUrl(resolveMediaUrl(item.images[0].url), 240) : '';
+ return (
+ <Link key={item._id} to={`/listing/${item._id}`} className="snap-start shrink-0 w-28 group">
+ <div className="aspect-square rounded-xl overflow-hidden border border-slate-200 bg-slate-100 group-hover:border-slate-300 transition">
+ {cover && <img src={cover} alt={item.title} className="w-full h-full object-cover group-hover:scale-105 transition-transform duration-300" loading="lazy" decoding="async" />}
+ </div>
+ <div className="mt-1.5 text-xs font-black text-slate-900 truncate">{formatPrice(item.price, item.priceType)}</div>
+ <div className="text-[11px] text-slate-500 truncate">{item.title}</div>
+ </Link>
+ );
+ })}
+ {/* keeps the right edge padded when the strip scrolls */}
+ <span className="shrink-0 w-px" aria-hidden />
+ </div>
+ </section>
+ )}
 
  {/* Seller Trust Band (flat on mobile, framed on lg+, zero nested stat boxes) */}
  <section className="bg-white border-y border-slate-200 lg:border lg:rounded-2xl mt-2 lg:mt-0 px-4 sm:px-5 py-4 space-y-3.5">

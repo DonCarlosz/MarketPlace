@@ -11,7 +11,11 @@ export const ModeProvider = ({ children }) => {
 
   const [searchQuery, setSearchQuery] = useState('');
   const [selectedCategory, setSelectedCategory] = useState('All');
+  // Market distance filter: 'all' means Anywhere. distanceAnchor is an explicit point the
+  // radius is measured from ({ type: 'gps' | 'point', coordinates: [lng, lat], label }).
+  // With no explicit anchor the selected State / LGA is used.
   const [radiusKm, setRadiusKm] = useState('all');
+  const [distanceAnchor, setDistanceAnchor] = useState(null);
   const [userLocation, setUserLocation] = useState({
     city: 'All Locations',
     coordinates: null,
@@ -31,10 +35,12 @@ export const ModeProvider = ({ children }) => {
       setSelectedCategory,
       radiusKm,
       setRadiusKm,
+      distanceAnchor,
+      setDistanceAnchor,
       userLocation,
       setUserLocation,
     }),
-    [mode, searchQuery, selectedCategory, radiusKm, userLocation]
+    [mode, searchQuery, selectedCategory, radiusKm, distanceAnchor, userLocation]
   );
 
   return <ModeContext.Provider value={value}>{children}</ModeContext.Provider>;

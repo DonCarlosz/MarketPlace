@@ -9,6 +9,7 @@ import {
   specsMatch,
 } from '../shared/taxonomy.js';
 import { normalizeStateName, parseLgaFilter } from '../shared/nigeria.js';
+import { parseRadiusKm, parseLngLat, roundLngLat, haversineKm } from '../utils/feedGeo.js';
 
 export const MAX_SAVED_SEARCHES = 10;
 // At most one push per saved search in this window; extra matches are summarised later
@@ -47,6 +48,19 @@ export const normalizeSavedSearchInput = (body = {}) => {
 
   const condition = mode !== 'service' && CONDITIONS.includes(f.condition) ? f.condition : '';
 
+  // Optional distance: a radius only counts with an anchor point (GPS or a chosen place).
+  // The anchor is rounded to about 100 m before it is stored.
+  let radiusKm = parseRadiusKm(f.radiusKm);
+  let near = null;
+  if (radiusKm && f.near && typeof f.near === 'object') {
+    const coords = Array.isArray(f.near.coordinates) ? parseLngLat(f.near.coordinates[0], f.near.coordinates[1]) : null;
+    if (coords) {
+      const label = typeof f.near.label === 'string' ? f.near.label.replace(/\s+/g, ' ').trim().slice(0, 60) : '';
+      near = { coordinates: roundLngLat(coords), label: label || 'Selected location' };
+    }
+  }
+  if (!near) radiusKm = null;
+
   // Goods only: spec filters (services never carry goods specs)
   let specs = {};
   if (mode !== 'service' && f.specs && typeof f.specs === 'object' && !Array.isArray(f.specs)) {
@@ -57,14 +71,14 @@ export const normalizeSavedSearchInput = (body = {}) => {
 
   const hasCriteria =
     Boolean(query) || Boolean(category) || Boolean(state) || lga.length > 0 || minPrice !== null ||
-    maxPrice !== null || Boolean(condition) || Object.keys(specs).length > 0;
+    maxPrice !== null || Boolean(condition) || Object.keys(specs).length > 0 || Boolean(radiusKm);
   if (!hasCriteria) {
     return { ok: false, message: 'Type a search or pick a filter before saving.' };
   }
 
   const value = {
     query,
-    filters: { mode, category, state, lga, minPrice, maxPrice, condition, specs },
+    filters: { mode, category, state, lga, minPrice, maxPrice, condition, specs, radiusKm, near },
   };
   value.signature = buildSavedSearchSignature(value);
   const customName = typeof raw.name === 'string' ? raw.name.replace(/\s+/g, ' ').trim().slice(0, 80) : '';
@@ -86,6 +100,8 @@ export const buildSavedSearchSignature = ({ query, filters }) => {
     filters.maxPrice ?? '',
     filters.condition || '',
     specs,
+    filters.radiusKm || '',
+    filters.radiusKm && filters.near?.coordinates ? roundLngLat(filters.near.coordinates) : '',
   ]);
 };
 
@@ -101,6 +117,7 @@ export const buildSavedSearchName = ({ query, filters }) => {
   else if (filters.state) parts.push(filters.state === 'FCT' ? 'Abuja' : filters.state);
   if (filters.maxPrice !== null && filters.maxPrice !== undefined) parts.push(`under ₦${formatK(filters.maxPrice)}`);
   else if (filters.minPrice !== null && filters.minPrice !== undefined) parts.push(`from ₦${formatK(filters.minPrice)}`);
+  if (filters.radiusKm) parts.push(`within ${filters.radiusKm} km`);
   if (parts.length === 0 && filters.mode) parts.push(filters.mode === 'service' ? 'Services' : filters.mode === 'new' ? 'Brand-new items' : 'Second-hand items');
   return parts.join(' · ').slice(0, 80) || 'Saved search';
 };
@@ -136,6 +153,15 @@ export const listingMatchesSavedSearch = (listing, saved) => {
   if (f.maxPrice !== null && f.maxPrice !== undefined && price > f.maxPrice) return false;
 
   if (f.condition && listing.condition !== f.condition) return false;
+
+  // Distance: same rule as the feed, listings without coordinates are outside any radius
+  const radiusKm = parseRadiusKm(f.radiusKm);
+  const center = radiusKm && Array.isArray(f.near?.coordinates) ? parseLngLat(f.near.coordinates[0], f.near.coordinates[1]) : null;
+  if (radiusKm && center) {
+    const c = listing.location?.coordinates;
+    const point = Array.isArray(c) ? parseLngLat(c[0], c[1]) : null;
+    if (!point || haversineKm(center, point) > radiusKm) return false;
+  }
 
   const specs = plain(f.specs);
   if (listing.mode !== 'service' && Object.keys(specs).length && !specsMatch(listing.itemSpecifics, specs)) {
@@ -180,6 +206,11 @@ export const buildSavedSearchUrl = (saved) => {
   if (f.maxPrice !== null && f.maxPrice !== undefined) p.set('maxPrice', String(f.maxPrice));
   if (f.condition) p.set('condition', f.condition);
   for (const [k, v] of Object.entries(plain(f.specs))) p.set(`spec_${k}`, v);
+  if (f.radiusKm && Array.isArray(f.near?.coordinates) && f.near.coordinates.length === 2) {
+    p.set('radius', String(f.radiusKm));
+    p.set('near', f.near.coordinates.join(','));
+    if (f.near.label) p.set('nearLabel', f.near.label);
+  }
   if (saved._id) p.set('saved', String(saved._id));
   return `/market?${p.toString()}`;
 };

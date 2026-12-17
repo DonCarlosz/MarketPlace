@@ -181,6 +181,17 @@ const listingSchema = new mongoose.Schema(
       type: Date,
       default: null,
     },
+    // Bulk post: every item published together shares one batch id so the seller can edit the
+    // whole batch again in the Bulk editor. Single listings keep null / 'single'.
+    bulkBatchId: {
+      type: String,
+      default: null,
+    },
+    postedVia: {
+      type: String,
+      enum: ['single', 'bulk'],
+      default: 'single',
+    },
     // G18: free weekly bump. The default "newest" feed sorts by bumpedAt, then createdAt.
     bumpedAt: {
       type: Date,
@@ -231,6 +242,7 @@ listingSchema.index({ status: 1, views: -1 });
 listingSchema.index({ status: 1, state: 1, lga: 1, createdAt: -1 });
 // Lifecycle job scans: only active listings with an expiry date
 listingSchema.index({ status: 1, expiresAt: 1 });
+listingSchema.index({ seller: 1, bulkBatchId: 1, createdAt: 1 }, { partialFilterExpression: { bulkBatchId: { $type: 'string' } } });
 listingSchema.index({ imageHashes: 1 });
 listingSchema.index({ imageHashBands: 1, status: 1 });
 

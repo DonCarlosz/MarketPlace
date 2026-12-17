@@ -129,3 +129,70 @@ export const calculateDistanceKm = (lon1, lat1, lon2, lat2) => {
   const c = 2 * Math.atan2(Math.sqrt(a), Math.sqrt(1 - a));
   return Math.round(R * c);
 };
+
+// ---- Market distance filter ----
+
+export const DISTANCE_PRESETS_KM = [5, 15, 50, 100];
+export const MIN_RADIUS_KM = 1;
+export const MAX_RADIUS_KM = 1000;
+
+/** Clamp a typed custom distance to 1 to 1000 km (one decimal). Returns null when empty or invalid. */
+export const clampRadiusKm = (value) => {
+  const n = Number(value);
+  if (!Number.isFinite(n) || n <= 0) return null;
+  return Math.round(Math.min(MAX_RADIUS_KM, Math.max(MIN_RADIUS_KM, n)) * 10) / 10;
+};
+
+const exactCity = (name) => {
+  const key = String(name || '').trim().toLowerCase().replace(/[^a-z0-9 ]/g, '');
+  return key && NIGERIAN_CITIES[key] ? NIGERIAN_CITIES[key].coordinates : null;
+};
+
+/**
+ * Anchor point for a State / LGA selection, used when someone filters by distance from an area.
+ * Tries the town gazetteer for the area or LGA name, then falls back to the state's centre.
+ * `popularAreas` is the state's area shortcut list ({ label, lgas }).
+ */
+export const resolveAreaAnchor = ({ state, stateLabel, stateCoordinates, lga, popularAreas = [], aliases = {} }) => {
+  if (!state || !Array.isArray(stateCoordinates)) return null;
+  const lgas = String(lga || '')
+    .split(',')
+    .map((s) => s.trim())
+    .filter(Boolean);
+  if (lgas.length === 0) {
+    return { type: 'area', coordinates: stateCoordinates, label: stateLabel || state };
+  }
+  const area = popularAreas.find((a) => a.lgas.join(',') === lgas.join(','));
+  const label = area?.label || lgas.join(', ');
+  const candidates = [
+    ...(area ? [area.label, ...area.label.split('/').map((s) => s.trim())] : []),
+    ...lgas,
+    // Town names that map to one of these LGAs, e.g. "warri" for Warri South
+    ...Object.entries(aliases)
+      .filter(([, v]) => Array.isArray(v) && v[0] === state && lgas.includes(v[1]))
+      .map(([k]) => k),
+  ];
+  for (const name of candidates) {
+    const coords = exactCity(name);
+    if (coords) return { type: 'area', coordinates: coords, label };
+  }
+  return { type: 'area', coordinates: stateCoordinates, label };
+};
+
+/** Ask the browser for the current position. Resolves [lng, lat] rounded to about 100 m. */
+export const getCurrentLngLat = () =>
+  new Promise((resolve, reject) => {
+    if (typeof navigator === 'undefined' || !navigator.geolocation) {
+      reject(new Error('unsupported'));
+      return;
+    }
+    navigator.geolocation.getCurrentPosition(
+      (pos) =>
+        resolve([
+          Math.round(pos.coords.longitude * 1000) / 1000,
+          Math.round(pos.coords.latitude * 1000) / 1000,
+        ]),
+      (err) => reject(err),
+      { enableHighAccuracy: false, timeout: 10000, maximumAge: 5 * 60 * 1000 }
+    );
+  });

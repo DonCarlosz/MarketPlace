@@ -1,5 +1,5 @@
 import React, { useState, useEffect } from 'react';
-import { NIGERIAN_CITY_LIST } from '../utils/geo';
+import { DISTANCE_PRESETS_KM, clampRadiusKm, MAX_RADIUS_KM } from '../utils/geo';
 import { SPEC_FIELDS, getSpecLabel } from '../shared/taxonomy';
 import { NIGERIA_STATES, POPULAR_STATES, getState, getPopularAreas } from '../shared/nigeria';
 import {
@@ -8,6 +8,8 @@ import {
   RotateCcw,
   SlidersHorizontal,
   X,
+  LocateFixed,
+  Loader2,
 } from 'lucide-react';
 
 const PRICE_PRESETS = [
@@ -27,14 +29,6 @@ const CONDITION_OPTIONS = [
   { id: 'fair', label: 'Fair (Visible Wear)' },
 ];
 
-const RADIUS_OPTIONS = [
-  { id: 'all', label: 'Any Distance' },
-  { id: '15', label: 'Within 15 km' },
-  { id: '35', label: 'Within 35 km' },
-  { id: '75', label: 'Within 75 km' },
-  { id: '150', label: 'Within 150 km' },
-];
-
 export default function FilterSidebar({
   selectedCategory = 'All',
   mode = 'second-hand',
@@ -42,10 +36,14 @@ export default function FilterSidebar({
   onPriceChange,
   conditionFilter = 'all',
   onConditionChange,
-  activeCity = 'All Locations',
-  onCityChange,
   radiusKm = 'all',
   onRadiusChange,
+  distanceAnchor = null,
+  gpsActive = false,
+  savedPoint = null,
+  areaAnchor = null,
+  onAnchorChange,
+  locating = false,
   stateFilter = '',
   onStateChange,
   lgaFilter = '',
@@ -67,6 +65,23 @@ export default function FilterSidebar({
   const popularAreas = getPopularAreas(stateFilter);
   const activeArea = popularAreas.find((a) => a.lgas.join(',') === lgaFilter);
   const lgaIsList = lgaFilter.includes(',');
+
+  // Custom distance (any km outside the presets)
+  const radiusIsPreset = radiusKm === 'all' || DISTANCE_PRESETS_KM.includes(Number(radiusKm));
+  const [customKm, setCustomKm] = useState(radiusIsPreset ? '' : String(radiusKm));
+  useEffect(() => {
+    if (radiusKm === 'all' || DISTANCE_PRESETS_KM.includes(Number(radiusKm))) setCustomKm('');
+    else setCustomKm(String(radiusKm));
+  }, [radiusKm]);
+  const applyCustomKm = () => {
+    const km = clampRadiusKm(customKm);
+    if (!km) {
+      setCustomKm(radiusIsPreset ? '' : String(radiusKm));
+      return;
+    }
+    setCustomKm(String(km));
+    if (Number(radiusKm) !== km) onRadiusChange?.(km);
+  };
 
   const [localMin, setLocalMin] = useState(priceFilter.min || '');
   const [localMax, setLocalMax] = useState(priceFilter.max || '');
@@ -91,8 +106,7 @@ export default function FilterSidebar({
     priceFilter.min ||
     priceFilter.max ||
     conditionFilter !== 'all' ||
-    radiusKm !== 'all' ||
-    activeCity !== 'All Locations' ||
+    Boolean(distanceAnchor) ||
     Boolean(stateFilter) ||
     Boolean(lgaFilter) ||
     Object.keys(specFilters).length > 0;
@@ -364,33 +378,91 @@ export default function FilterSidebar({
             </div>
           )}
 
-          <span className="text-[11px] font-bold text-slate-400 block mb-1.5 mt-1">Distance from</span>
-          <select
-            value={activeCity}
-            onChange={(e) => onCityChange(e.target.value)}
-            className="w-full text-xs font-bold text-slate-800 bg-slate-50 border border-slate-200 rounded-xl px-3 py-2 focus:outline-none focus:border-slate-400 cursor-pointer mb-2"
-          >
-            {NIGERIAN_CITY_LIST.map((city) => (
-              <option key={city} value={city}>
-                {city === 'All Locations' ? 'Anywhere' : city}
-              </option>
-            ))}
-          </select>
-          <div className="flex flex-wrap gap-1.5">
-            {RADIUS_OPTIONS.map((r) => {
-              const active = radiusKm.toString() === r.id;
-              return (
-                <button
-                  key={r.id}
-                  type="button"
-                  onClick={() => onRadiusChange(r.id === 'all' ? 'all' : Number(r.id))}
-                  className={chipClass(active)}
-                >
-                  {r.label}
-                </button>
-              );
-            })}
+          {/* Distance: Anywhere by default, presets or any custom km */}
+          <div className="flex items-center justify-between mb-1.5 mt-1">
+            <span className="text-[11px] font-bold text-slate-400">Distance</span>
+            {distanceAnchor && (
+              <span className="text-[11px] font-semibold text-slate-500 truncate max-w-[60%]" title={distanceAnchor.label}>
+                from {distanceAnchor.label}
+              </span>
+            )}
           </div>
+          <div className="flex flex-wrap items-center gap-1.5">
+            <button type="button" onClick={() => onRadiusChange?.('all')} className={chipClass(!distanceAnchor)}>
+              Anywhere
+            </button>
+            {DISTANCE_PRESETS_KM.map((km) => (
+              <button
+                key={km}
+                type="button"
+                disabled={locating}
+                onClick={() => onRadiusChange?.(km)}
+                className={`${chipClass(Boolean(distanceAnchor) && Number(radiusKm) === km)} disabled:opacity-60`}
+              >
+                {km} km
+              </button>
+            ))}
+            <label
+              className={`inline-flex items-center gap-1 pl-2.5 pr-2 py-1 rounded-lg border text-[11px] font-semibold transition-colors ${
+                distanceAnchor && !radiusIsPreset
+                  ? 'bg-brand-50 text-brand-700 border-brand-300'
+                  : 'bg-slate-50 text-slate-600 border-slate-200 focus-within:border-slate-400'
+              }`}
+            >
+              <input
+                type="number"
+                inputMode="decimal"
+                min="1"
+                max={MAX_RADIUS_KM}
+                step="1"
+                value={customKm}
+                placeholder="Custom"
+                aria-label="Custom distance in km"
+                onChange={(e) => setCustomKm(e.target.value)}
+                onBlur={applyCustomKm}
+                onKeyDown={(e) => {
+                  if (e.key === 'Enter') {
+                    e.preventDefault();
+                    applyCustomKm();
+                  }
+                }}
+                className="w-14 bg-transparent outline-none placeholder:text-slate-400 [appearance:textfield] [&::-webkit-inner-spin-button]:appearance-none [&::-webkit-outer-spin-button]:appearance-none"
+              />
+              <span className="text-slate-400">km</span>
+            </label>
+          </div>
+
+          {/* Where the distance is measured from */}
+          {(distanceAnchor || locating) && (
+            <div className="flex flex-wrap items-center gap-1.5 mt-2">
+              <button
+                type="button"
+                onClick={() => onAnchorChange?.('gps')}
+                disabled={locating}
+                className={`${chipClass(gpsActive)} inline-flex items-center gap-1 disabled:opacity-60`}
+              >
+                {locating ? <Loader2 className="w-3 h-3 animate-spin" /> : <LocateFixed className="w-3 h-3" />}
+                My location
+              </button>
+              {areaAnchor && (
+                <button
+                  type="button"
+                  onClick={() => onAnchorChange?.('area')}
+                  className={chipClass(!gpsActive && !savedPoint)}
+                >
+                  {areaAnchor.label}
+                </button>
+              )}
+              {savedPoint && <span className={chipClass(true)}>{savedPoint.label}</span>}
+            </div>
+          )}
+          {!distanceAnchor && !locating && (
+            <p className="text-[10.5px] text-slate-400 mt-2 leading-snug">
+              {areaAnchor
+                ? `Pick a distance to search around ${areaAnchor.label}.`
+                : 'Pick a distance to search around you, or choose a State above.'}
+            </p>
+          )}
         </div>
 
         {/* 4. Direct In-Person Trust Callout */}

@@ -3,6 +3,7 @@ import { flushPendingSavedSearchPushes } from '../services/savedSearchService.js
 import { backfillListingLocations } from '../services/locationBackfillService.js';
 import { invalidateListingsCache } from '../controllers/listingController.js';
 import { backfillBumpedAt } from '../services/listingStatsService.js';
+import { applyListingFixes } from './dataFixes.js';
 
 const LIFECYCLE_INTERVAL_MS = 30 * 60 * 1000;
 const SAVED_SEARCH_FLUSH_INTERVAL_MS = 10 * 60 * 1000;
@@ -39,6 +40,15 @@ export function startBackgroundJobs({ io = null } = {}) {
       })
       .catch((err) => console.warn('[Bump] backfill failed:', err?.message || err));
   }, 3000).unref?.();
+
+  // Owner requested one-off listing corrections (idempotent)
+  setTimeout(() => {
+    applyListingFixes()
+      .then((n) => {
+        if (n) invalidateListingsCache();
+      })
+      .catch((err) => console.warn('[DataFix] failed:', err?.message || err));
+  }, 5000).unref?.();
 
   setTimeout(() => {
     backfillListingLocations()

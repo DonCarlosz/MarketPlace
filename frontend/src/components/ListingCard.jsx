@@ -19,12 +19,26 @@ import {
   Trash2,
   RotateCcw,
   Edit3,
+  Eye,
+  MessageSquare,
+  ArrowUp,
+  Loader2,
+  Layers,
 } from 'lucide-react';
+
+const compactCount = (n) => {
+  const v = Number(n) || 0;
+  if (v >= 10000) return `${Math.round(v / 1000)}k`;
+  if (v >= 1000) return `${(v / 1000).toFixed(1).replace(/\.0$/, '')}k`;
+  return String(v);
+};
 
 const FALLBACK_IMAGE =
   'https://images.unsplash.com/photo-1584438784894-089d6a62b8fa?auto=format&fit=crop&w=600&q=75';
 
-const ListingCard = memo(function ListingCard({ listing, layout = 'grid', ownerActions = null }) {
+// ownerInsights: { views7d, saves, chats7d } shown only to the owner, in the card footer.
+// bump: { onBump, busy } renders a Bump pill on the photo only while a bump is allowed.
+const ListingCard = memo(function ListingCard({ listing, layout = 'grid', ownerActions = null, ownerInsights = null, bump = null }) {
   const { isFavorite, toggleFavorite } = useFavorites();
   const [ownerMenuOpen, setOwnerMenuOpen] = useState(false);
 
@@ -44,7 +58,11 @@ const ListingCard = memo(function ListingCard({ listing, layout = 'grid', ownerA
     category,
     seller,
     createdAt,
+    bulkBatchId,
+    bulkBatchCount,
   } = listing;
+  // Items from one Bulk post show their batch size so buyers know there is more in the drop
+  const batchCount = bulkBatchId && Number(bulkBatchCount) > 1 ? Number(bulkBatchCount) : 0;
 
   const favorited = isFavorite(_id);
   const displayCategory = categoryLabel(mode, category);
@@ -83,6 +101,21 @@ const ListingCard = memo(function ListingCard({ listing, layout = 'grid', ownerA
     );
   };
 
+  const topBadges = (
+    <div className="absolute top-2 left-2 z-10 flex items-center gap-1">
+      {getModeBadge()}
+      {batchCount > 0 && (
+        <span
+          className="inline-flex items-center gap-0.5 bg-white/95 text-slate-800 border border-slate-200 text-[9px] sm:text-[10px] font-bold px-1.5 py-0.5 rounded"
+          title={`Part of a ${batchCount}-item bulk drop`}
+        >
+          <Layers className="w-2.5 h-2.5 text-brand-600" />
+          Batch · {batchCount}
+        </span>
+      )}
+    </div>
+  );
+
   // Horizontal List View Layout
   if (layout === 'list') {
     return (
@@ -104,7 +137,7 @@ const ListingCard = memo(function ListingCard({ listing, layout = 'grid', ownerA
             decoding="async"
           />
 
-          <div className="absolute top-2 left-2 z-10">{getModeBadge()}</div>
+          {topBadges}
 
           <button
             type="button"
@@ -218,7 +251,7 @@ const ListingCard = memo(function ListingCard({ listing, layout = 'grid', ownerA
           />
         </div>
 
-        <div className="absolute top-2 left-2 z-10">{getModeBadge()}</div>
+        {topBadges}
 
         {ownerActions ? (
           <div
@@ -265,7 +298,7 @@ const ListingCard = memo(function ListingCard({ listing, layout = 'grid', ownerA
                       className="w-full flex items-center gap-2 px-2.5 py-2 text-[11px] font-bold text-slate-700 hover:bg-slate-50 text-left whitespace-nowrap transition-colors cursor-pointer border-b border-slate-100"
                     >
                       <Edit3 className="w-3.5 h-3.5 text-slate-500 shrink-0" />
-                      <span>Edit Listing</span>
+                      <span>{batchCount > 0 ? 'Edit Batch' : 'Edit Listing'}</span>
                     </button>
                   )}
                   <button
@@ -331,6 +364,23 @@ const ListingCard = memo(function ListingCard({ listing, layout = 'grid', ownerA
             {condition.replace('-', ' ')}
           </span>
         )}
+
+        {bump && (
+          <button
+            type="button"
+            disabled={bump.busy}
+            onClick={(e) => {
+              e.preventDefault();
+              e.stopPropagation();
+              bump.onBump?.();
+            }}
+            title="Move to the top of Newest. Free once a week."
+            className="absolute bottom-2 right-2 z-10 inline-flex items-center gap-0.5 bg-white/95 hover:bg-white text-slate-900 border border-slate-200 text-[9px] sm:text-[10px] font-bold px-1.5 py-0.5 rounded transition active:scale-95 cursor-pointer disabled:opacity-70"
+          >
+            {bump.busy ? <Loader2 className="w-2.5 h-2.5 animate-spin" /> : <ArrowUp className="w-2.5 h-2.5 text-brand-600" />}
+            Bump
+          </button>
+        )}
       </div>
 
       <div className="px-2.5 py-2 sm:px-3 sm:py-2.5 flex flex-col flex-1 min-h-0 justify-between overflow-hidden">
@@ -358,7 +408,25 @@ const ListingCard = memo(function ListingCard({ listing, layout = 'grid', ownerA
             <span className="truncate font-medium">{location?.city || 'Local'}</span>
           </div>
 
-          {distanceKm !== undefined && distanceKm !== null && (
+          {ownerInsights ? (
+            <div
+              className="inline-flex items-center gap-1.5 text-[10px] text-slate-400 tabular-nums shrink-0"
+              title="Views, saves and chats in the last 7 days"
+            >
+              <span className="inline-flex items-center gap-0.5" aria-label="Views in the last 7 days">
+                <Eye className="w-2.5 h-2.5" />
+                {compactCount(ownerInsights.views7d)}
+              </span>
+              <span className="inline-flex items-center gap-0.5" aria-label="Saves">
+                <Heart className="w-2.5 h-2.5" />
+                {compactCount(ownerInsights.saves)}
+              </span>
+              <span className="inline-flex items-center gap-0.5" aria-label="Chats in the last 7 days">
+                <MessageSquare className="w-2.5 h-2.5" />
+                {compactCount(ownerInsights.chats7d)}
+              </span>
+            </div>
+          ) : distanceKm !== undefined && distanceKm !== null && (
             <div className="inline-flex items-center gap-0.5 text-[9px] sm:text-[10px] font-bold px-1.5 py-0.5 rounded bg-slate-100 text-slate-600 shrink-0">
               <Navigation className="w-2.5 h-2.5 text-blue-500" />
               <span>{distanceKm === 0 ? 'Same town' : `${distanceKm} km`}</span>

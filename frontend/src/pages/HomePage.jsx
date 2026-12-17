@@ -4,7 +4,7 @@ import { useMode } from '../context/ModeContext';
 import { useAuth } from '../context/AuthContext';
 import API from '../services/api';
 import { getSocket } from '../services/socket';
-import { resolveCityCoordinates, calculateDistanceKm } from '../utils/geo';
+import { calculateDistanceKm, resolveAreaAnchor, getCurrentLngLat, clampRadiusKm } from '../utils/geo';
 import { marketListingsCache } from '../utils/routeCache';
 import { useToast } from '../context/ToastContext';
 import {
@@ -16,7 +16,7 @@ import {
  getSpecLabel,
  FILTERABLE_SPEC_KEYS,
 } from '../shared/taxonomy';
-import { normalizeStateName, getPopularAreas, parseLgaFilter } from '../shared/nigeria';
+import { normalizeStateName, getPopularAreas, parseLgaFilter, getState, AREA_ALIASES } from '../shared/nigeria';
 import ListingCard from '../components/ListingCard';
 import FilterSidebar from '../components/FilterSidebar';
 import SafetyBanner from '../components/SafetyBanner';
@@ -78,9 +78,11 @@ export default function HomePage() {
  setSelectedCategory,
  radiusKm,
  setRadiusKm,
+ distanceAnchor,
+ setDistanceAnchor,
  userLocation,
- setUserLocation,
  } = useMode();
+ const [locating, setLocating] = useState(false);
 
  const [sortBy, setSortBy] = useState('newest');
  const [priceFilter, setPriceFilter] = useState({ min: '', max: '' });
@@ -111,6 +113,9 @@ export default function HomePage() {
  const urlMax = searchParams.get('maxPrice');
  const urlCondition = searchParams.get('condition');
  const urlSaved = searchParams.get('saved');
+ const urlRadius = clampRadiusKm(searchParams.get('radius'));
+ const urlNear = (searchParams.get('near') || '').split(',').map(Number);
+ const urlNearLabel = (searchParams.get('nearLabel') || '').slice(0, 60);
  const urlSpecs = {};
  FILTERABLE_SPEC_KEYS.forEach((k) => {
  const v = searchParams.get(`spec_${k}`);
@@ -148,6 +153,12 @@ export default function HomePage() {
  }
  if (Object.keys(urlSpecs).length) {
  setSpecFilters(targetMode === 'service' ? {} : urlSpecs);
+ consumed = true;
+ }
+ // Saved search with a distance: ?radius=15&near=<lng>,<lat>&nearLabel=Ikeja
+ if (urlRadius && urlNear.length === 2 && urlNear.every(Number.isFinite)) {
+ setDistanceAnchor({ type: 'point', coordinates: urlNear, label: urlNearLabel || 'Saved location' });
+ setRadiusKm(urlRadius);
  consumed = true;
  }
  if (urlSaved && /^[a-f0-9]{24}$/i.test(urlSaved)) {
@@ -195,8 +206,22 @@ export default function HomePage() {
  const fetchAbortRef = useRef(null);
  const categories = CATEGORIES_BY_MODE[mode] || CATEGORIES_BY_MODE['second-hand'];
 
- // Current active city for proximity
- const activeCity = userLocation.city || user?.location?.city || 'All Locations';
+ // Distance filter. "Anywhere" (radiusKm 'all') never geo filters. With a radius, distance is
+ // measured from an explicit anchor (GPS or a saved point) or else the selected State / LGA.
+ const stateDef = getState(stateFilter);
+ const areaAnchor = stateDef
+ ? resolveAreaAnchor({
+ state: stateDef.name,
+ stateLabel: stateDef.name === 'FCT' ? 'Abuja' : stateDef.label,
+ stateCoordinates: stateDef.coordinates,
+ lga: lgaFilter,
+ popularAreas: getPopularAreas(stateDef.name),
+ aliases: AREA_ALIASES,
+ })
+ : null;
+ const radiusActive = radiusKm !== 'all' && Number(radiusKm) > 0;
+ const effectiveAnchor = radiusActive ? distanceAnchor || areaAnchor : null;
+ const anchorKey = effectiveAnchor ? `${effectiveAnchor.coordinates.join(',')}|${radiusKm}` : 'anywhere';
 
  // Cache key generator
  const getCacheKey = () => {
@@ -212,7 +237,7 @@ export default function HomePage() {
  specs: specFilters,
  radiusKm,
  sort: sortBy,
- city: activeCity,
+ near: anchorKey,
  userId: user?._id || user?.id || 'guest',
  });
  };
@@ -300,15 +325,10 @@ export default function HomePage() {
  });
  }
 
- // Pass user city to backend for proximity search & distance calculation
- if (activeCity && activeCity !== 'All Locations') {
- params.userCity = activeCity;
- const resolved = resolveCityCoordinates(activeCity);
- params.lng = resolved[0];
- params.lat = resolved[1];
- }
-
- if (radiusKm && radiusKm !== 'all') {
+ // Distance: only sent with a radius and an anchor, so "Anywhere" returns everything
+ if (effectiveAnchor) {
+ params.lng = effectiveAnchor.coordinates[0];
+ params.lat = effectiveAnchor.coordinates[1];
  params.radiusKm = Number(radiusKm);
  }
 
@@ -322,9 +342,11 @@ export default function HomePage() {
 
  // Compute distance in kilometers client-side for immediate display badge
  const currentCoords =
+ effectiveAnchor?.coordinates ||
+ (distanceAnchor?.type === 'gps' ? distanceAnchor.coordinates : null) ||
  userLocation.coordinates ||
  user?.location?.coordinates ||
- (activeCity !== 'All Locations' ? resolveCityCoordinates(activeCity) : null);
+ null;
 
  if (currentCoords && currentCoords.length === 2 && currentCoords[0] !== 0) {
  freshListings = freshListings.map((item) => {
@@ -341,7 +363,7 @@ export default function HomePage() {
  return item;
  });
 
- if (radiusKm && radiusKm !== 'all') {
+ if (effectiveAnchor) {
  freshListings = freshListings.filter(
  (item) => item.distanceKm === null || item.distanceKm <= Number(radiusKm)
  );
@@ -415,7 +437,7 @@ export default function HomePage() {
  unsub();
  window.removeEventListener('obuy:online', onOnline);
  };
- }, [mode, selectedCategory, searchQuery, sortBy, activeCity, stateFilter, lgaFilter, specKey]);
+ }, [mode, selectedCategory, searchQuery, sortBy, anchorKey, stateFilter, lgaFilter, specKey]);
 
  // Real-time background sync via Socket.io
  const liveInsertBlockedRef = useRef(false);
@@ -523,26 +545,69 @@ export default function HomePage() {
  fetchAbortRef.current.abort();
  }
  };
- }, [mode, selectedCategory, searchQuery, sortBy, radiusKm, conditionFilter, priceFilter, activeCity, stateFilter, lgaFilter, specKey, user]);
+ }, [mode, selectedCategory, searchQuery, sortBy, anchorKey, conditionFilter, priceFilter, stateFilter, lgaFilter, specKey, user]);
 
  const handleSearchSubmit = (e) => {
  e.preventDefault();
  fetchListings(false, 1, false);
  };
 
- const handleCityChange = (newCity) => {
- const coords = newCity === 'All Locations' ? null : resolveCityCoordinates(newCity);
- setUserLocation({
- city: newCity,
- coordinates: coords,
- });
+ // Ask for GPS once, then measure from it. Returns true when a location is available.
+ const requestMyLocation = async () => {
+ if (distanceAnchor?.type === 'gps') return true;
+ setLocating(true);
+ try {
+ const coords = await getCurrentLngLat();
+ setDistanceAnchor({ type: 'gps', coordinates: coords, label: 'My location' });
+ return true;
+ } catch {
+ showToast(
+ areaAnchor
+ ? 'Location is off. Measuring from your selected area instead.'
+ : 'Turn on location, or pick a State, to filter by distance.',
+ 'info'
+ );
+ return false;
+ } finally {
+ setLocating(false);
+ }
  };
+
+ // Pick a radius (number of km) or 'all' for Anywhere
+ const handleRadiusChange = async (value) => {
+ if (value === 'all') {
+ setRadiusKm('all');
+ return;
+ }
+ const km = clampRadiusKm(value);
+ if (!km) return;
+ if (distanceAnchor || areaAnchor) {
+ setRadiusKm(km);
+ return;
+ }
+ if (await requestMyLocation()) setRadiusKm(km);
+ };
+
+ // Where the distance is measured from: 'gps' or 'area' (the selected State / LGA)
+ const handleAnchorChange = async (kind) => {
+ if (kind === 'area') {
+ setDistanceAnchor(null);
+ return;
+ }
+ if (kind === 'gps') await requestMyLocation();
+ };
+
+ // A radius with nothing to measure from means Anywhere (e.g. the State was cleared)
+ useEffect(() => {
+ if (radiusActive && !distanceAnchor && !areaAnchor) setRadiusKm('all');
+ // eslint-disable-next-line react-hooks/exhaustive-deps
+ }, [radiusActive, distanceAnchor, areaAnchor?.label]);
 
  const handleResetAll = () => {
  setSearchQuery('');
  setSelectedCategory('All');
  setRadiusKm('all');
- handleCityChange('All Locations');
+ setDistanceAnchor(null);
  setPriceFilter({ min: '', max: '' });
  setConditionFilter('all');
  setStateFilter('');
@@ -565,16 +630,16 @@ export default function HomePage() {
  priceFilter.min ||
  priceFilter.max ||
  conditionFilter !== 'all' ||
- radiusKm !== 'all' ||
- activeCity !== 'All Locations' ||
+ Boolean(effectiveAnchor) ||
  Boolean(stateFilter) ||
  Boolean(lgaFilter) ||
  Object.keys(specFilters).length > 0;
 
  liveInsertBlockedRef.current = Boolean(hasActiveFilters);
 
- // Filters a saved search can store (distance is device specific, so it is not saved)
+ // Filters a saved search can store (a distance is saved with its anchor point)
  const canSaveSearch = Boolean(
+ effectiveAnchor ||
  searchQuery.trim() ||
  (selectedCategory && selectedCategory !== 'All') ||
  stateFilter ||
@@ -594,6 +659,7 @@ export default function HomePage() {
  priceFilter.max,
  conditionFilter,
  specKey,
+ anchorKey,
  ]);
  const isCurrentSearchSaved = savedSignature === currentSearchSignature;
 
@@ -616,6 +682,12 @@ export default function HomePage() {
  maxPrice: priceFilter.max,
  condition: conditionFilter !== 'all' ? conditionFilter : '',
  specs: mode === 'service' ? {} : specFilters,
+ ...(effectiveAnchor
+ ? {
+ radiusKm: Number(radiusKm),
+ near: { coordinates: effectiveAnchor.coordinates, label: effectiveAnchor.label },
+ }
+ : {}),
  },
  });
  if (res.data?.success) {
@@ -772,10 +844,14 @@ export default function HomePage() {
  onPriceChange={(newPrice) => setPriceFilter(newPrice)}
  conditionFilter={conditionFilter}
  onConditionChange={(c) => setConditionFilter(c)}
- activeCity={activeCity}
- onCityChange={(city) => handleCityChange(city)}
  radiusKm={radiusKm}
- onRadiusChange={(r) => setRadiusKm(r)}
+ onRadiusChange={handleRadiusChange}
+ distanceAnchor={effectiveAnchor}
+ gpsActive={distanceAnchor?.type === 'gps'}
+ savedPoint={distanceAnchor?.type === 'point' ? distanceAnchor : null}
+ areaAnchor={areaAnchor}
+ onAnchorChange={handleAnchorChange}
+ locating={locating}
  stateFilter={stateFilter}
  onStateChange={handleStateFilterChange}
  lgaFilter={lgaFilter}
@@ -803,8 +879,8 @@ export default function HomePage() {
  ? ` in ${lgaLabel}`
  : stateLabel
  ? ` in ${stateLabel}`
- : activeCity !== 'All Locations'
- ? ` near ${activeCity}`
+ : effectiveAnchor
+ ? ` within ${radiusKm} km of ${effectiveAnchor.label}`
  : ' in community'}
  </p>
  </div>
@@ -941,21 +1017,9 @@ export default function HomePage() {
  </button>
  </span>
  ))}
- {activeCity !== 'All Locations' && (
+ {effectiveAnchor && (
  <span className="inline-flex items-center gap-1 bg-slate-100 text-slate-700 px-2.5 py-1 rounded-full border border-slate-200 font-medium">
- {activeCity}
- <button
- type="button"
- onClick={() => handleCityChange('All Locations')}
- className="hover:text-slate-900 ml-0.5 font-bold"
- >
- ×
- </button>
- </span>
- )}
- {radiusKm !== 'all' && (
- <span className="inline-flex items-center gap-1 bg-slate-100 text-slate-700 px-2.5 py-1 rounded-full border border-slate-200 font-medium">
- Within {radiusKm} km
+ Within {radiusKm} km of {effectiveAnchor.label}
  <button
  type="button"
  onClick={() => setRadiusKm('all')}
@@ -1125,10 +1189,14 @@ export default function HomePage() {
  onPriceChange={(newPrice) => setPriceFilter(newPrice)}
  conditionFilter={conditionFilter}
  onConditionChange={(c) => setConditionFilter(c)}
- activeCity={activeCity}
- onCityChange={(city) => handleCityChange(city)}
  radiusKm={radiusKm}
- onRadiusChange={(r) => setRadiusKm(r)}
+ onRadiusChange={handleRadiusChange}
+ distanceAnchor={effectiveAnchor}
+ gpsActive={distanceAnchor?.type === 'gps'}
+ savedPoint={distanceAnchor?.type === 'point' ? distanceAnchor : null}
+ areaAnchor={areaAnchor}
+ onAnchorChange={handleAnchorChange}
+ locating={locating}
  stateFilter={stateFilter}
  onStateChange={handleStateFilterChange}
  lgaFilter={lgaFilter}
