@@ -1,0 +1,39 @@
+import { runListingLifecycleSweep } from '../services/listingLifecycleService.js';
+import { flushPendingSavedSearchPushes } from '../services/savedSearchService.js';
+import { backfillListingLocations } from '../services/locationBackfillService.js';
+import { invalidateListingsCache } from '../controllers/listingController.js';
+
+const LIFECYCLE_INTERVAL_MS = 30 * 60 * 1000;
+const SAVED_SEARCH_FLUSH_INTERVAL_MS = 10 * 60 * 1000;
+let started = false;
+
+/**
+ * Starts the periodic jobs once per process. Every job is idempotent, so a restart or a second
+ * instance only repeats no-op work. Set DISABLE_BACKGROUND_JOBS=true to turn them off (tests).
+ */
+export function startBackgroundJobs({ io = null } = {}) {
+  if (started || process.env.DISABLE_BACKGROUND_JOBS === 'true') return;
+  started = true;
+
+  const runLifecycle = () =>
+    runListingLifecycleSweep({ io, onChanged: () => invalidateListingsCache() })
+      .then((s) => {
+        if (s.expired || s.prompted || s.backfilled) {
+          console.log(`[Lifecycle] expired ${s.expired}, asked "still available" on ${s.prompted}, dated ${s.backfilled} older listings`);
+        }
+      })
+      .catch((err) => console.warn('[Lifecycle] sweep failed:', err?.message || err));
+
+  const runFlush = () =>
+    flushPendingSavedSearchPushes().catch((err) => console.warn('[SavedSearch] flush failed:', err?.message || err));
+
+  setTimeout(() => {
+    backfillListingLocations()
+      .then(() => invalidateListingsCache())
+      .catch((err) => console.warn('[Location] backfill failed:', err?.message || err));
+  }, 15000).unref?.();
+
+  setTimeout(runLifecycle, 60000).unref?.();
+  setInterval(runLifecycle, LIFECYCLE_INTERVAL_MS).unref?.();
+  setInterval(runFlush, SAVED_SEARCH_FLUSH_INTERVAL_MS).unref?.();
+}

@@ -78,6 +78,19 @@ export const resolveCityCoordinates = (cityName) => {
   return [3.3792, 6.5244];
 };
 
+// Like resolveCityCoordinates, but returns null instead of a Lagos default when the city is unknown
+export const resolveCityCoordinatesStrict = (cityName) => {
+  if (!cityName || typeof cityName !== 'string') return null;
+  const normalized = cityName.trim().toLowerCase().replace(/[^a-z0-9 ]/g, '');
+  if (normalized.length < 3) return null;
+  for (const [key, data] of Object.entries(NIGERIAN_CITIES)) {
+    if (normalized.includes(key) || key.includes(normalized)) {
+      return data.coordinates;
+    }
+  }
+  return null;
+};
+
 // Haversine formula to calculate true distance between two points in kilometers
 export const calculateDistanceKm = (lon1, lat1, lon2, lat2) => {
   if (

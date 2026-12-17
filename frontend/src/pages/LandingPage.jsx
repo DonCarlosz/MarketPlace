@@ -39,14 +39,14 @@ const CATEGORY_TILES = [
  },
  {
  name: 'Fashion & Wears',
- category: 'Fashion & Apparel',
+ category: 'Fashion & Clothing',
  mode: 'new',
  image: 'https://images.unsplash.com/photo-1543163521-1bf539c55dd2?auto=format&fit=crop&w=400&q=80',
  tag: 'Footwear & Fits',
  },
  {
  name: 'Home & Living',
- category: 'Furniture',
+ category: 'Furniture & Home',
  mode: 'second-hand',
  image: 'https://images.unsplash.com/photo-1555041469-a586c61ea9bc?auto=format&fit=crop&w=400&q=80',
  tag: 'Sofas, Tables, Decor',
@@ -75,10 +75,10 @@ const CATEGORY_TILES = [
 ];
 
 const POPULAR_SEARCHES = [
- { term: 'Phones', category: 'Electronics', mode: 'second-hand' },
+ { term: 'Phones', category: 'Phones & Tablets', mode: 'second-hand' },
  { term: 'Electronics', category: 'Electronics', mode: 'second-hand' },
- { term: 'Road Bikes', category: 'Vehicles', mode: 'second-hand' },
- { term: 'Furniture', category: 'Furniture', mode: 'second-hand' },
+ { term: 'Bikes', category: 'Vehicles', mode: 'second-hand' },
+ { term: 'Furniture', category: 'Furniture & Home', mode: 'second-hand' },
  { term: 'Barbers', category: 'Barbers & Hair', mode: 'service' },
  { term: 'Mechanics', category: 'Home Repair & Handyman', mode: 'service' },
 ];
@@ -280,7 +280,7 @@ export default function LandingPage() {
  onClick={() =>
  handleCategoryClick({
  name: 'Home & Living',
- category: 'Furniture',
+ category: 'Furniture & Home',
  mode: 'second-hand',
  })
  }
@@ -305,7 +305,7 @@ export default function LandingPage() {
  onClick={() =>
  handleCategoryClick({
  name: 'Fashion & Wears',
- category: 'Fashion & Apparel',
+ category: 'Fashion & Clothing',
  mode: 'new',
  })
  }

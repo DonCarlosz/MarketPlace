@@ -6,6 +6,17 @@ import API from '../services/api';
 import { getSocket } from '../services/socket';
 import { resolveCityCoordinates, calculateDistanceKm } from '../utils/geo';
 import { marketListingsCache } from '../utils/routeCache';
+import { useToast } from '../context/ToastContext';
+import {
+ CATEGORIES_BY_MODE as TAXONOMY_CATEGORIES,
+ isPhysicalMode,
+ categoryLabel,
+ getFilterKeysForCategory,
+ categoryHidesCondition,
+ getSpecLabel,
+ FILTERABLE_SPEC_KEYS,
+} from '../shared/taxonomy';
+import { normalizeStateName, getPopularAreas, parseLgaFilter } from '../shared/nigeria';
 import ListingCard from '../components/ListingCard';
 import FilterSidebar from '../components/FilterSidebar';
 import SafetyBanner from '../components/SafetyBanner';
@@ -22,45 +33,14 @@ import {
  List,
  X,
  Loader2,
+ Bookmark,
+ BookmarkCheck,
 } from 'lucide-react';
 
-const CATEGORIES_BY_MODE = {
- 'second-hand': [
- 'All',
- 'Electronics',
- 'Furniture',
- 'Vehicles',
- 'Clothing & Shoes',
- 'Home & Garden',
- 'Sports & Outdoors',
- 'Collectibles',
- 'Tools',
- 'Books & Games',
- ],
- new: [
- 'All',
- 'Electronics',
- 'Fashion & Apparel',
- 'Home Decor',
- 'Beauty & Personal Care',
- 'Fitness & Gear',
- 'Gadgets & Tech',
- 'Handmade & Crafts',
- 'Groceries & Snacks',
- ],
- service: [
- 'All',
- 'Barbers & Hair',
- 'Nail & Lash Techs',
- 'Photography & Video',
- 'Home Repair & Handyman',
- 'Tutors & Lessons',
- 'House Cleaning',
- 'Auto Detailing & Mechanics',
- 'Events & Catering',
- 'Personal Trainers',
- ],
-};
+// Category pills come from the shared taxonomy ('All' first)
+const CATEGORIES_BY_MODE = Object.fromEntries(
+ Object.entries(TAXONOMY_CATEGORIES).map(([m, list]) => [m, ['All', ...list.filter((c) => c !== 'Other')]])
+);
 
 // Persisted IndexedDB-backed SWR cache for instant return & offline viewing
 const PAGE_SIZE = 24;
@@ -86,7 +66,8 @@ const setBoundedCache = (key, payload) => {
 let lastMarketScrollY = 0;
 
 export default function HomePage() {
- const { user } = useAuth();
+ const { user, openAuthModal } = useAuth();
+ const { showToast } = useToast();
  const [searchParams, setSearchParams] = useSearchParams();
  const {
  mode,
@@ -104,18 +85,39 @@ export default function HomePage() {
  const [sortBy, setSortBy] = useState('newest');
  const [priceFilter, setPriceFilter] = useState({ min: '', max: '' });
  const [conditionFilter, setConditionFilter] = useState('all');
+ // State / LGA filters (lga may be a comma list for multi-LGA areas such as "Benin City")
+ const [stateFilter, setStateFilter] = useState('');
+ const [lgaFilter, setLgaFilter] = useState('');
+ // Category-aware spec filters, e.g. { brand: 'Apple', storage: '128GB' }
+ const [specFilters, setSpecFilters] = useState({});
+ const [savingSearch, setSavingSearch] = useState(false);
+ const [savedSignature, setSavedSignature] = useState('');
+ const specKey = JSON.stringify(specFilters);
 
  // Marketplace View Mode: 'grid' vs 'list'
  const [viewMode, setViewMode] = useState('grid');
  // Mobile Filter Drawer State
  const [mobileFilterDrawerOpen, setMobileFilterDrawerOpen] = useState(false);
 
- // Sync URL query params (?mode=, ?category=, ?search=) when navigated via deep link or Footer
+ // Sync URL query params when navigated via deep link, Footer or a saved-search push:
+ // ?mode= ?category= ?search= ?state= ?lga= ?minPrice= ?maxPrice= ?condition= ?spec_<key>= ?saved=
  useEffect(() => {
  const urlMode = searchParams.get('mode');
  const urlCategory = searchParams.get('category');
  const urlSearch = searchParams.get('search');
+ const urlState = searchParams.get('state');
+ const urlLga = searchParams.get('lga');
+ const urlMin = searchParams.get('minPrice');
+ const urlMax = searchParams.get('maxPrice');
+ const urlCondition = searchParams.get('condition');
+ const urlSaved = searchParams.get('saved');
+ const urlSpecs = {};
+ FILTERABLE_SPEC_KEYS.forEach((k) => {
+ const v = searchParams.get(`spec_${k}`);
+ if (v) urlSpecs[k] = v.slice(0, 60);
+ });
  let consumed = false;
+ const targetMode = urlMode && ['second-hand', 'new', 'service'].includes(urlMode) ? urlMode : mode;
 
  if (urlMode && ['second-hand', 'new', 'service'].includes(urlMode)) {
  setMode(urlMode);
@@ -123,17 +125,71 @@ export default function HomePage() {
  consumed = true;
  }
  if (urlCategory) {
- setSelectedCategory(urlCategory);
+ setSelectedCategory(isPhysicalMode(targetMode) ? categoryLabel(targetMode, urlCategory) : urlCategory);
  consumed = true;
  }
  if (urlSearch !== null) {
  setSearchQuery(urlSearch);
  consumed = true;
  }
+ if (urlState !== null || urlLga !== null) {
+ const st = normalizeStateName(urlState || '') || '';
+ setStateFilter(st);
+ setLgaFilter(parseLgaFilter(st || null, urlLga || '').join(','));
+ consumed = true;
+ }
+ if (urlMin !== null || urlMax !== null) {
+ setPriceFilter({ min: urlMin || '', max: urlMax || '' });
+ consumed = true;
+ }
+ if (urlCondition) {
+ setConditionFilter(['brand-new', 'like-new', 'good', 'fair', 'for-parts'].includes(urlCondition) ? urlCondition : 'all');
+ consumed = true;
+ }
+ if (Object.keys(urlSpecs).length) {
+ setSpecFilters(targetMode === 'service' ? {} : urlSpecs);
+ consumed = true;
+ }
+ if (urlSaved && /^[a-f0-9]{24}$/i.test(urlSaved)) {
+ if (user) API.post(`/saved-searches/${urlSaved}/seen`).catch(() => {});
+ consumed = true;
+ }
  if (consumed) {
  setSearchParams({}, { replace: true });
  }
+ // eslint-disable-next-line react-hooks/exhaustive-deps
  }, [searchParams, setMode, setSelectedCategory, setSearchQuery, setSearchParams]);
+
+ // Spec filters belong to one category: drop them when the category or mode changes
+ const specScopeRef = useRef(`${mode}|${selectedCategory}`);
+ useEffect(() => {
+ const scope = `${mode}|${selectedCategory}`;
+ if (specScopeRef.current !== scope) {
+ specScopeRef.current = scope;
+ const allowed = getFilterKeysForCategory(mode, selectedCategory);
+ setSpecFilters((prev) => {
+ const kept = Object.fromEntries(Object.entries(prev).filter(([k]) => allowed.includes(k)));
+ return Object.keys(kept).length === Object.keys(prev).length ? prev : kept;
+ });
+ }
+ }, [mode, selectedCategory]);
+
+ const specFilterKeys = mode === 'service' ? [] : getFilterKeysForCategory(mode, selectedCategory);
+ const hideConditionFilter = mode !== 'service' && categoryHidesCondition(mode, selectedCategory);
+
+ const handleStateFilterChange = (value) => {
+ setStateFilter(normalizeStateName(value || '') || '');
+ setLgaFilter('');
+ };
+
+ const handleSpecChange = (key, value) => {
+ setSpecFilters((prev) => {
+ const next = { ...prev };
+ if (value) next[key] = value;
+ else delete next[key];
+ return next;
+ });
+ };
 
  const socketRef = useRef(null);
  const fetchAbortRef = useRef(null);
@@ -151,6 +207,9 @@ export default function HomePage() {
  minPrice: priceFilter.min,
  maxPrice: priceFilter.max,
  condition: conditionFilter,
+ state: stateFilter,
+ lga: lgaFilter,
+ specs: specFilters,
  radiusKm,
  sort: sortBy,
  city: activeCity,
@@ -232,7 +291,14 @@ export default function HomePage() {
  if (selectedCategory && selectedCategory !== 'All') params.category = selectedCategory;
  if (priceFilter.min) params.minPrice = priceFilter.min;
  if (priceFilter.max) params.maxPrice = priceFilter.max;
- if (conditionFilter !== 'all') params.condition = conditionFilter;
+ if (conditionFilter !== 'all' && !hideConditionFilter) params.condition = conditionFilter;
+ if (stateFilter) params.state = stateFilter;
+ if (lgaFilter) params.lga = lgaFilter;
+ if (mode !== 'service') {
+ Object.entries(specFilters).forEach(([k, v]) => {
+ if (v) params[`spec_${k}`] = v;
+ });
+ }
 
  // Pass user city to backend for proximity search & distance calculation
  if (activeCity && activeCity !== 'All Locations') {
@@ -349,9 +415,10 @@ export default function HomePage() {
  unsub();
  window.removeEventListener('obuy:online', onOnline);
  };
- }, [mode, selectedCategory, searchQuery, sortBy, activeCity]);
+ }, [mode, selectedCategory, searchQuery, sortBy, activeCity, stateFilter, lgaFilter, specKey]);
 
  // Real-time background sync via Socket.io
+ const liveInsertBlockedRef = useRef(false);
  useEffect(() => {
  socketRef.current = getSocket();
 
@@ -363,6 +430,8 @@ export default function HomePage() {
  if (currentUserId && sellerId && currentUserId === sellerId) return;
  }
  if (newListing.mode !== mode && mode !== 'all') return;
+ // A live insert would ignore the active filters, so only do it on the unfiltered feed
+ if (liveInsertBlockedRef.current) return;
 
  setListings((prev) => {
  if (prev.some((item) => item._id === newListing._id)) return prev;
@@ -454,7 +523,7 @@ export default function HomePage() {
  fetchAbortRef.current.abort();
  }
  };
- }, [mode, selectedCategory, searchQuery, sortBy, radiusKm, conditionFilter, priceFilter, activeCity, user]);
+ }, [mode, selectedCategory, searchQuery, sortBy, radiusKm, conditionFilter, priceFilter, activeCity, stateFilter, lgaFilter, specKey, user]);
 
  const handleSearchSubmit = (e) => {
  e.preventDefault();
@@ -476,6 +545,9 @@ export default function HomePage() {
  handleCityChange('All Locations');
  setPriceFilter({ min: '', max: '' });
  setConditionFilter('all');
+ setStateFilter('');
+ setLgaFilter('');
+ setSpecFilters({});
  };
 
  // Filter listings where current logged in user is NOT the seller
@@ -494,7 +566,78 @@ export default function HomePage() {
  priceFilter.max ||
  conditionFilter !== 'all' ||
  radiusKm !== 'all' ||
- activeCity !== 'All Locations';
+ activeCity !== 'All Locations' ||
+ Boolean(stateFilter) ||
+ Boolean(lgaFilter) ||
+ Object.keys(specFilters).length > 0;
+
+ liveInsertBlockedRef.current = Boolean(hasActiveFilters);
+
+ // Filters a saved search can store (distance is device specific, so it is not saved)
+ const canSaveSearch = Boolean(
+ searchQuery.trim() ||
+ (selectedCategory && selectedCategory !== 'All') ||
+ stateFilter ||
+ lgaFilter ||
+ priceFilter.min ||
+ priceFilter.max ||
+ conditionFilter !== 'all' ||
+ Object.keys(specFilters).length
+ );
+ const currentSearchSignature = JSON.stringify([
+ mode,
+ searchQuery.trim().toLowerCase(),
+ selectedCategory,
+ stateFilter,
+ lgaFilter,
+ priceFilter.min,
+ priceFilter.max,
+ conditionFilter,
+ specKey,
+ ]);
+ const isCurrentSearchSaved = savedSignature === currentSearchSignature;
+
+ const handleSaveSearch = async () => {
+ if (!user) {
+ openAuthModal?.('login');
+ return;
+ }
+ if (savingSearch || isCurrentSearchSaved) return;
+ setSavingSearch(true);
+ try {
+ const res = await API.post('/saved-searches', {
+ query: searchQuery.trim(),
+ filters: {
+ mode,
+ category: selectedCategory !== 'All' ? selectedCategory : '',
+ state: stateFilter,
+ lga: lgaFilter,
+ minPrice: priceFilter.min,
+ maxPrice: priceFilter.max,
+ condition: conditionFilter !== 'all' ? conditionFilter : '',
+ specs: mode === 'service' ? {} : specFilters,
+ },
+ });
+ if (res.data?.success) {
+ setSavedSignature(currentSearchSignature);
+ showToast(
+ res.data.duplicate
+ ? 'Already saved. Find it in Saved Favorites.'
+ : 'Search saved. We will send a notification when something new matches.',
+ 'success'
+ );
+ }
+ } catch (err) {
+ showToast(err.response?.data?.message || 'Could not save this search. Please try again.', 'error');
+ } finally {
+ setSavingSearch(false);
+ }
+ };
+
+ const stateLabel = stateFilter ? (stateFilter === 'FCT' ? 'Abuja' : stateFilter) : '';
+ const lgaLabel = lgaFilter
+ ? getPopularAreas(stateFilter).find((a) => a.lgas.join(',') === lgaFilter)?.label || lgaFilter.split(',').join(', ')
+ : '';
 
  return (
  <PullToRefresh onRefresh={() => fetchListings(true)}>
@@ -633,6 +776,14 @@ export default function HomePage() {
  onCityChange={(city) => handleCityChange(city)}
  radiusKm={radiusKm}
  onRadiusChange={(r) => setRadiusKm(r)}
+ stateFilter={stateFilter}
+ onStateChange={handleStateFilterChange}
+ lgaFilter={lgaFilter}
+ onLgaChange={(v) => setLgaFilter(v)}
+ specFilterKeys={specFilterKeys}
+ specFilters={specFilters}
+ onSpecChange={handleSpecChange}
+ hideCondition={hideConditionFilter}
  onResetAll={handleResetAll}
  />
  </aside>
@@ -648,7 +799,13 @@ export default function HomePage() {
  <p className="text-xs text-slate-500 mt-0.5">
  {Math.max(totalCount, displayListings.length)}{' '}
  {Math.max(totalCount, displayListings.length) === 1 ? 'result' : 'results'}
- {activeCity !== 'All Locations' ? ` near ${activeCity}` : ' in community'}
+ {lgaLabel
+ ? ` in ${lgaLabel}`
+ : stateLabel
+ ? ` in ${stateLabel}`
+ : activeCity !== 'All Locations'
+ ? ` near ${activeCity}`
+ : ' in community'}
  </p>
  </div>
 
@@ -742,6 +899,48 @@ export default function HomePage() {
  </button>
  </span>
  )}
+ {stateFilter && (
+ <span className="inline-flex items-center gap-1 bg-slate-100 text-slate-700 px-2.5 py-1 rounded-full border border-slate-200 font-medium">
+ {stateLabel}
+ <button
+ type="button"
+ onClick={() => handleStateFilterChange('')}
+ aria-label="Clear state"
+ className="hover:text-slate-900 ml-0.5 font-bold"
+ >
+ ×
+ </button>
+ </span>
+ )}
+ {lgaFilter && (
+ <span className="inline-flex items-center gap-1 bg-slate-100 text-slate-700 px-2.5 py-1 rounded-full border border-slate-200 font-medium">
+ {lgaLabel}
+ <button
+ type="button"
+ onClick={() => setLgaFilter('')}
+ aria-label="Clear LGA"
+ className="hover:text-slate-900 ml-0.5 font-bold"
+ >
+ ×
+ </button>
+ </span>
+ )}
+ {Object.entries(specFilters).map(([k, v]) => (
+ <span
+ key={k}
+ className="inline-flex items-center gap-1 bg-slate-100 text-slate-700 px-2.5 py-1 rounded-full border border-slate-200 font-medium"
+ >
+ {getSpecLabel(k, mode, selectedCategory)}: {v}
+ <button
+ type="button"
+ onClick={() => handleSpecChange(k, '')}
+ aria-label={`Clear ${k}`}
+ className="hover:text-slate-900 ml-0.5 font-bold"
+ >
+ ×
+ </button>
+ </span>
+ ))}
  {activeCity !== 'All Locations' && (
  <span className="inline-flex items-center gap-1 bg-slate-100 text-slate-700 px-2.5 py-1 rounded-full border border-slate-200 font-medium">
  {activeCity}
@@ -789,6 +988,21 @@ export default function HomePage() {
  ×
  </button>
  </span>
+ )}
+ {canSaveSearch && (
+ <button
+ type="button"
+ onClick={handleSaveSearch}
+ disabled={savingSearch}
+ className={`inline-flex items-center gap-1 px-2.5 py-1 rounded-full border font-semibold transition-colors cursor-pointer disabled:opacity-60 ${
+ isCurrentSearchSaved
+ ? 'bg-brand-50 text-brand-700 border-brand-300'
+ : 'bg-white text-slate-700 border-slate-300 hover:border-slate-400'
+ }`}
+ >
+ {isCurrentSearchSaved ? <BookmarkCheck className="w-3.5 h-3.5" /> : <Bookmark className="w-3.5 h-3.5" />}
+ <span>{isCurrentSearchSaved ? 'Saved' : 'Save search'}</span>
+ </button>
  )}
  <button
  type="button"
@@ -915,6 +1129,14 @@ export default function HomePage() {
  onCityChange={(city) => handleCityChange(city)}
  radiusKm={radiusKm}
  onRadiusChange={(r) => setRadiusKm(r)}
+ stateFilter={stateFilter}
+ onStateChange={handleStateFilterChange}
+ lgaFilter={lgaFilter}
+ onLgaChange={(v) => setLgaFilter(v)}
+ specFilterKeys={specFilterKeys}
+ specFilters={specFilters}
+ onSpecChange={handleSpecChange}
+ hideCondition={hideConditionFilter}
  onResetAll={handleResetAll}
  onClose={() => setMobileFilterDrawerOpen(false)}
  totalResults={displayListings.length}

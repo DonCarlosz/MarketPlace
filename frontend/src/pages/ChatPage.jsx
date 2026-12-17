@@ -126,6 +126,13 @@ const mergeLatestPage = (prev, freshMsgs, hasMore, keepIds) => {
 
 const MESSAGE_PAGE_SIZE = 50;
 
+// Chat anti-scam copy (server scoring in backend/src/utils/chatSafety.js decides new messages)
+const LEGACY_SCAM_PATTERN =
+ /(?:send|wire|pay|transfer)\s+(?:transport|delivery|fare|advance|commitment|deposit)|pay\s+before\s+seeing|chat\s+on\s+whatsapp\s+only|take\s+this\s+offline|fake\s+alert|credited\s+your\s+account|release\s+the\s+item/i;
+const DEFAULT_SAFETY_NOTE =
+ 'Stay safe: never pay transport fees or send money before inspecting in person. Keep deals in oBuy chat.';
+const SENDER_SAFETY_NOTE = 'A safety tip is shown with this message. Keep payments and contact details in oBuy chat.';
+
 export default function ChatPage() {
   const { user, openAuthModal } = useAuth();
   const [searchParams, setSearchParams] = useSearchParams();
@@ -4196,12 +4203,17 @@ export default function ChatPage() {
  }
 
  // 5. Standard Text Bubble (Inline Timestamp + Ticks + Edited Tag + Reply Quote + Scam Guard)
- const isSuspicious =
+ // One calm safety note per message: the server score wins; the client pattern covers older messages.
+ const serverFlag = msg.safetyFlag?.level ? msg.safetyFlag : null;
+ const legacySuspicious =
+ !serverFlag &&
  !isMe &&
  msg.content &&
- /(?:send|wire|pay|transfer)\s+(?:transport|delivery|fare|advance|commitment|deposit)|pay\s+before\s+seeing|chat\s+on\s+whatsapp\s+only|take\s+this\s+offline|fake\s+alert|credited\s+your\s+account|release\s+the\s+item/i.test(
- msg.content
- );
+ LEGACY_SCAM_PATTERN.test(msg.content);
+ const receiverSafetyNote = !isMe
+ ? serverFlag?.message || (legacySuspicious ? DEFAULT_SAFETY_NOTE : '')
+ : '';
+ const senderSafetyNote = isMe && serverFlag ? SENDER_SAFETY_NOTE : '';
 
  return renderBubbleWrapper(
  <div className={`flex flex-col ${isMe ? 'items-end' : 'items-start'}`}>
@@ -4221,16 +4233,16 @@ export default function ChatPage() {
  </span>
  </div>
 
- {isSuspicious && (
- <div className="mt-1.5 max-w-[85vw] sm:max-w-[420px] p-2.5 rounded-xl bg-amber-50 border border-amber-200 text-amber-900 text-[11px] flex items-start gap-2">
- <ShieldAlert className="w-4 h-4 text-amber-600 shrink-0 mt-0.5" />
- <div className="space-y-0.5 leading-snug">
- <span className="font-bold block">Safety Alert: Potential High-Risk Request</span>
- <span>
- Counterparty may have requested advance payment, transport money, or off-platform contact. oBuy strongly advises meeting in an open public spot and physically inspecting items before sending any money.
+ {receiverSafetyNote && (
+ <div className="mt-1.5 max-w-[82vw] sm:max-w-[420px] px-2.5 py-2 rounded-xl bg-amber-50 border border-amber-200 text-amber-900 text-[11px] flex items-start gap-2">
+ <ShieldAlert className="w-3.5 h-3.5 text-amber-600 shrink-0 mt-0.5" />
+ <span className="leading-snug">{receiverSafetyNote}</span>
+ </div>
+ )}
+ {senderSafetyNote && (
+ <span className="mt-1 max-w-[82vw] sm:max-w-[420px] text-[10px] text-slate-400 text-right leading-snug">
+ {senderSafetyNote}
  </span>
- </div>
- </div>
  )}
  </div>
  );

@@ -25,6 +25,8 @@ import userRoutes from './routes/userRoutes.js';
 import aiRoutes from './routes/aiRoutes.js';
 import notificationRoutes from './routes/notificationRoutes.js';
 import seoRoutes from './routes/seoRoutes.js';
+import savedSearchRoutes from './routes/savedSearchRoutes.js';
+import { startBackgroundJobs } from './jobs/backgroundJobs.js';
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
@@ -123,6 +125,9 @@ const io = new Server(server, {
 setupChatSocket(io);
 app.set('io', io);
 
+// Idempotent periodic jobs: State/LGA backfill, goods expiry + "Still available?", saved-search digests
+startBackgroundJobs({ io });
+
 // Security, gzip compression & utility middlewares
 app.use(
   helmet({
@@ -205,6 +210,7 @@ app.use('/api/reports', reportRoutes);
 app.use('/api/upload', uploadRoutes);
 app.use('/api/ai', aiRoutes);
 app.use('/api/notifications', notificationRoutes);
+app.use('/api/saved-searches', savedSearchRoutes);
 
 // Error Handling Middlewares
 app.use(notFound);

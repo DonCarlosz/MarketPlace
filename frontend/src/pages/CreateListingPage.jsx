@@ -11,7 +11,16 @@ import {
  profileRouteCache,
 } from '../utils/routeCache';
 import { formatPrice } from '../utils/format';
-import { NIGERIAN_CITY_LIST } from '../utils/geo';
+import { NIGERIAN_CITY_LIST, NIGERIAN_CITIES as CITY_GAZETTEER } from '../utils/geo';
+import {
+ CATEGORIES_BY_MODE,
+ SPEC_FIELDS,
+ normalizeCategory,
+ getSpecKeysForCategory,
+ getSpecLabel,
+ categoryHidesCondition,
+} from '../shared/taxonomy';
+import { NIGERIA_STATES, AREA_ALIASES, getState, inferStateLga } from '../shared/nigeria';
 import ResponsiveSheet from '../components/ResponsiveSheet';
 import {
  Upload,
@@ -37,45 +46,8 @@ import {
  GraduationCap,
  Truck,
  Loader2,
+ LocateFixed,
 } from 'lucide-react';
-
-const CATEGORIES_BY_MODE = {
- 'second-hand': [
- 'Electronics',
- 'Furniture',
- 'Vehicles',
- 'Clothing & Shoes',
- 'Home & Garden',
- 'Sports & Outdoors',
- 'Collectibles',
- 'Tools',
- 'Books & Games',
- 'Other',
- ],
- new: [
- 'Electronics',
- 'Fashion & Apparel',
- 'Home Decor',
- 'Beauty & Personal Care',
- 'Fitness & Gear',
- 'Gadgets & Tech',
- 'Handmade & Crafts',
- 'Groceries & Snacks',
- 'Other',
- ],
- service: [
- 'Barbers & Hair',
- 'Nail & Lash Techs',
- 'Photography & Video',
- 'Home Repair & Handyman',
- 'Tutors & Lessons',
- 'House Cleaning',
- 'Auto Detailing & Mechanics',
- 'Events & Catering',
- 'Personal Trainers',
- 'Other',
- ],
-};
 
 const CONDITION_TIERS = [
  {
@@ -135,6 +107,50 @@ const SAFE_MEETUP_PRESETS = [
 
 const NIGERIAN_CITIES = NIGERIAN_CITY_LIST.filter((c) => c !== 'All Locations');
 
+const titleCase = (value) => value.replace(/\b([a-z])/g, (m) => m.toUpperCase());
+
+// Town suggestions for a state: known cities plus common areas from the shared alias list
+const townSuggestionsFor = (stateName) => {
+ const state = getState(stateName);
+ if (!state) return NIGERIAN_CITIES;
+ const out = new Set([state.capital]);
+ Object.values(CITY_GAZETTEER).forEach((c) => {
+ if (getState(c.state)?.name === state.name) out.add(c.city);
+ });
+ Object.entries(AREA_ALIASES).forEach(([alias, [aliasState]]) => {
+ if (aliasState === state.name && alias.length > 2) out.add(titleCase(alias));
+ });
+ return [...out].slice(0, 40);
+};
+
+// Title keyword hints for goods categories (first match wins, so specific rules come first)
+const GOODS_KEYWORD_RULES = [
+ [/\b(tyres?|tires?|headlamps?|bumper|gearbox|alternator|brake pads?|shock absorbers?)\b/, 'Vehicle Parts'],
+ [/\b(iphone|samsung galaxy|tecno|infinix|itel|redmi|xiaomi|pixel|phone|ipad|tablet)\b/, 'Phones & Tablets'],
+ [/\b(laptop|macbook|thinkpad|elitebook|desktop|imac|computer)\b/, 'Computers & Laptops'],
+ [/\b(bicycle|dumbbells?|treadmill|football|jersey|gym)\b/, 'Sports & Fitness'],
+ [/\b(car|toyota|honda|lexus|benz|mercedes|motorcycle|okada|keke|bus)\b/, 'Vehicles'],
+ [/\b(self[- ]?contain|mini flat|apartment|duplex|bungalow|shortlet|plot of land)\b/, 'Property'],
+ [/\b(tv|television|fridge|freezer|generator|speaker|playstation|ps[45]|xbox|inverter|microwave|blender)\b/, 'Electronics'],
+ [/\b(sofa|table|chairs?|bed|mattress|wardrobe|shelf|curtains?)\b/, 'Furniture & Home'],
+ [/\b(shirts?|shoes?|sneakers?|dress|hoodie|jeans|handbag|gown|trousers?|ankara)\b/, 'Fashion & Clothing'],
+ [/\b(baby|stroller|diapers?|toys?|kids)\b/, 'Babies & Kids'],
+ [/\b(perfume|body cream|wig|makeup|lotion)\b/, 'Health & Beauty'],
+ [/\b(drill|grinder|welding|spanner|toolbox)\b/, 'Tools & Hardware'],
+ [/\b(books?|novel|textbook)\b/, 'Books & Media'],
+];
+
+// Legacy generic spec keys kept on save so older listings never lose details
+const LEGACY_GOODS_SPEC_KEYS = ['storageRam', 'yearMileage', 'materialSize'];
+
+const lowerFirstKeys = (obj) => {
+ const out = {};
+ Object.entries(obj || {}).forEach(([k, v]) => {
+ if (typeof v === 'string' && v.trim()) out[k.charAt(0).toLowerCase() + k.slice(1)] = v;
+ });
+ return out;
+};
+
 export default function CreateListingPage() {
  const { id: editListingId } = useParams();
  const isEditMode = Boolean(editListingId);
@@ -152,6 +168,7 @@ export default function CreateListingPage() {
  const [mode, setMode] = useState(defaultMode || 'second-hand');
  const [title, setTitle] = useState('');
  const [category, setCategory] = useState(CATEGORIES_BY_MODE[mode][0]);
+ const [categoryTouched, setCategoryTouched] = useState(false);
 
  // Step 2: Media, Condition & Dynamic Specifics
  const [images, setImages] = useState([]);
@@ -172,6 +189,9 @@ export default function CreateListingPage() {
  serviceScope: '',
  });
 
+ // Goods specs keyed by the shared taxonomy (brand, storage, mileage, bedrooms...)
+ const [goodsSpecs, setGoodsSpecs] = useState({});
+
  // Step 3: Pricing, Negotiation & Safe Meetup
  const [price, setPrice] = useState('');
  const [priceType, setPriceType] = useState('fixed');
@@ -182,6 +202,13 @@ export default function CreateListingPage() {
  (userLocation.city && userLocation.city !== 'All Locations' ? userLocation.city : 'Benin City')
  );
  const [neighborhood, setNeighborhood] = useState(user?.location?.neighborhood || '');
+ // State + LGA (inferred from the town until the seller picks them)
+ const [placeState, setPlaceState] = useState(() => inferStateLga({ city }).state || '');
+ const [placeLga, setPlaceLga] = useState(() => inferStateLga({ city }).lga || '');
+ const [stateTouched, setStateTouched] = useState(false);
+ const [lgaTouched, setLgaTouched] = useState(false);
+ const [pinnedCoords, setPinnedCoords] = useState(null);
+ const [locating, setLocating] = useState(false);
  const [preferredMeetup, setPreferredMeetup] = useState(SAFE_MEETUP_PRESETS[0].text);
  const [allowsDelivery, setAllowsDelivery] = useState(false);
  const [termsAgreed, setTermsAgreed] = useState(false);
@@ -226,8 +253,12 @@ export default function CreateListingPage() {
  if (!aiDraftResult) return;
  if (aiDraftResult.title) setTitle(aiDraftResult.title);
  if (aiDraftResult.description) setDescription(aiDraftResult.description);
- if (aiDraftResult.category && CATEGORIES_BY_MODE[mode]?.includes(aiDraftResult.category)) {
- setCategory(aiDraftResult.category);
+ if (aiDraftResult.category) {
+ if (mode === 'service') {
+ if (CATEGORIES_BY_MODE.service.includes(aiDraftResult.category)) setCategory(aiDraftResult.category);
+ } else {
+ setCategory(normalizeCategory(mode, aiDraftResult.category));
+ }
  }
  if (aiDraftResult.condition) setCondition(aiDraftResult.condition);
  if (aiDraftResult.suggestedPrice) setPrice(aiDraftResult.suggestedPrice.toString());
@@ -238,7 +269,10 @@ export default function CreateListingPage() {
  if (aiDraftResult.preferredMeetupAdvice) {
  setPreferredMeetup(aiDraftResult.preferredMeetupAdvice);
  }
- if (aiDraftResult.itemSpecifics) {
+ if (aiDraftResult.itemSpecifics && mode !== 'service') {
+ const aiSpecs = lowerFirstKeys(aiDraftResult.itemSpecifics);
+ setGoodsSpecs((prev) => ({ ...prev, ...aiSpecs }));
+ } else if (aiDraftResult.itemSpecifics) {
  setSpecifics((prev) => ({
  ...prev,
  brand: aiDraftResult.itemSpecifics.Brand || prev.brand,
@@ -296,7 +330,11 @@ export default function CreateListingPage() {
  setMode(resolvedMode);
  setTitle(existing.title || '');
  const modeCats = CATEGORIES_BY_MODE[resolvedMode] || CATEGORIES_BY_MODE['second-hand'];
+ if (resolvedMode === 'service') {
  setCategory(modeCats.includes(existing.category) ? existing.category : existing.category || modeCats[0]);
+ } else {
+ setCategory(normalizeCategory(resolvedMode, existing.category));
+ }
  setImages(Array.isArray(existing.images) ? existing.images : []);
  setCondition(
  existing.condition ||
@@ -316,6 +354,7 @@ export default function CreateListingPage() {
  materialSize: rawSpecs.materialSize || '',
  serviceScope: existing.serviceType || rawSpecs.serviceScope || '',
  });
+ if (resolvedMode !== 'service') setGoodsSpecs(lowerFirstKeys(rawSpecs));
 
  setPrice(existing.price !== undefined && existing.price !== null ? String(existing.price) : '');
  setPriceType(existing.priceType || 'fixed');
@@ -327,6 +366,17 @@ export default function CreateListingPage() {
  );
  setCity(existing.location?.city || user?.location?.city || 'Benin City');
  setNeighborhood(existing.location?.neighborhood || '');
+ {
+ const inferred = inferStateLga({
+ city: existing.location?.city,
+ neighborhood: existing.location?.neighborhood,
+ state: existing.state,
+ });
+ setPlaceState(existing.state || inferred.state || '');
+ setPlaceLga(existing.lga || inferred.lga || '');
+ setStateTouched(Boolean(existing.state));
+ setLgaTouched(Boolean(existing.lga));
+ }
  setPreferredMeetup(existing.preferredMeetup || SAFE_MEETUP_PRESETS[0].text);
  setAllowsDelivery(Boolean(existing.allowsDelivery));
  setTermsAgreed(true);
@@ -361,17 +411,11 @@ export default function CreateListingPage() {
  } else if (t.includes('mechanic') || t.includes('car') || t.includes('auto')) {
  setCategory('Auto Detailing & Mechanics');
  }
- } else {
- if (t.includes('iphone') || t.includes('samsung') || t.includes('laptop') || t.includes('phone') || t.includes('macbook')) {
- setCategory('Electronics');
- } else if (t.includes('car') || t.includes('bike') || t.includes('toyota') || t.includes('motor')) {
- setCategory('Vehicles');
- } else if (t.includes('sofa') || t.includes('table') || t.includes('chair') || t.includes('bed')) {
- setCategory('Furniture');
- } else if (t.includes('shirt') || t.includes('shoe') || t.includes('dress') || t.includes('hoodie')) {
- setCategory(mode === 'new' ? 'Fashion & Apparel' : 'Clothing & Shoes');
+ } else if (!categoryTouched) {
+ const rule = GOODS_KEYWORD_RULES.find(([rx]) => rx.test(t));
+ if (rule && CATEGORIES_BY_MODE[mode].includes(rule[1])) setCategory(rule[1]);
  }
- }
+ // eslint-disable-next-line react-hooks/exhaustive-deps
  }, [title, mode]);
 
  // Scroll to top on step change
@@ -496,6 +540,62 @@ export default function CreateListingPage() {
  setSpecifics((prev) => ({ ...prev, [key]: val }));
  };
 
+ const handleGoodsSpecChange = (key, val) => {
+ setGoodsSpecs((prev) => ({ ...prev, [key]: val }));
+ };
+
+ const goodsSpecKeys = mode === 'service' ? [] : getSpecKeysForCategory(mode, category);
+ const hidesCondition = mode !== 'service' && categoryHidesCondition(mode, category);
+
+ // Keep State / LGA in step with the town until the seller picks them by hand
+ useEffect(() => {
+ const inferred = inferStateLga({ city, neighborhood, state: stateTouched ? placeState : null });
+ if (!stateTouched && inferred.state && inferred.state !== placeState) setPlaceState(inferred.state);
+ if (!lgaTouched && inferred.state && inferred.state === (stateTouched ? placeState : inferred.state)) {
+ setPlaceLga(inferred.lga || '');
+ }
+ // eslint-disable-next-line react-hooks/exhaustive-deps
+ }, [city, neighborhood]);
+
+ const handleStatePick = (value) => {
+ setPlaceState(value);
+ setStateTouched(true);
+ setPlaceLga('');
+ setLgaTouched(false);
+ const picked = getState(value);
+ if (picked) {
+ const cityState = inferStateLga({ city }).state;
+ if (!city.trim() || (cityState && cityState !== picked.name)) setCity(picked.capital);
+ }
+ };
+
+ const handlePinLocation = () => {
+ if (pinnedCoords) {
+ setPinnedCoords(null);
+ return;
+ }
+ if (!('geolocation' in navigator)) {
+ showToast('Location is not available on this device.', 'error');
+ return;
+ }
+ setLocating(true);
+ navigator.geolocation.getCurrentPosition(
+ (pos) => {
+ setPinnedCoords([Number(pos.coords.longitude.toFixed(5)), Number(pos.coords.latitude.toFixed(5))]);
+ setLocating(false);
+ },
+ () => {
+ setLocating(false);
+ showToast('Could not get your location. Your town is enough.', 'info');
+ },
+ { enableHighAccuracy: false, timeout: 10000, maximumAge: 300000 }
+ );
+ };
+
+ const stateOptions = NIGERIA_STATES;
+ const lgaOptions = getState(placeState)?.lgas || [];
+ const townSuggestions = townSuggestionsFor(placeState);
+
  // Step 1 validation
  const handleStep1Next = () => {
  if (!title.trim() || title.trim().length < 4) {
@@ -539,11 +639,19 @@ export default function CreateListingPage() {
  setSubmitting(true);
 
  try {
- // Build clean key-value specifics object
+ // Build clean key-value specifics object. Services keep the original generic fields;
+ // goods use the per-category spec schema (plus any legacy keys an older listing carried).
  const itemSpecifics = {};
+ if (mode === 'service') {
  Object.entries(specifics).forEach(([k, v]) => {
  if (v && v.trim()) itemSpecifics[k] = v.trim();
  });
+ } else {
+ [...goodsSpecKeys, ...LEGACY_GOODS_SPEC_KEYS].forEach((k) => {
+ const v = goodsSpecs[k];
+ if (typeof v === 'string' && v.trim()) itemSpecifics[k] = v.trim();
+ });
+ }
 
  const payload = {
  mode,
@@ -552,7 +660,7 @@ export default function CreateListingPage() {
  price: Number(price),
  priceType,
  category,
- condition: mode === 'service' ? 'not-applicable' : condition,
+ condition: mode === 'service' || hidesCondition ? 'not-applicable' : condition,
  serviceType: mode === 'service' ? specifics.serviceScope || '' : undefined,
  images: images.map((img) => ({ url: img.url })),
  itemSpecifics,
@@ -562,6 +670,9 @@ export default function CreateListingPage() {
  allowsDelivery,
  city: city.trim(),
  neighborhood: neighborhood.trim(),
+ state: placeState || undefined,
+ lga: placeLga || undefined,
+ ...(pinnedCoords ? { coordinates: pinnedCoords } : {}),
  preferredMeetup: preferredMeetup.trim(),
  };
 
@@ -914,7 +1025,10 @@ export default function CreateListingPage() {
  <button
  key={catName}
  type="button"
- onClick={() => setCategory(catName)}
+ onClick={() => {
+ setCategory(catName);
+ setCategoryTouched(true);
+ }}
  className={`px-3 py-2.5 rounded-xl text-xs font-bold transition text-left cursor-pointer border ${
  isSelected
  ? 'bg-brand-600 text-white border-brand-600 '
@@ -1036,8 +1150,8 @@ export default function CreateListingPage() {
  </div>
  </div>
 
- {/* 2.2 Condition Grading (Goods Only) */}
- {mode !== 'service' && (
+ {/* 2.2 Condition Grading (Goods Only; property has no condition grade) */}
+ {mode !== 'service' && !hidesCondition && (
  <div className="bg-white border-b sm:border border-slate-200 sm:rounded-2xl px-4 py-5 sm:p-6 space-y-4">
  <label className="block text-xs font-bold text-slate-800 uppercase tracking-wider">
  Item Condition <span className="text-rose-500">*</span>
@@ -1097,7 +1211,8 @@ export default function CreateListingPage() {
  </div>
  )}
 
- {/* 2.3 Dynamic Structured Specifics */}
+ {/* 2.3 Dynamic Structured Specifics (services keep their original generic fields) */}
+ {mode === 'service' ? (
  <div className="bg-white border-b sm:border border-slate-200 sm:rounded-2xl px-4 py-5 sm:p-6 space-y-4">
  <div className="flex items-center justify-between">
  <label className="block text-xs font-bold text-slate-800 uppercase tracking-wider">
@@ -1168,6 +1283,59 @@ export default function CreateListingPage() {
  </div>
  </div>
  </div>
+ ) : goodsSpecKeys.length > 0 ? (
+ <div className="bg-white border-b sm:border border-slate-200 sm:rounded-2xl px-4 py-5 sm:p-6 space-y-4">
+ <div className="flex items-center justify-between gap-3">
+ <label className="block text-xs font-bold text-slate-800 uppercase tracking-wider">
+ Item Specifics
+ </label>
+ <span className="text-[11px] text-slate-400 text-right">Optional. Buyers filter by these.</span>
+ </div>
+
+ <div className="grid grid-cols-1 sm:grid-cols-2 gap-4">
+ {goodsSpecKeys.map((key) => {
+ const field = SPEC_FIELDS[key] || { type: 'text' };
+ const label = getSpecLabel(key, mode, category);
+ const value = goodsSpecs[key] || '';
+ return (
+ <div key={key}>
+ <label htmlFor={`spec-${key}`} className="block text-xs font-semibold text-slate-700 mb-1">
+ {label}
+ </label>
+ {field.type === 'select' ? (
+ <select
+ id={`spec-${key}`}
+ value={field.options.includes(value) ? value : ''}
+ onChange={(e) => handleGoodsSpecChange(key, e.target.value)}
+ className={`w-full text-xs sm:text-sm border border-slate-300 rounded-xl p-3 bg-white focus:outline-none focus:border-brand-600 cursor-pointer ${
+ value ? 'text-slate-900' : 'text-slate-400'
+ }`}
+ >
+ <option value="">Select</option>
+ {field.options.map((opt) => (
+ <option key={opt} value={opt} className="text-slate-900">
+ {opt}
+ </option>
+ ))}
+ </select>
+ ) : (
+ <input
+ id={`spec-${key}`}
+ type="text"
+ inputMode={field.inputMode || 'text'}
+ value={value}
+ maxLength={80}
+ onChange={(e) => handleGoodsSpecChange(key, e.target.value)}
+ placeholder={field.placeholder || ''}
+ className="w-full text-xs sm:text-sm border border-slate-300 rounded-xl p-3 focus:outline-none focus:border-brand-600"
+ />
+ )}
+ </div>
+ );
+ })}
+ </div>
+ </div>
+ ) : null}
 
  {/* 2.4 Detailed Description */}
  <div className="bg-white border-b sm:border border-slate-200 sm:rounded-2xl px-4 py-5 sm:p-6 space-y-3">
@@ -1313,37 +1481,105 @@ export default function CreateListingPage() {
  Location & Safe Meetup Guidance <span className="text-rose-500">*</span>
  </label>
 
- <div className="grid grid-cols-1 sm:grid-cols-2 gap-4">
+ <div className="grid grid-cols-2 gap-3 sm:gap-4">
  <div>
- <label className="block text-xs font-semibold text-slate-700 mb-1">
- City / Town in Nigeria
+ <label htmlFor="place-state" className="block text-xs font-semibold text-slate-700 mb-1">
+ State
  </label>
  <select
- value={city}
- onChange={(e) => setCity(e.target.value)}
- className="w-full text-xs sm:text-sm border border-slate-300 rounded-xl p-3 bg-white focus:outline-none cursor-pointer"
+ id="place-state"
+ value={placeState}
+ onChange={(e) => handleStatePick(e.target.value)}
+ className={`w-full text-xs sm:text-sm border border-slate-300 rounded-xl p-3 bg-white focus:outline-none focus:border-brand-600 cursor-pointer ${
+ placeState ? 'text-slate-900' : 'text-slate-400'
+ }`}
  >
- {NIGERIAN_CITIES.map((c) => (
- <option key={c} value={c}>
- {c}
+ <option value="">Select state</option>
+ {stateOptions.map((st) => (
+ <option key={st.name} value={st.name} className="text-slate-900">
+ {st.label}
  </option>
  ))}
  </select>
  </div>
 
  <div>
- <label className="block text-xs font-semibold text-slate-700 mb-1">
- Neighborhood / Area
+ <label htmlFor="place-lga" className="block text-xs font-semibold text-slate-700 mb-1">
+ LGA
+ </label>
+ <select
+ id="place-lga"
+ value={lgaOptions.includes(placeLga) ? placeLga : ''}
+ onChange={(e) => {
+ setPlaceLga(e.target.value);
+ setLgaTouched(true);
+ }}
+ disabled={!placeState}
+ className={`w-full text-xs sm:text-sm border border-slate-300 rounded-xl p-3 bg-white focus:outline-none focus:border-brand-600 cursor-pointer disabled:bg-slate-50 disabled:cursor-not-allowed ${
+ placeLga ? 'text-slate-900' : 'text-slate-400'
+ }`}
+ >
+ <option value="">{placeState ? 'Select LGA' : 'Pick a state first'}</option>
+ {lgaOptions.map((name) => (
+ <option key={name} value={name} className="text-slate-900">
+ {name}
+ </option>
+ ))}
+ </select>
+ </div>
+
+ <div>
+ <label htmlFor="place-city" className="block text-xs font-semibold text-slate-700 mb-1">
+ Town / City
  </label>
  <input
+ id="place-city"
+ type="text"
+ list="place-city-options"
+ value={city}
+ maxLength={80}
+ onChange={(e) => setCity(e.target.value)}
+ placeholder="e.g. Benin City"
+ className="w-full text-xs sm:text-sm border border-slate-300 rounded-xl p-3 focus:outline-none focus:border-brand-600"
+ />
+ <datalist id="place-city-options">
+ {townSuggestions.map((c) => (
+ <option key={c} value={c} />
+ ))}
+ </datalist>
+ </div>
+
+ <div>
+ <label htmlFor="place-area" className="block text-xs font-semibold text-slate-700 mb-1">
+ Area / Neighbourhood
+ </label>
+ <input
+ id="place-area"
  type="text"
  value={neighborhood}
+ maxLength={80}
  onChange={(e) => setNeighborhood(e.target.value)}
- placeholder="e.g. GRA, Ring Road, Campus Gate, Ikeja"
+ placeholder="e.g. Ugbowo, Campus Gate"
  className="w-full text-xs sm:text-sm border border-slate-300 rounded-xl p-3 focus:outline-none focus:border-brand-600"
  />
  </div>
  </div>
+
+ <button
+ type="button"
+ onClick={handlePinLocation}
+ disabled={locating}
+ className={`inline-flex items-center gap-1.5 text-[11px] font-semibold px-2.5 py-1.5 rounded-lg border transition cursor-pointer disabled:opacity-60 ${
+ pinnedCoords
+ ? 'bg-brand-50 text-brand-700 border-brand-300'
+ : 'bg-white text-slate-600 border-slate-200 hover:bg-slate-50'
+ }`}
+ >
+ {locating ? <Loader2 className="w-3.5 h-3.5 animate-spin" /> : <LocateFixed className="w-3.5 h-3.5" />}
+ <span>
+ {pinnedCoords ? 'Exact distance on. Tap to remove' : 'Use my location for exact distance (optional)'}
+ </span>
+ </button>
 
  {/* One-Click Safe Meetup Spot Chips */}
  <div className="space-y-2 pt-1">

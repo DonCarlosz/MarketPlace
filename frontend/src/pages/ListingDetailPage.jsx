@@ -12,6 +12,10 @@ import ListingCard from '../components/ListingCard';
 import PhotoLightbox from '../components/PhotoLightbox';
 import ResponsiveSheet from '../components/ResponsiveSheet';
 import { hapticTap } from '../utils/haptics';
+import MarkSoldSheet from '../components/MarkSoldSheet';
+import { categoryLabel, getSpecKeysForCategory, getSpecLabel, isPhysicalMode } from '../shared/taxonomy';
+import { formatPlace } from '../shared/nigeria';
+import { buildWhatsAppShareUrl, shareOrDownloadStatusCard, listingShareUrl } from '../utils/shareCard';
 import {
  MapPin,
  Clock,
@@ -35,6 +39,9 @@ import {
  AlertTriangle,
  CheckCircle,
  Edit3,
+ Download,
+ Link2,
+ Loader2,
 } from 'lucide-react';
 
 export default function ListingDetailPage() {
@@ -76,9 +83,17 @@ export default function ListingDetailPage() {
  const [shareFeedback, setShareFeedback] = useState(false);
  const [statusUpdating, setStatusUpdating] = useState(false);
  const [safetyTipsOpen, setSafetyTipsOpen] = useState(false);
+ const [shareSheetOpen, setShareSheetOpen] = useState(false);
+ const [cardBusy, setCardBusy] = useState(false);
+ const [markSoldOpen, setMarkSoldOpen] = useState(false);
 
  const handleToggleOwnStatus = async () => {
  if (!listing?._id) return;
+ // Goods: ask who bought it (enables the buyer review). Services keep the one-tap "Completed".
+ if (listing.status === 'active' && isPhysicalMode(listing.mode)) {
+ setMarkSoldOpen(true);
+ return;
+ }
  const nextStatus =
  listing.status === 'active'
  ? listing.mode === 'service'
@@ -99,34 +114,57 @@ export default function ListingDetailPage() {
  }
  };
 
- const handleShareListing = async () => {
+ const handleShareListing = () => {
  hapticTap();
  if (!listing?._id) return;
- // Clean canonical link (no query params) so WhatsApp / X render the rich preview card
- const url = buildListingShareUrl(listing);
- const shareText = buildListingShareText(listing);
- if (navigator.share) {
+ setShareSheetOpen(true);
+ };
+
+ const handleShareWhatsApp = () => {
+ if (!listing?._id) return;
+ window.open(buildWhatsAppShareUrl(listing), '_blank', 'noopener,noreferrer');
+ setShareSheetOpen(false);
+ };
+
+ const handleStatusCard = async () => {
+ if (!listing?._id || cardBusy) return;
+ setCardBusy(true);
+ try {
+ const result = await shareOrDownloadStatusCard(listing);
+ if (result === 'downloaded') showToast('Status card saved. Post it on your WhatsApp Status.', 'success');
+ if (result !== 'cancelled') setShareSheetOpen(false);
+ } catch {
+ showToast('Could not create the Status card. Please try again.', 'error');
+ } finally {
+ setCardBusy(false);
+ }
+ };
+
+ const handleCopyLink = async () => {
+ if (!listing?._id) return;
+ const text = `${buildListingShareText(listing)}\n${listingShareUrl(listing)}`;
+ try {
+ await navigator.clipboard.writeText(text);
+ setShareFeedback(true);
+ showToast('Link copied.', 'success');
+ setTimeout(() => setShareFeedback(false), 2000);
+ setShareSheetOpen(false);
+ } catch {
+ showToast('Could not copy the link.', 'error');
+ }
+ };
+
+ const handleMoreApps = async () => {
+ if (!listing?._id || !navigator.share) return;
  try {
  await navigator.share({
  title: listing?.title || 'oBuy Listing',
- text: shareText,
- url,
+ text: buildListingShareText(listing),
+ url: buildListingShareUrl(listing),
  });
- return;
- } catch (err) {
- // If the user intentionally dismissed the OS share sheet, stop cleanly without copying
- if (err?.name === 'AbortError') return;
- }
- }
- if (navigator.clipboard) {
- try {
- await navigator.clipboard.writeText(`${shareText}\n${url}`);
- setShareFeedback(true);
- showToast('Listing link copied to clipboard.', 'success');
- setTimeout(() => setShareFeedback(false), 2000);
+ setShareSheetOpen(false);
  } catch {
- showToast('Could not copy listing link.', 'error');
- }
+ // Dismissed
  }
  };
 
@@ -353,6 +391,32 @@ export default function ListingDetailPage() {
  ? Object.entries(listing.itemSpecifics).filter(([, v]) => v && String(v).trim() !== '')
  : [];
 
+ // Up to 6 compact spec pills for goods, in the category's own order
+ const PILL_FORMAT = {
+ ram: (v) => `${v} RAM`,
+ batteryHealth: (v) => `Battery ${v}`,
+ bedrooms: (v) => `${v} bed`,
+ bathrooms: (v) => `${v} bath`,
+ mileage: (v) => v,
+ year: (v) => v,
+ };
+ const PILL_SKIP = new Set(['model', 'color', 'material', 'compatibleWith', 'author', 'quantity', 'processor', 'screenSize']);
+ const specPills =
+ listing.mode !== 'service'
+ ? getSpecKeysForCategory(listing.mode, listing.category)
+ .filter((k) => !PILL_SKIP.has(k) && listing.itemSpecifics?.[k] && String(listing.itemSpecifics[k]).trim())
+ .slice(0, 6)
+ .map((k) => ({ key: k, text: (PILL_FORMAT[k] || ((v) => v))(String(listing.itemSpecifics[k]).trim()) }))
+ : [];
+ const displayCategory = categoryLabel(listing.mode, listing.category);
+ const placeText =
+ formatPlace({
+ city: listing.location?.city,
+ neighborhood: listing.location?.neighborhood,
+ lga: listing.lga,
+ state: listing.state,
+ }) || 'Nigeria';
+
  const discountChips = [
  { label: '-5%', val: Math.round(Number(listing.price || 0) * 0.95) },
  { label: '-10%', val: Math.round(Number(listing.price || 0) * 0.9) },
@@ -371,7 +435,7 @@ export default function ListingDetailPage() {
  Market
  </Link>
  <span>/</span>
- <span className="font-semibold text-slate-700">{listing.category}</span>
+ <span className="font-semibold text-slate-700">{displayCategory}</span>
  <span className="hidden sm:inline">/</span>
  <span className="hidden sm:inline text-slate-400 line-clamp-1 max-w-xs">{listing.title}</span>
  </div>
@@ -516,6 +580,18 @@ export default function ListingDetailPage() {
  </span>
  <span className="text-xs font-bold text-slate-500 uppercase">NGN</span>
  </div>
+ {specPills.length > 0 && (
+ <div className="flex flex-wrap gap-1.5 mt-2.5">
+ {specPills.map((pill) => (
+ <span
+ key={pill.key}
+ className="inline-flex items-center px-2 py-0.5 rounded-md bg-slate-100 border border-slate-200 text-[11px] font-semibold text-slate-700"
+ >
+ {pill.text}
+ </span>
+ ))}
+ </div>
+ )}
  </div>
 
  <div className="space-y-2.5 pt-1">
@@ -753,13 +829,15 @@ export default function ListingDetailPage() {
  <dd className="font-bold text-slate-800 capitalize mt-0.5">
  {listing.mode === 'service'
  ? 'Professional Service'
+ : listing.condition === 'not-applicable'
+ ? 'Not applicable'
  : listing.condition?.replace('-', ' ') || 'Good (Pre-owned)'}
  </dd>
  </div>
 
  <div>
  <dt className="text-slate-400 font-medium">Category</dt>
- <dd className="font-bold text-slate-800 mt-0.5">{listing.category}</dd>
+ <dd className="font-bold text-slate-800 mt-0.5">{displayCategory}</dd>
  </div>
 
  <div>
@@ -776,11 +854,7 @@ export default function ListingDetailPage() {
 
  <div>
  <dt className="text-slate-400 font-medium">Location</dt>
- <dd className="font-bold text-slate-800 mt-0.5 truncate">
- {listing.location?.neighborhood
- ? `${listing.location.neighborhood}, ${listing.location.city}`
- : listing.location?.city || 'Nigeria'}
- </dd>
+ <dd className="font-bold text-slate-800 mt-0.5 line-clamp-2">{placeText}</dd>
  </div>
 
  <div>
@@ -801,7 +875,9 @@ export default function ListingDetailPage() {
  serviceScope: 'Service Scope',
  };
  const formattedLabel =
- SPEC_LABELS[specKey] ||
+ listing.mode !== 'service' && !SPEC_LABELS[specKey]
+ ? getSpecLabel(specKey, listing.mode, listing.category)
+ : SPEC_LABELS[specKey] ||
  specKey
  .replace(/([A-Z])/g, ' $1')
  .replace(/^./, (ch) => ch.toUpperCase())
@@ -868,7 +944,7 @@ export default function ListingDetailPage() {
  <div className="flex items-center justify-between mb-4">
  <div>
  <h3 className="text-lg sm:text-xl font-black text-slate-900">
- More in {listing.category}
+ More in {displayCategory}
  </h3>
  <p className="text-xs text-slate-500">Discover other verified deals and handwork nearby</p>
  </div>
@@ -982,6 +1058,85 @@ export default function ListingDetailPage() {
  </ResponsiveSheet>
 
  {/* Safety Tips Sheet / Modal */}
+ {/* Share sheet: WhatsApp, Status card, Copy link */}
+ <ResponsiveSheet
+ open={shareSheetOpen}
+ onClose={() => setShareSheetOpen(false)}
+ title="Share listing"
+ maxWidth="max-w-sm"
+ bodyClassName="px-5 pt-3 pb-6 sm:p-6"
+ >
+ <div className="space-y-2">
+ <button
+ type="button"
+ onClick={handleShareWhatsApp}
+ className="w-full flex items-center gap-3 px-3 py-3 rounded-xl border border-slate-200 hover:bg-slate-50 transition text-left cursor-pointer"
+ >
+ <span className="w-9 h-9 rounded-full bg-emerald-50 border border-emerald-100 flex items-center justify-center shrink-0">
+ <MessageCircle className="w-4 h-4 text-emerald-600" />
+ </span>
+ <span className="min-w-0 flex-1">
+ <span className="block text-xs font-bold text-slate-900">Share to WhatsApp</span>
+ <span className="block text-[11px] text-slate-500">Send to a chat or group</span>
+ </span>
+ </button>
+ <button
+ type="button"
+ onClick={handleStatusCard}
+ disabled={cardBusy}
+ className="w-full flex items-center gap-3 px-3 py-3 rounded-xl border border-slate-200 hover:bg-slate-50 transition text-left cursor-pointer disabled:opacity-60"
+ >
+ <span className="w-9 h-9 rounded-full bg-slate-50 border border-slate-200 flex items-center justify-center shrink-0">
+ {cardBusy ? (
+ <Loader2 className="w-4 h-4 text-slate-500 animate-spin" />
+ ) : (
+ <Download className="w-4 h-4 text-slate-600" />
+ )}
+ </span>
+ <span className="min-w-0 flex-1">
+ <span className="block text-xs font-bold text-slate-900">Status card</span>
+ <span className="block text-[11px] text-slate-500">
+ {cardBusy ? 'Creating image...' : 'Photo, price and link, sized for WhatsApp Status'}
+ </span>
+ </span>
+ </button>
+ <button
+ type="button"
+ onClick={handleCopyLink}
+ className="w-full flex items-center gap-3 px-3 py-3 rounded-xl border border-slate-200 hover:bg-slate-50 transition text-left cursor-pointer"
+ >
+ <span className="w-9 h-9 rounded-full bg-slate-50 border border-slate-200 flex items-center justify-center shrink-0">
+ <Link2 className="w-4 h-4 text-slate-600" />
+ </span>
+ <span className="min-w-0 flex-1">
+ <span className="block text-xs font-bold text-slate-900">{shareFeedback ? 'Copied' : 'Copy link'}</span>
+ <span className="block text-[11px] text-slate-500 truncate">
+ {listingShareUrl(listing).replace(/^https?:\/\//, '')}
+ </span>
+ </span>
+ </button>
+ {typeof navigator !== 'undefined' && navigator.share && (
+ <button
+ type="button"
+ onClick={handleMoreApps}
+ className="w-full pt-1 text-[11px] font-semibold text-slate-500 hover:text-slate-800 transition cursor-pointer"
+ >
+ More apps
+ </button>
+ )}
+ </div>
+ </ResponsiveSheet>
+
+ <MarkSoldSheet
+ open={markSoldOpen}
+ listing={listing}
+ onClose={() => setMarkSoldOpen(false)}
+ onSold={() => {
+ setListing((prev) => (prev ? { ...prev, status: 'sold' } : prev));
+ listingDetailCache.delete(listing._id);
+ }}
+ />
+
  <ResponsiveSheet
  open={safetyTipsOpen}
  onClose={() => setSafetyTipsOpen(false)}

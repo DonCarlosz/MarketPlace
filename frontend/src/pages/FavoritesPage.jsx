@@ -3,6 +3,7 @@ import { Link } from 'react-router-dom';
 import { useFavorites } from '../context/FavoritesContext';
 import { useAuth } from '../context/AuthContext';
 import ListingCard from '../components/ListingCard';
+import SavedSearchesPanel from '../components/SavedSearchesPanel';
 import { Heart, Compass, ArrowRight, ShieldCheck, ShoppingBag } from 'lucide-react';
 
 export default function FavoritesPage() {
@@ -91,6 +92,7 @@ export default function FavoritesPage() {
  </div>
 
  <div className="max-w-7xl mx-auto px-4 sm:px-6 lg:px-8 pt-5 space-y-5">
+ <SavedSearchesPanel />
 
  {/* Filter Mode Pills (if items exist) */}
  {favoriteListings.length > 0 && (

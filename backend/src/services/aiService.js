@@ -8,45 +8,9 @@ import {
   parseStrictJson,
   sanitizeAiText,
 } from './geminiClient.js';
+import { CATEGORIES_BY_MODE } from '../shared/taxonomy.js';
 
-// Exact category taxonomy matching CreateListingPage.jsx (CATEGORIES_BY_MODE)
-const CATEGORIES_BY_MODE = {
-  'second-hand': [
-    'Electronics',
-    'Furniture',
-    'Vehicles',
-    'Clothing & Shoes',
-    'Home & Garden',
-    'Sports & Outdoors',
-    'Collectibles',
-    'Tools',
-    'Books & Games',
-    'Other',
-  ],
-  new: [
-    'Electronics',
-    'Fashion & Apparel',
-    'Home Decor',
-    'Beauty & Personal Care',
-    'Fitness & Gear',
-    'Gadgets & Tech',
-    'Handmade & Crafts',
-    'Groceries & Snacks',
-    'Other',
-  ],
-  service: [
-    'Barbers & Hair',
-    'Nail & Lash Techs',
-    'Photography & Video',
-    'Home Repair & Handyman',
-    'Tutors & Lessons',
-    'House Cleaning',
-    'Auto Detailing & Mechanics',
-    'Events & Catering',
-    'Personal Trainers',
-    'Other',
-  ],
-};
+// Category taxonomy shared with the frontend (CreateListingPage, Market filters)
 
 // Nigerian marketplace synonym groups to improve recall without hallucinating
 const KEYWORD_SYNONYMS = {
@@ -753,10 +717,11 @@ Return strict JSON:
     "high": number (NGN integer, >= recommended)
   },
   "itemSpecifics": {
-    "Brand": "string or empty if unknown",
-    "Model": "string or empty if unknown",
-    "Storage": "string or empty if not applicable",
-    "Color": "string or empty if unknown"
+    "brand": "string or empty if unknown (for cars: the make)",
+    "model": "string or empty if unknown",
+    "storage": "e.g. 128GB, or empty if not applicable",
+    "ram": "e.g. 8GB, or empty if not applicable",
+    "color": "string or empty if unknown"
   },
   "flawDescription": "only flaws explicitly stated by seller or visible in photo; otherwise empty string",
   "preferredMeetupAdvice": "safe open public meetup advice suited to item size (open car park/plaza for bulky items; bank ATM gallery or mall for compact items)"
@@ -809,7 +774,9 @@ Return strict JSON:
   if (parsed?.itemSpecifics && typeof parsed.itemSpecifics === 'object') {
     for (const [k, v] of Object.entries(parsed.itemSpecifics)) {
       if (typeof v === 'string' && v.trim() && !/^(unknown|n\/a|none|unspecified)$/i.test(v.trim())) {
-        cleanSpecifics[k] = sanitizeAiText(v.trim().slice(0, 80));
+        const key = String(k).trim();
+        if (!/^[A-Za-z][A-Za-z0-9]{0,30}$/.test(key)) continue;
+        cleanSpecifics[key.charAt(0).toLowerCase() + key.slice(1)] = sanitizeAiText(v.trim().slice(0, 80));
       }
     }
   }

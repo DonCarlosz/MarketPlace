@@ -1,5 +1,7 @@
 import React, { useState, useEffect } from 'react';
 import { NIGERIAN_CITY_LIST } from '../utils/geo';
+import { SPEC_FIELDS, getSpecLabel } from '../shared/taxonomy';
+import { NIGERIA_STATES, POPULAR_STATES, getState, getPopularAreas } from '../shared/nigeria';
 import {
   MapPin,
   ShieldCheck,
@@ -44,10 +46,28 @@ export default function FilterSidebar({
   onCityChange,
   radiusKm = 'all',
   onRadiusChange,
+  stateFilter = '',
+  onStateChange,
+  lgaFilter = '',
+  onLgaChange,
+  specFilterKeys = [],
+  specFilters = {},
+  onSpecChange,
+  hideCondition = false,
   onResetAll,
   onClose,
   totalResults = 0,
 }) {
+  const [brandDraft, setBrandDraft] = useState(specFilters.brand || '');
+  useEffect(() => {
+    setBrandDraft(specFilters.brand || '');
+  }, [specFilters.brand]);
+
+  const stateDef = getState(stateFilter);
+  const popularAreas = getPopularAreas(stateFilter);
+  const activeArea = popularAreas.find((a) => a.lgas.join(',') === lgaFilter);
+  const lgaIsList = lgaFilter.includes(',');
+
   const [localMin, setLocalMin] = useState(priceFilter.min || '');
   const [localMax, setLocalMax] = useState(priceFilter.max || '');
 
@@ -72,7 +92,17 @@ export default function FilterSidebar({
     priceFilter.max ||
     conditionFilter !== 'all' ||
     radiusKm !== 'all' ||
-    activeCity !== 'All Locations';
+    activeCity !== 'All Locations' ||
+    Boolean(stateFilter) ||
+    Boolean(lgaFilter) ||
+    Object.keys(specFilters).length > 0;
+
+  const chipClass = (active) =>
+    `px-2.5 py-1 rounded-lg text-[11px] font-semibold border transition-colors cursor-pointer ${
+      active
+        ? 'bg-brand-50 text-brand-700 border-brand-300'
+        : 'bg-slate-50 text-slate-600 border-slate-200 hover:bg-slate-100'
+    }`;
 
   return (
     <div
@@ -176,8 +206,68 @@ export default function FilterSidebar({
           </form>
         </div>
 
-        {/* 2. Item Condition */}
-        {mode !== 'service' && (
+        {/* 2. Category specs (goods only, keys come from the shared taxonomy) */}
+        {mode !== 'service' && specFilterKeys.length > 0 && (
+          <div className="border-t border-slate-100 pt-5 space-y-4">
+            {specFilterKeys.map((key) => {
+              const field = SPEC_FIELDS[key];
+              if (!field) return null;
+              const label = getSpecLabel(key, mode, selectedCategory);
+              const current = specFilters[key] || '';
+              return (
+                <div key={key}>
+                  <h4 className="text-xs font-bold text-slate-400 uppercase tracking-wider mb-2">{label}</h4>
+                  {field.type === 'select' ? (
+                    <div className="flex flex-wrap gap-1.5">
+                      {field.options.map((opt) => {
+                        const active = current.toLowerCase() === opt.toLowerCase();
+                        return (
+                          <button
+                            key={opt}
+                            type="button"
+                            onClick={() => onSpecChange?.(key, active ? '' : opt)}
+                            className={chipClass(active)}
+                          >
+                            {opt}
+                          </button>
+                        );
+                      })}
+                    </div>
+                  ) : (
+                    <form
+                      onSubmit={(e) => {
+                        e.preventDefault();
+                        onSpecChange?.(key, brandDraft.trim());
+                      }}
+                      className="flex items-center gap-2"
+                    >
+                      <input
+                        type="text"
+                        value={brandDraft}
+                        maxLength={60}
+                        onChange={(e) => setBrandDraft(e.target.value)}
+                        onBlur={() => {
+                          if (brandDraft.trim() !== current) onSpecChange?.(key, brandDraft.trim());
+                        }}
+                        placeholder={field.placeholder || ''}
+                        className="w-full text-xs px-2.5 py-1.5 rounded-xl border border-slate-300 focus:outline-none focus:border-brand-600"
+                      />
+                      <button
+                        type="submit"
+                        className="px-3 py-1.5 bg-slate-900 hover:bg-slate-800 text-white text-xs font-bold rounded-xl transition-colors shrink-0 cursor-pointer"
+                      >
+                        Go
+                      </button>
+                    </form>
+                  )}
+                </div>
+              );
+            })}
+          </div>
+        )}
+
+        {/* 3. Item Condition */}
+        {mode !== 'service' && !hideCondition && (
           <div className="border-t border-slate-100 pt-5">
             <h4 className="text-xs font-bold text-slate-400 uppercase tracking-wider mb-2.5">
               Condition
@@ -207,28 +297,85 @@ export default function FilterSidebar({
           </div>
         )}
 
-        {/* 3. Location & Nigerian Cities */}
+        {/* 4. Location: State, LGA, popular areas, then distance */}
         <div className="border-t border-slate-100 pt-5">
           <h4 className="text-xs font-bold text-slate-400 uppercase tracking-wider mb-2.5 flex items-center gap-1">
             <MapPin className="w-3.5 h-3.5 text-blue-500" />
-            <span>Town / Region</span>
+            <span>Location</span>
           </h4>
 
+          {!stateFilter && (
+            <div className="flex flex-wrap gap-1.5 mb-2.5">
+              {POPULAR_STATES.map((name) => (
+                <button key={name} type="button" onClick={() => onStateChange?.(name)} className={chipClass(false)}>
+                  {name === 'FCT' ? 'Abuja' : name}
+                </button>
+              ))}
+            </div>
+          )}
+
+          <div className="grid grid-cols-2 gap-2 mb-2.5">
+            <select
+              aria-label="State"
+              value={stateDef?.name || ''}
+              onChange={(e) => onStateChange?.(e.target.value)}
+              className="w-full min-w-0 text-xs font-bold text-slate-800 bg-slate-50 border border-slate-200 rounded-xl px-2.5 py-2 focus:outline-none focus:border-slate-400 cursor-pointer"
+            >
+              <option value="">All states</option>
+              {NIGERIA_STATES.map((st) => (
+                <option key={st.name} value={st.name}>
+                  {st.label}
+                </option>
+              ))}
+            </select>
+            <select
+              aria-label="LGA"
+              value={lgaFilter}
+              disabled={!stateDef}
+              onChange={(e) => onLgaChange?.(e.target.value)}
+              className="w-full min-w-0 text-xs font-bold text-slate-800 bg-slate-50 border border-slate-200 rounded-xl px-2.5 py-2 focus:outline-none focus:border-slate-400 cursor-pointer disabled:text-slate-400 disabled:cursor-not-allowed"
+            >
+              <option value="">All LGAs</option>
+              {lgaIsList && <option value={lgaFilter}>{activeArea?.label || 'Selected area'}</option>}
+              {(stateDef?.lgas || []).map((name) => (
+                <option key={name} value={name}>
+                  {name}
+                </option>
+              ))}
+            </select>
+          </div>
+
+          {popularAreas.length > 0 && (
+            <div className="flex flex-wrap gap-1.5 mb-3">
+              {popularAreas.map((area) => {
+                const value = area.lgas.join(',');
+                const active = lgaFilter === value;
+                return (
+                  <button
+                    key={area.label}
+                    type="button"
+                    onClick={() => onLgaChange?.(active ? '' : value)}
+                    className={chipClass(active)}
+                  >
+                    {area.label}
+                  </button>
+                );
+              })}
+            </div>
+          )}
+
+          <span className="text-[11px] font-bold text-slate-400 block mb-1.5 mt-1">Distance from</span>
           <select
             value={activeCity}
             onChange={(e) => onCityChange(e.target.value)}
-            className="w-full text-xs font-bold text-slate-800 bg-slate-50 border border-slate-200 rounded-xl px-3 py-2 focus:outline-none focus:border-slate-400 cursor-pointer mb-3"
+            className="w-full text-xs font-bold text-slate-800 bg-slate-50 border border-slate-200 rounded-xl px-3 py-2 focus:outline-none focus:border-slate-400 cursor-pointer mb-2"
           >
             {NIGERIAN_CITY_LIST.map((city) => (
               <option key={city} value={city}>
-                {city}
+                {city === 'All Locations' ? 'Anywhere' : city}
               </option>
             ))}
           </select>
-
-          <span className="text-[11px] font-bold text-slate-400 block mb-1.5">
-            Distance Radius
-          </span>
           <div className="flex flex-wrap gap-1.5">
             {RADIUS_OPTIONS.map((r) => {
               const active = radiusKm.toString() === r.id;
@@ -237,11 +384,7 @@ export default function FilterSidebar({
                   key={r.id}
                   type="button"
                   onClick={() => onRadiusChange(r.id === 'all' ? 'all' : Number(r.id))}
-                  className={`px-2.5 py-1 rounded-lg text-[11px] font-semibold border transition-colors cursor-pointer ${
-                    active
-                      ? 'bg-brand-50 text-brand-700 border-brand-300'
-                      : 'bg-slate-50 text-slate-600 border-slate-200 hover:bg-slate-100'
-                  }`}
+                  className={chipClass(active)}
                 >
                   {r.label}
                 </button>

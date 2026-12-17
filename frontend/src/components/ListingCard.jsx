@@ -4,6 +4,7 @@ import { formatPrice } from '../utils/format';
 import { useFavorites } from '../context/FavoritesContext';
 import { resolveMediaUrl, optimizeImageUrl } from '../services/api';
 import { hapticTap } from '../utils/haptics';
+import { categoryLabel } from '../shared/taxonomy';
 import {
   MapPin,
   Sparkles,
@@ -46,6 +47,7 @@ const ListingCard = memo(function ListingCard({ listing, layout = 'grid', ownerA
   } = listing;
 
   const favorited = isFavorite(_id);
+  const displayCategory = categoryLabel(mode, category);
   const rawImageUrl =
     images && images.length > 0 && images[0]?.url
       ? resolveMediaUrl(images[0].url, FALLBACK_IMAGE)
@@ -127,7 +129,7 @@ const ListingCard = memo(function ListingCard({ listing, layout = 'grid', ownerA
         <div className="p-3.5 sm:p-4 flex flex-col flex-1 justify-between gap-2">
           <div>
             <div className="flex items-center gap-2 text-xs text-slate-400 font-medium">
-              <span>{category || 'Community Listing'}</span>
+              <span>{displayCategory || 'Community Listing'}</span>
               {createdAt && (
                 <>
                   <span>•</span>
@@ -345,7 +347,7 @@ const ListingCard = memo(function ListingCard({ listing, layout = 'grid', ownerA
             {mode === 'service' && serviceType ? (
               <span className="text-sky-600 font-medium">{serviceType}</span>
             ) : (
-              category || 'Community Listing'
+              displayCategory || 'Community Listing'
             )}
           </div>
         </div>

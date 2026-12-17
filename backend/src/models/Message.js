@@ -119,6 +119,18 @@ const messageSchema = new mongoose.Schema(
         ref: 'User',
       },
     ],
+    // G11: server-side anti-scam hint (non-blocking). Shown as a calm banner to both participants.
+    safetyFlag: {
+      type: new mongoose.Schema(
+        {
+          level: { type: String, enum: ['caution', 'high'] },
+          reasons: { type: [String], default: [] },
+          message: { type: String, default: '' },
+        },
+        { _id: false }
+      ),
+      default: undefined,
+    },
     // Client-generated id for optimistic sends; makes retries idempotent
     clientTempId: {
       type: String,

@@ -8,6 +8,8 @@ import { sendPushToUser } from '../services/pushService.js';
 import { deleteMediaAssets } from '../services/mediaStorageService.js';
 import { isSafeImageUrl } from '../utils/sanitize.js';
 import { isUserOnline } from '../sockets/chatSocket.js';
+import { scoreChatMessage, toSafetyFlag } from '../utils/chatSafety.js';
+import { touchListingActivity } from '../services/listingLifecycleService.js';
 
 const ALLOWED_REACTION_EMOJIS = new Set(['👍', '❤️', '😂', '🤝', '🙏', '🔥', '😮', '😢']);
 const EDIT_WINDOW_MS = 15 * 60 * 1000; // 15 minutes
@@ -761,6 +763,12 @@ export const sendMessage = async (req, res, next) => {
     const recipientIsOnline = isUserOnline(otherParticipantId);
     const initialDeliveredTo = recipientIsOnline ? [req.user._id, otherParticipantId] : [req.user._id];
 
+    // G11: anti-scam scoring on typed text (never blocks delivery)
+    const safetyFlag =
+      messageType === 'text'
+        ? toSafetyFlag(scoreChatMessage(content, { senderCreatedAt: currentUser?.createdAt }))
+        : null;
+
     let message;
     try {
       message = await Message.create({
@@ -768,6 +776,7 @@ export const sendMessage = async (req, res, next) => {
         sender: req.user._id,
         content: content.trim().slice(0, 2000),
         messageType,
+        ...(safetyFlag ? { safetyFlag } : {}),
         offer: cleanOffer,
         meetup: messageType === 'meetup_proposal' ? meetup : undefined,
         voice: cleanVoice,
@@ -794,6 +803,12 @@ export const sendMessage = async (req, res, next) => {
       );
     }
     await conversation.save();
+
+    // A seller replying about their own goods listing counts as listing activity (G10)
+    const listingSellerId = conversation.listing?.seller?._id || conversation.listing?.seller;
+    if (listingSellerId && String(listingSellerId) === currentUserIdStr) {
+      touchListingActivity(conversation.listing._id, req.user._id);
+    }
 
     const populatedDoc = await Message.findById(message._id).populate('sender', 'name avatar');
     const populatedMessage = populatedDoc.toObject();
@@ -824,6 +839,7 @@ export const sendMessage = async (req, res, next) => {
     res.status(201).json({
       success: true,
       message: populatedMessage,
+      safetyWarning: safetyFlag,
       conversationStatus: conversation.status,
       senderMessageCount: conversation.senderMessageCount,
     });
@@ -1398,6 +1414,10 @@ export const editMessage = async (req, res, next) => {
 
     message.content = newContent.slice(0, 2000);
     message.editedAt = new Date();
+    // Re-score edits so a harmless message cannot be edited into a scam ask unnoticed
+    const sender = await User.findById(req.user._id).select('createdAt').lean();
+    const safetyFlag = toSafetyFlag(scoreChatMessage(message.content, { senderCreatedAt: sender?.createdAt }));
+    message.safetyFlag = safetyFlag || undefined;
     await message.save();
 
     const populated = await Message.findById(message._id).populate('sender', 'name avatar');

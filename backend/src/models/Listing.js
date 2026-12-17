@@ -127,6 +127,18 @@ const listingSchema = new mongoose.Schema(
         default: '',
       },
     },
+    // Nigerian State and LGA (canonical names from shared/nigeria.js). Optional and inferred from the
+    // city when a seller does not pick them, so older listings keep working.
+    state: {
+      type: String,
+      trim: true,
+      default: undefined,
+    },
+    lga: {
+      type: String,
+      trim: true,
+      default: undefined,
+    },
     preferredMeetup: {
       type: String,
       maxlength: [300, 'Preferred meetup notes cannot exceed 300 characters'],
@@ -137,6 +149,43 @@ const listingSchema = new mongoose.Schema(
       enum: ['active', 'sold', 'completed', 'inactive'],
       default: 'active',
       index: true,
+    },
+    // Lifecycle for physical goods only (second-hand and new). Services never expire:
+    // expiresAt stays null and none of these fields are set for mode 'service'.
+    expiresAt: {
+      type: Date,
+      default: null,
+    },
+    // Set when the expiry job deactivates a listing (status becomes 'inactive')
+    expiredAt: {
+      type: Date,
+      default: null,
+    },
+    // Last time the seller touched the listing (create, edit, renew, confirm, chat reply)
+    lastActivityAt: {
+      type: Date,
+      default: null,
+    },
+    // Set when oBuy asks the seller "Still available?"; cleared once they answer
+    stillAvailablePromptedAt: {
+      type: Date,
+      default: null,
+    },
+    // Buyer the seller marked this item as sold to (one of the chat participants), if any
+    soldTo: {
+      type: mongoose.Schema.Types.ObjectId,
+      ref: 'User',
+      default: null,
+    },
+    soldAt: {
+      type: Date,
+      default: null,
+    },
+    // Throttle for price drop pushes to people who saved the listing
+    priceDropNotifiedAt: {
+      type: Date,
+      default: null,
+      select: false,
     },
     views: {
       type: Number,
@@ -167,6 +216,9 @@ listingSchema.index({ status: 1, seller: 1, createdAt: -1 });
 listingSchema.index({ status: 1, mode: 1, price: 1 });
 listingSchema.index({ status: 1, createdAt: -1 });
 listingSchema.index({ status: 1, views: -1 });
+listingSchema.index({ status: 1, state: 1, lga: 1, createdAt: -1 });
+// Lifecycle job scans: only active listings with an expiry date
+listingSchema.index({ status: 1, expiresAt: 1 });
 listingSchema.index({ imageHashes: 1 });
 listingSchema.index({ imageHashBands: 1, status: 1 });
 

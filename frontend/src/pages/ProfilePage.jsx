@@ -1,5 +1,5 @@
 import React, { useState, useEffect, useRef } from 'react';
-import { useParams, useNavigate, Link } from 'react-router-dom';
+import { useParams, useNavigate, Link, useSearchParams } from 'react-router-dom';
 import API, { resolveMediaUrl } from '../services/api';
 import { useAuth } from '../context/AuthContext';
 import { useToast } from '../context/ToastContext';
@@ -9,6 +9,9 @@ import ListingCard from '../components/ListingCard';
 import ConfirmModal from '../components/ConfirmModal';
 import PullToRefresh from '../components/PullToRefresh';
 import ResponsiveSheet from '../components/ResponsiveSheet';
+import MarkSoldSheet from '../components/MarkSoldSheet';
+import { isPhysicalMode } from '../shared/taxonomy';
+import { SITE_URL } from '../utils/seo';
 import {
  MapPin,
  Mail,
@@ -33,6 +36,8 @@ import {
  LogOut,
  ChevronDown,
  SlidersHorizontal,
+ Share2,
+ RotateCcw,
 } from 'lucide-react';
 
 export default function ProfilePage() {
@@ -58,8 +63,14 @@ export default function ProfilePage() {
  const [reviews, setReviews] = useState(() => initialCached?.reviews || []);
  const [loading, setLoading] = useState(() => !initialCached);
 
- // Tab State
- const [tab, setTab] = useState('active'); // 'active' | 'favorites' | 'sold' | 'reviews'
+ // Tab State (deep links: ?tab=active|favorites|sold|reviews, ?review=1 opens the feedback form)
+ const [searchParams, setSearchParams] = useSearchParams();
+ const [tab, setTab] = useState(() => {
+ const requested = searchParams.get('tab');
+ return ['active', 'favorites', 'sold', 'reviews'].includes(requested) ? requested : 'active';
+ }); // 'active' | 'favorites' | 'sold' | 'reviews'
+ const [markSoldListing, setMarkSoldListing] = useState(null);
+ const [lifecycleBusyId, setLifecycleBusyId] = useState(null);
 
  // Edit Profile State
  const [editing, setEditing] = useState(false);
@@ -106,6 +117,27 @@ export default function ProfilePage() {
  document.title = previousTitle;
  };
  }, [publicShopName]);
+
+ // Consume deep-link params once (push notifications land here)
+ useEffect(() => {
+ const requestedTab = searchParams.get('tab');
+ const wantsReview = searchParams.get('review') === '1';
+ if (!requestedTab && !wantsReview) return;
+ if (['active', 'favorites', 'sold', 'reviews'].includes(requestedTab)) setTab(requestedTab);
+ if (wantsReview) {
+ if (!currentUser) {
+ openAuthModal('login');
+ } else if (!isOwnProfile) {
+ setTab('reviews');
+ setReviewModalOpen(true);
+ }
+ }
+ const next = new URLSearchParams(searchParams);
+ next.delete('tab');
+ next.delete('review');
+ setSearchParams(next, { replace: true });
+ // eslint-disable-next-line react-hooks/exhaustive-deps
+ }, [searchParams, currentUser, isOwnProfile]);
 
  // Fetch Profile & Reputation Data in parallel with Stale-While-Revalidate cache
  useEffect(() => {
@@ -441,8 +473,74 @@ export default function ProfilePage() {
  });
  };
 
+ const mergeListing = (updated) => {
+ if (!updated?._id) return;
+ setListings((prev) => prev.map((item) => (item._id === updated._id ? { ...item, ...updated } : item)));
+ };
+
+ // Goods lifecycle (never shown for services)
+ const handleRenewListing = async (listingId) => {
+ if (lifecycleBusyId) return;
+ setLifecycleBusyId(listingId);
+ try {
+ const res = await API.post(`/listings/${listingId}/renew`);
+ if (res.data?.success) {
+ mergeListing(res.data.listing);
+ showToast(res.data.message || 'Listing renewed.', 'success');
+ }
+ } catch (err) {
+ showToast(err.response?.data?.message || 'Could not renew this listing.', 'error');
+ } finally {
+ setLifecycleBusyId(null);
+ }
+ };
+
+ const handleConfirmAvailable = async (listingId) => {
+ if (lifecycleBusyId) return;
+ setLifecycleBusyId(listingId);
+ try {
+ const res = await API.post(`/listings/${listingId}/confirm-available`);
+ if (res.data?.success) {
+ mergeListing({ ...res.data.listing, stillAvailablePromptedAt: null });
+ showToast(res.data.message || 'Thanks, your listing stays up.', 'success');
+ }
+ } catch (err) {
+ showToast(err.response?.data?.message || 'Could not update this listing.', 'error');
+ } finally {
+ setLifecycleBusyId(null);
+ }
+ };
+
+ const handleShareShop = async () => {
+ if (!targetUserId) return;
+ const url = `${SITE_URL}/usr/${targetUserId}`;
+ const shopName = profileData?.name ? `${profileData.name}'s shop on oBuy` : 'My shop on oBuy';
+ if (navigator.share) {
+ try {
+ await navigator.share({ title: shopName, text: shopName, url });
+ return;
+ } catch (err) {
+ if (err?.name === 'AbortError') return;
+ }
+ }
+ try {
+ await navigator.clipboard.writeText(url);
+ showToast('Shop link copied.', 'success');
+ } catch {
+ showToast('Could not copy the shop link.', 'error');
+ }
+ };
+
  // Toggle Listing Status (Own Profile)
  const promptToggleStatus = (listingId, newStatus, mode) => {
+ // Goods: pick the buyer so they can review you. Services keep the "Completed" confirm.
+ if (newStatus === 'sold' && isPhysicalMode(mode)) {
+ const target = listings.find((item) => item._id === listingId);
+ if (target) {
+ setMarkSoldListing(target);
+ return;
+ }
+ }
  const isDeactivating = newStatus === 'sold' || newStatus === 'completed';
  setConfirmModalConfig({
  isOpen: true,
@@ -496,6 +594,9 @@ export default function ProfilePage() {
  };
 
  const activeListings = listings.filter((l) => l.status === 'active');
+ const isExpiredGoods = (l) => l.status === 'inactive' && Boolean(l.expiredAt) && isPhysicalMode(l.mode);
+ const expiredListings = isOwnProfile ? listings.filter(isExpiredGoods) : [];
+ const activeTabListings = [...activeListings, ...expiredListings];
  const pastListings = listings.filter((l) => l.status === 'sold' || l.status === 'completed');
  const completedDealsCount = isOwnProfile
  ? pastListings.length
@@ -653,6 +754,14 @@ export default function ProfilePage() {
  </button>
  <button
  type="button"
+ onClick={handleShareShop}
+ className="px-3.5 py-2 text-xs font-bold rounded-xl border border-slate-300 hover:bg-slate-50 text-slate-700 flex items-center justify-center gap-1.5 transition-colors cursor-pointer"
+ >
+ <Share2 className="w-3.5 h-3.5 text-slate-500" />
+ <span>Share shop</span>
+ </button>
+ <button
+ type="button"
  onClick={promptLogout}
  className="px-3.5 py-2 text-xs font-bold rounded-xl border border-rose-200 bg-rose-50 hover:bg-rose-100 text-rose-700 flex items-center justify-center gap-1.5 transition-colors cursor-pointer"
  >
@@ -678,9 +787,29 @@ export default function ProfilePage() {
  <Star className="w-3.5 h-3.5 text-amber-500 fill-amber-500" />
  <span>Leave Feedback</span>
  </button>
+ <button
+ type="button"
+ onClick={handleShareShop}
+ aria-label="Share shop"
+ title="Share shop"
+ className="p-2 rounded-xl border border-slate-300 hover:bg-slate-50 text-slate-600 transition-colors cursor-pointer"
+ >
+ <Share2 className="w-3.5 h-3.5" />
+ </button>
  </div>
  )}
  </div>
+
+ {/* Mobile: compact Share shop */}
+ <button
+ type="button"
+ onClick={handleShareShop}
+ aria-label="Share shop"
+ className="sm:hidden mb-1 inline-flex items-center gap-1.5 px-3 py-1.5 rounded-full border border-slate-200 bg-white text-[11px] font-bold text-slate-700 hover:bg-slate-50 transition cursor-pointer"
+ >
+ <Share2 className="w-3.5 h-3.5 text-slate-500" />
+ <span>Share shop</span>
+ </button>
  </div>
 
  {/* User Identity & Feedback Details */}
@@ -1014,7 +1143,7 @@ export default function ProfilePage() {
  {loading ? (
  <div className="text-center py-12 text-xs text-slate-400">Loading marketplace records...</div>
  ) : tab === 'active' || tab === 'sold' ? (
- (tab === 'active' ? activeListings : pastListings).length === 0 ? (
+ (tab === 'active' ? activeTabListings : pastListings).length === 0 ? (
  <div className="text-center py-16 bg-white rounded-3xl border border-dashed border-slate-300 p-8 space-y-4 max-w-md mx-auto my-6">
  <div className="w-14 h-14 bg-brand-50 text-brand-600 rounded-2xl flex items-center justify-center mx-auto">
  <Package className="w-7 h-7" />
@@ -1041,17 +1170,30 @@ export default function ProfilePage() {
  </div>
  ) : (
  <div className="grid grid-cols-2 sm:grid-cols-3 md:grid-cols-4 gap-3 sm:gap-4">
- {(tab === 'active' ? activeListings : pastListings).map((listing) => (
+ {(tab === 'active' ? activeTabListings : pastListings).map((listing) => {
+ const expired = tab === 'active' && isExpiredGoods(listing);
+ const askStillAvailable =
+ tab === 'active' &&
+ isOwnProfile &&
+ !expired &&
+ listing.status === 'active' &&
+ listing.mode === 'second-hand' &&
+ Boolean(listing.stillAvailablePromptedAt);
+ const busy = lifecycleBusyId === listing._id;
+ return (
+ <div key={listing._id} className="flex flex-col gap-1.5">
+ <div className={expired ? 'opacity-55' : ''}>
  <ListingCard
- key={listing._id}
  listing={listing}
  ownerActions={
  isOwnProfile
  ? {
- isActive: tab === 'active',
+ isActive: tab === 'active' && !expired,
  onEdit: () => navigate(`/edit/${listing._id}`),
  onToggleStatus: () =>
- tab === 'active'
+ expired
+ ? handleRenewListing(listing._id)
+ : tab === 'active'
  ? promptToggleStatus(
  listing._id,
  listing.mode === 'service' ? 'completed' : 'sold',
@@ -1063,7 +1205,47 @@ export default function ProfilePage() {
  : null
  }
  />
- ))}
+ </div>
+ {expired && (
+ <div className="flex items-center justify-between gap-2 px-2.5 py-1.5 rounded-lg bg-white border border-slate-200 text-[11px]">
+ <span className="font-semibold text-slate-500">Expired</span>
+ <button
+ type="button"
+ disabled={busy}
+ onClick={() => handleRenewListing(listing._id)}
+ className="inline-flex items-center gap-1 font-bold text-slate-900 hover:text-brand-600 transition cursor-pointer disabled:opacity-60"
+ >
+ {busy ? <Loader2 className="w-3 h-3 animate-spin" /> : <RotateCcw className="w-3 h-3" />}
+ <span>Renew</span>
+ </button>
+ </div>
+ )}
+ {askStillAvailable && (
+ <div className="flex items-center justify-between gap-1.5 px-2 py-1.5 rounded-lg bg-white border border-slate-200 text-[11px]">
+ <span className="font-semibold text-slate-700 whitespace-nowrap truncate">Still available?</span>
+ <span className="flex items-center gap-1 shrink-0">
+ <button
+ type="button"
+ disabled={busy}
+ onClick={() => handleConfirmAvailable(listing._id)}
+ className="px-1.5 py-0.5 rounded-md bg-slate-900 text-white font-bold hover:bg-slate-800 transition cursor-pointer disabled:opacity-60"
+ >
+ {busy ? <Loader2 className="w-3 h-3 animate-spin" /> : 'Yes'}
+ </button>
+ <button
+ type="button"
+ disabled={busy}
+ onClick={() => setMarkSoldListing(listing)}
+ className="px-1.5 py-0.5 rounded-md border border-slate-200 text-slate-700 font-bold hover:bg-slate-50 transition cursor-pointer disabled:opacity-60"
+ >
+ Sold
+ </button>
+ </span>
+ </div>
+ )}
+ </div>
+ );
+ })}
  </div>
  )
  ) : tab === 'favorites' ? (
@@ -1584,6 +1766,15 @@ export default function ProfilePage() {
  </ResponsiveSheet>
 
  {/* Confirmation Modal */}
+ <MarkSoldSheet
+ open={Boolean(markSoldListing)}
+ listing={markSoldListing}
+ onClose={() => setMarkSoldListing(null)}
+ onSold={(updated) => {
+ if (updated?._id) mergeListing({ ...updated, status: 'sold' });
+ else if (markSoldListing?._id) mergeListing({ _id: markSoldListing._id, status: 'sold' });
+ }}
+ />
  <ConfirmModal
  isOpen={confirmModalConfig.isOpen}
  onClose={() => setConfirmModalConfig((prev) => ({ ...prev, isOpen: false }))}

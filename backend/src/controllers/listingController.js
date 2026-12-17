@@ -5,11 +5,31 @@ import User from '../models/User.js';
 import ListingView from '../models/ListingView.js';
 import { computeSellerReviewStats } from '../services/reviewStatsService.js';
 import Conversation, { buildListingSnapshot } from '../models/Conversation.js';
-import { resolveCityCoordinates, calculateDistanceKm } from '../utils/geo.js';
+import { resolveCityCoordinates, resolveCityCoordinatesStrict, calculateDistanceKm } from '../utils/geo.js';
 import { escapeRegex, isSafeImageUrl } from '../utils/sanitize.js';
 import { deleteMediaAssets } from '../services/mediaStorageService.js';
 import { moderateListingText, buildModerationErrorPayload } from '../utils/contentModeration.js';
 import { computeBandsForHashes } from '../utils/imageHash.js';
+import {
+  isPhysicalMode,
+  normalizeCategory,
+  categoryFilterValues,
+  categoryHidesCondition,
+  sanitizeItemSpecifics,
+  parseSpecFilters,
+  buildSpecFilterConditions,
+} from '../shared/taxonomy.js';
+import {
+  normalizeStateName,
+  normalizeLgaName,
+  parseLgaFilter,
+  inferStateLga,
+  getStateCoordinates,
+} from '../shared/nigeria.js';
+import { lifecycleFieldsForNewListing, LISTING_LIFETIME_DAYS } from '../services/listingLifecycleService.js';
+import { notifySavedSearchMatches } from '../services/savedSearchService.js';
+import { notifyPriceDrop, shouldNotifyPriceDrop } from '../services/priceDropService.js';
+import { sendPushToUser } from '../services/pushService.js';
 import {
   hashListingImages,
   checkImageDuplicates,
@@ -28,6 +48,8 @@ const LISTING_CARD_PROJECTION = {
   condition: 1,
   serviceType: 1,
   location: 1,
+  state: 1,
+  lga: 1,
   status: 1,
   createdAt: 1,
   views: 1,
@@ -91,6 +113,35 @@ const sanitizeImagesList = (images) => {
     }));
 };
 
+// Resolve State, LGA and coordinates for a listing. Explicit picks win; otherwise the state and
+// LGA are inferred from the city and neighbourhood. Exported for tests.
+export const resolveListingPlace = ({ city, neighborhood, state, lga, coordinates } = {}) => {
+  const pickedState = typeof state === 'string' ? normalizeStateName(state.slice(0, 60)) : null;
+  const inferred = inferStateLga({ city, neighborhood, state: pickedState });
+  const finalState = pickedState || inferred.state || null;
+  const pickedLga = finalState && typeof lga === 'string' ? normalizeLgaName(finalState, lga.slice(0, 80)) : null;
+  const finalLga = pickedLga || (inferred.state === finalState ? inferred.lga : null) || null;
+
+  const validCoords =
+    Array.isArray(coordinates) &&
+    coordinates.length === 2 &&
+    coordinates.every((c) => typeof c === 'number' && Number.isFinite(c)) &&
+    Math.abs(coordinates[0]) <= 180 &&
+    Math.abs(coordinates[1]) <= 90 &&
+    (coordinates[0] !== 0 || coordinates[1] !== 0);
+
+  let resolvedCoords = validCoords ? coordinates : null;
+  if (!resolvedCoords) {
+    const cityCoords = resolveCityCoordinatesStrict(city);
+    const cityState = cityCoords ? inferStateLga({ city }).state : null;
+    if (cityCoords && (!finalState || !cityState || cityState === finalState)) resolvedCoords = cityCoords;
+    else if (finalState) resolvedCoords = getStateCoordinates(finalState);
+  }
+  if (!resolvedCoords) resolvedCoords = resolveCityCoordinates(city);
+
+  return { state: finalState, lga: finalLga, coordinates: resolvedCoords };
+};
+
 // @desc    Get all listings with filtering, search, and radius/proximity support
 // @route   GET /api/listings
 const MAX_COUNTED_RESULTS = 1000;
@@ -107,7 +158,78 @@ export const buildPartialSearchConditions = (term) => {
     { serviceType: rx },
     { 'location.city': rx },
     { 'location.neighborhood': rx },
+    { state: rx },
+    { lga: rx },
   ];
+};
+
+/**
+ * Translate public feed filters (mode, category, condition, price, state, lga, spec_*) into a
+ * MongoDB query. Pure and exported for tests. Spec filters only apply to physical goods, and
+ * service categories are matched exactly as stored (never aliased).
+ */
+export const buildListingFilters = (params = {}) => {
+  const { mode, category, condition, minPrice, maxPrice, state, lga } = params;
+  const query = { status: 'active' };
+  const keyParts = {};
+
+  if (mode && ['second-hand', 'new', 'service'].includes(mode)) {
+    query.mode = mode;
+  }
+
+  // Category filter (ReDoS safe). Goods categories also match their legacy names.
+  if (typeof category === 'string' && category.trim() && category.toLowerCase() !== 'all') {
+    const trimmed = category.trim().slice(0, 80);
+    const values = categoryFilterValues(query.mode, trimmed);
+    if (values) {
+      query.category = { $in: values.map((v) => new RegExp(`^${escapeRegex(v)}$`, 'i')) };
+      keyParts.category = values[0];
+    } else {
+      query.category = { $regex: new RegExp(`^${escapeRegex(trimmed)}$`, 'i') };
+      keyParts.category = trimmed.toLowerCase();
+    }
+  }
+
+  if (
+    typeof condition === 'string' &&
+    ['brand-new', 'like-new', 'good', 'fair', 'for-parts'].includes(condition)
+  ) {
+    query.condition = condition;
+    keyParts.condition = condition;
+  }
+
+  const parsedMin = minPrice !== undefined && minPrice !== '' ? Number(minPrice) : null;
+  const parsedMax = maxPrice !== undefined && maxPrice !== '' ? Number(maxPrice) : null;
+  const priceQuery = {};
+  if (parsedMin !== null && Number.isFinite(parsedMin) && parsedMin >= 0) priceQuery.$gte = parsedMin;
+  if (parsedMax !== null && Number.isFinite(parsedMax) && parsedMax >= 0) priceQuery.$lte = parsedMax;
+  if (Object.keys(priceQuery).length > 0) {
+    query.price = priceQuery;
+    keyParts.price = priceQuery;
+  }
+
+  // State and LGA (canonical names; unknown values are ignored instead of returning nothing)
+  const stateName = typeof state === 'string' ? normalizeStateName(state.slice(0, 60)) : null;
+  if (stateName) {
+    query.state = stateName;
+    keyParts.state = stateName;
+  }
+  const lgas = typeof lga === 'string' ? parseLgaFilter(stateName, lga.slice(0, 300)) : [];
+  if (lgas.length === 1) query.lga = lgas[0];
+  else if (lgas.length > 1) query.lga = { $in: lgas };
+  if (lgas.length) keyParts.lga = lgas;
+
+  // Category-aware spec filters (goods only)
+  if (query.mode !== 'service') {
+    const specs = parseSpecFilters(params);
+    const conditions = buildSpecFilterConditions(specs);
+    if (conditions.length) {
+      query.$and = conditions;
+      keyParts.specs = specs;
+    }
+  }
+
+  return { query, keyParts };
 };
 
 /**
@@ -144,12 +266,7 @@ export const buildSearchQuery = async (baseQuery, term, ListingModel = Listing) 
 export const getListings = async (req, res, next) => {
   try {
     const {
-      mode,
-      category,
       search,
-      minPrice,
-      maxPrice,
-      condition,
       lat,
       lng,
       userCity,
@@ -159,40 +276,11 @@ export const getListings = async (req, res, next) => {
       limit = 20,
     } = req.query;
 
-    const query = { status: 'active' };
+    const { query, keyParts } = buildListingFilters(req.query);
 
     // The viewer's own listings are filtered out after the (shared, public) query so every
     // visitor hits the same cache entry instead of one cache bucket per user.
     const viewerId = req.user?._id ? req.user._id.toString() : null;
-
-    // Mode filter: 'second-hand', 'new', 'service'
-    if (mode && ['second-hand', 'new', 'service'].includes(mode)) {
-      query.mode = mode;
-    }
-
-    // Category filter (ReDoS safe)
-    if (typeof category === 'string' && category.trim() && category.toLowerCase() !== 'all') {
-      const safeCat = escapeRegex(category.trim().slice(0, 80));
-      query.category = { $regex: new RegExp(`^${safeCat}$`, 'i') };
-    }
-
-    // Condition filter (for items)
-    if (
-      typeof condition === 'string' &&
-      ['brand-new', 'like-new', 'good', 'fair', 'for-parts'].includes(condition)
-    ) {
-      query.condition = condition;
-    }
-
-    // Price range (only attach query.price when at least one valid non-negative bound exists)
-    const parsedMin = minPrice !== undefined && minPrice !== '' ? Number(minPrice) : null;
-    const parsedMax = maxPrice !== undefined && maxPrice !== '' ? Number(maxPrice) : null;
-    const priceQuery = {};
-    if (parsedMin !== null && Number.isFinite(parsedMin) && parsedMin >= 0) priceQuery.$gte = parsedMin;
-    if (parsedMax !== null && Number.isFinite(parsedMax) && parsedMax >= 0) priceQuery.$lte = parsedMax;
-    if (Object.keys(priceQuery).length > 0) {
-      query.price = priceQuery;
-    }
 
     // Keyword search is resolved below with the hybrid $text + partial-word strategy
     const searchTerm = typeof search === 'string' ? search.trim().slice(0, 100) : '';
@@ -234,12 +322,9 @@ export const getListings = async (req, res, next) => {
     // never on who is asking, so the feed cache is not fragmented per user.
     const coordsKey = userCoords ? userCoords.map((c) => Number(c).toFixed(3)).join(',') : '';
     const queryKey = JSON.stringify({
-      mode: mode || '',
-      category: category || '',
+      mode: query.mode || '',
+      filters: keyParts,
       search: searchTerm.toLowerCase(),
-      minPrice: minPrice || '',
-      maxPrice: maxPrice || '',
-      condition: condition || '',
       coords: coordsKey,
       radiusKm,
       sort,
@@ -365,7 +450,9 @@ export const getListingById = async (req, res, next) => {
     }
 
     // Public seller fields ONLY (never leak private seller email!)
+    // soldTo (who bought it) is private to the seller and never sent on public detail pages
     const listing = await Listing.findById(listingIdStr)
+      .select('-soldTo')
       .populate('seller', 'name avatar location isVerified createdAt bio feedbackScore detailedRatings')
       .lean();
 
@@ -508,6 +595,8 @@ export const createListing = async (req, res, next) => {
       neighborhood,
       coordinates,
       preferredMeetup,
+      state,
+      lga,
     } = req.body;
 
     if (!title || !description || price === undefined || !category || !city) {
@@ -525,15 +614,20 @@ export const createListing = async (req, res, next) => {
       });
     }
 
-    const resolvedCoords =
-      Array.isArray(coordinates) &&
-      coordinates.length === 2 &&
-      coordinates.every((c) => typeof c === 'number' && Number.isFinite(c)) &&
-      (coordinates[0] !== 0 || coordinates[1] !== 0)
-        ? coordinates
-        : resolveCityCoordinates(city);
+    const place = resolveListingPlace({ city, neighborhood, state, lga, coordinates });
 
     const normalizedMode = ['second-hand', 'new', 'service'].includes(mode) ? mode : 'second-hand';
+    // Goods categories are stored canonically; service categories are stored exactly as sent
+    const finalCategory =
+      normalizedMode === 'service'
+        ? String(category).trim().slice(0, 80)
+        : normalizeCategory(normalizedMode, String(category).slice(0, 80));
+    const finalCondition =
+      normalizedMode === 'service' || categoryHidesCondition(normalizedMode, finalCategory)
+        ? 'not-applicable'
+        : ['brand-new', 'like-new', 'good', 'fair', 'for-parts'].includes(condition)
+          ? condition
+          : undefined;
 
     // G5: prohibited item & scam phrase filter (title, description, service scope)
     const moderation = moderateListingText(title, description, serviceType);
@@ -567,17 +661,8 @@ export const createListing = async (req, res, next) => {
       });
     }
 
-    // Clean itemSpecifics string map
-    const cleanSpecifics = {};
-    if (itemSpecifics && typeof itemSpecifics === 'object' && !Array.isArray(itemSpecifics)) {
-      Object.entries(itemSpecifics)
-        .slice(0, 20)
-        .forEach(([k, v]) => {
-          if (typeof k === 'string' && typeof v === 'string' && k.trim() && v.trim()) {
-            cleanSpecifics[k.trim().slice(0, 50)] = v.trim().slice(0, 120);
-          }
-        });
-    }
+    // Clean itemSpecifics string map (safe keys, short values, canonical select options)
+    const cleanSpecifics = sanitizeItemSpecifics(itemSpecifics);
 
     const listing = await Listing.create({
       seller: req.user._id,
@@ -588,8 +673,8 @@ export const createListing = async (req, res, next) => {
       priceType: ['fixed', 'negotiable', 'starting-at', 'hourly', 'free'].includes(priceType)
         ? priceType
         : 'fixed',
-      category: String(category).trim().slice(0, 80),
-      condition: normalizedMode === 'service' ? 'not-applicable' : condition,
+      category: finalCategory,
+      ...(finalCondition ? { condition: finalCondition } : {}),
       serviceType: typeof serviceType === 'string' ? serviceType.trim().slice(0, 80) : '',
       availabilityNotes:
         typeof availabilityNotes === 'string' ? availabilityNotes.trim().slice(0, 300) : '',
@@ -606,8 +691,11 @@ export const createListing = async (req, res, next) => {
         type: 'Point',
         city: String(city).trim().slice(0, 80),
         neighborhood: typeof neighborhood === 'string' ? neighborhood.trim().slice(0, 80) : '',
-        coordinates: resolvedCoords,
+        coordinates: place.coordinates,
       },
+      state: place.state,
+      lga: place.lga,
+      ...lifecycleFieldsForNewListing(normalizedMode),
       preferredMeetup:
         typeof preferredMeetup === 'string' && preferredMeetup.trim()
           ? preferredMeetup.trim().slice(0, 300)
@@ -627,6 +715,11 @@ export const createListing = async (req, res, next) => {
     }
 
     const warnings = duplicateCheck.reusedFromOthers ? [REUSED_PHOTO_WARNING.code] : [];
+
+    // G9: saved-search pushes run after the response path (never delay or fail a publish)
+    setImmediate(() => {
+      notifySavedSearchMatches(listing.toObject()).catch(() => {});
+    });
 
     res.status(201).json({
       success: true,
@@ -679,6 +772,9 @@ export const updateListing = async (req, res, next) => {
       city,
       neighborhood,
       preferredMeetup,
+      state,
+      lga,
+      coordinates,
     } = req.body;
 
     const previousImageUrls = (listing.images || []).map((img) => img?.url).filter(Boolean);
@@ -697,8 +793,10 @@ export const updateListing = async (req, res, next) => {
     if (['fixed', 'negotiable', 'starting-at', 'hourly', 'free'].includes(priceType)) {
       allowedUpdates.priceType = priceType;
     }
+    const nextMode = allowedUpdates.mode || listing.mode;
     if (typeof category === 'string' && category.trim()) {
-      allowedUpdates.category = category.trim().slice(0, 80);
+      allowedUpdates.category =
+        nextMode === 'service' ? category.trim().slice(0, 80) : normalizeCategory(nextMode, category.slice(0, 80));
     }
     if (['brand-new', 'like-new', 'good', 'fair', 'for-parts', 'not-applicable'].includes(condition)) {
       allowedUpdates.condition = condition;
@@ -709,15 +807,13 @@ export const updateListing = async (req, res, next) => {
     }
     if (Array.isArray(images)) allowedUpdates.images = sanitizeImagesList(images);
     if (itemSpecifics && typeof itemSpecifics === 'object' && !Array.isArray(itemSpecifics)) {
-      const cleanSpecifics = {};
-      Object.entries(itemSpecifics)
-        .slice(0, 20)
-        .forEach(([k, v]) => {
-          if (typeof k === 'string' && typeof v === 'string' && k.trim() && v.trim()) {
-            cleanSpecifics[k.trim().slice(0, 50)] = v.trim().slice(0, 120);
-          }
-        });
-      allowedUpdates.itemSpecifics = cleanSpecifics;
+      allowedUpdates.itemSpecifics = sanitizeItemSpecifics(itemSpecifics);
+    }
+    const nextCategory = allowedUpdates.category || listing.category;
+    if (nextMode === 'service' || categoryHidesCondition(nextMode, nextCategory)) {
+      allowedUpdates.condition = 'not-applicable';
+    } else if ((allowedUpdates.condition || listing.condition) === 'not-applicable') {
+      allowedUpdates.condition = nextMode === 'new' ? 'brand-new' : 'good';
     }
     if (typeof flawDescription === 'string') {
       allowedUpdates.flawDescription = flawDescription.trim().slice(0, 500);
@@ -731,16 +827,34 @@ export const updateListing = async (req, res, next) => {
       allowedUpdates.preferredMeetup = preferredMeetup.trim().slice(0, 300);
     }
     if (typeof city === 'string' && city.trim()) {
+      const nextNeighborhood =
+        typeof neighborhood === 'string' ? neighborhood.trim().slice(0, 80) : listing.location?.neighborhood || '';
+      const place = resolveListingPlace({ city, neighborhood: nextNeighborhood, state, lga, coordinates });
       allowedUpdates.location = {
         type: 'Point',
         city: city.trim().slice(0, 80),
-        neighborhood:
-          typeof neighborhood === 'string'
-            ? neighborhood.trim().slice(0, 80)
-            : listing.location?.neighborhood || '',
-        coordinates: resolveCityCoordinates(city),
+        neighborhood: nextNeighborhood,
+        coordinates: place.coordinates,
       };
+      allowedUpdates.state = place.state;
+      allowedUpdates.lga = place.lga;
     }
+
+    // G10 lifecycle: edits count as seller activity. Switching to a service clears every goods
+    // lifecycle field; switching a service to goods starts a fresh 45 day window.
+    const now = new Date();
+    allowedUpdates.lastActivityAt = now;
+    if (nextMode === 'service') {
+      allowedUpdates.expiresAt = null;
+      allowedUpdates.expiredAt = null;
+      allowedUpdates.stillAvailablePromptedAt = null;
+    } else {
+      allowedUpdates.stillAvailablePromptedAt = null;
+      if (listing.mode === 'service' || !listing.expiresAt) {
+        allowedUpdates.expiresAt = new Date(now.getTime() + LISTING_LIFETIME_DAYS * 24 * 60 * 60 * 1000);
+      }
+    }
+    const previousPrice = listing.price;
 
     // G5: re-run the prohibited content filter on the final title / description
     if (allowedUpdates.title || allowedUpdates.description || allowedUpdates.serviceType) {
@@ -798,6 +912,14 @@ export const updateListing = async (req, res, next) => {
     }
 
     invalidateListingsCache(listing._id);
+
+    // G9: price drop push to people who saved this listing (>= 5% drop, throttled)
+    if (allowedUpdates.price !== undefined && shouldNotifyPriceDrop(previousPrice, allowedUpdates.price)) {
+      const snapshot = listing.toObject();
+      setImmediate(() => {
+        notifyPriceDrop(snapshot, previousPrice, allowedUpdates.price).catch(() => {});
+      });
+    }
 
     const io = req.app.get('io');
     if (io) {
@@ -921,6 +1043,21 @@ export const updateListingStatus = async (req, res, next) => {
       }
     }
 
+    const now = new Date();
+    if (isPhysicalMode(listing.mode)) {
+      if (status === 'active' && listing.status !== 'active') {
+        // Re-listing goods starts a fresh 45 day window
+        listing.expiresAt = new Date(now.getTime() + LISTING_LIFETIME_DAYS * 24 * 60 * 60 * 1000);
+        listing.expiredAt = null;
+        listing.lastActivityAt = now;
+      }
+      if (status === 'sold' && listing.status !== 'sold') listing.soldAt = now;
+      if (status !== 'sold' && listing.status === 'sold') {
+        listing.soldTo = null;
+        listing.soldAt = null;
+      }
+      listing.stillAvailablePromptedAt = null;
+    }
     listing.status = status;
     await listing.save();
 
@@ -936,6 +1073,187 @@ export const updateListingStatus = async (req, res, next) => {
       message: `Listing marked as ${status}`,
       listing,
     });
+  } catch (error) {
+    next(error);
+  }
+};
+
+// Load a listing the current user owns. Responds and returns null when not allowed.
+const loadOwnedListing = async (req, res) => {
+  const id = String(req.params.id || '');
+  if (!mongoose.Types.ObjectId.isValid(id)) {
+    res.status(400).json({ success: false, message: 'Invalid listing.' });
+    return null;
+  }
+  const listing = await Listing.findById(id);
+  if (!listing) {
+    res.status(404).json({ success: false, message: 'Listing not found' });
+    return null;
+  }
+  if (listing.seller.toString() !== req.user._id.toString()) {
+    res.status(403).json({ success: false, message: 'Only the seller can do this.' });
+    return null;
+  }
+  return listing;
+};
+
+const SERVICE_LIFECYCLE_MESSAGE = 'Services never expire. They stay up until you pause or delete them.';
+
+const emitStatus = (req, listing) => {
+  const io = req.app.get('io');
+  if (io) io.emit('listing_status_changed', { id: listing._id, status: listing.status });
+};
+
+// @desc    Renew a goods listing for another 45 days (also brings back an expired listing)
+// @route   POST /api/listings/:id/renew
+export const renewListing = async (req, res, next) => {
+  try {
+    const listing = await loadOwnedListing(req, res);
+    if (!listing) return;
+    if (!isPhysicalMode(listing.mode)) {
+      return res.status(400).json({ success: false, code: 'service_never_expires', message: SERVICE_LIFECYCLE_MESSAGE });
+    }
+    const wasExpired = listing.status === 'inactive' && Boolean(listing.expiredAt);
+    if (listing.status !== 'active' && !wasExpired) {
+      return res.status(400).json({ success: false, message: 'Only active or expired listings can be renewed.' });
+    }
+    if (wasExpired) {
+      const postingCap = await checkNewAccountPostingCap(req.user, { countRecent: false });
+      if (!postingCap.allowed) {
+        return res.status(429).json({ success: false, code: 'new_account_posting_limit', message: postingCap.message });
+      }
+    }
+    const now = new Date();
+    listing.status = 'active';
+    listing.expiresAt = new Date(now.getTime() + LISTING_LIFETIME_DAYS * 24 * 60 * 60 * 1000);
+    listing.expiredAt = null;
+    listing.lastActivityAt = now;
+    listing.stillAvailablePromptedAt = null;
+    await listing.save();
+    invalidateListingsCache(listing._id);
+    if (wasExpired) emitStatus(req, listing);
+    res.json({ success: true, message: `Renewed for ${LISTING_LIFETIME_DAYS} days.`, listing });
+  } catch (error) {
+    next(error);
+  }
+};
+
+// @desc    Seller answers "Still available?" with Yes (goods only)
+// @route   POST /api/listings/:id/confirm-available
+export const confirmListingAvailable = async (req, res, next) => {
+  try {
+    const listing = await loadOwnedListing(req, res);
+    if (!listing) return;
+    if (!isPhysicalMode(listing.mode)) {
+      return res.status(400).json({ success: false, code: 'service_never_expires', message: SERVICE_LIFECYCLE_MESSAGE });
+    }
+    if (listing.status !== 'active') {
+      return res.status(400).json({ success: false, message: 'This listing is not active.' });
+    }
+    const now = new Date();
+    const fresh = new Date(now.getTime() + LISTING_LIFETIME_DAYS * 24 * 60 * 60 * 1000);
+    listing.lastActivityAt = now;
+    listing.stillAvailablePromptedAt = null;
+    if (!listing.expiresAt || listing.expiresAt < fresh) listing.expiresAt = fresh;
+    await listing.save();
+    invalidateListingDetail(listing._id);
+    res.json({ success: true, message: 'Thanks, your listing stays up.', listing });
+  } catch (error) {
+    next(error);
+  }
+};
+
+// @desc    People who chatted with the seller about this listing (for "Who bought this?")
+// @route   GET /api/listings/:id/buyers
+export const getListingBuyers = async (req, res, next) => {
+  try {
+    const listing = await loadOwnedListing(req, res);
+    if (!listing) return;
+    const convs = await Conversation.find({
+      listing: listing._id,
+      participants: req.user._id,
+      status: { $in: ['accepted', 'pending'] },
+    })
+      .sort({ lastMessageAt: -1 })
+      .limit(20)
+      .populate('participants', 'name avatar')
+      .lean();
+    const seen = new Set();
+    const buyers = [];
+    for (const c of convs) {
+      const other = (c.participants || []).find((p) => p && String(p._id) !== String(req.user._id));
+      if (!other || seen.has(String(other._id))) continue;
+      seen.add(String(other._id));
+      buyers.push({
+        _id: other._id,
+        name: other.name || 'oBuy member',
+        avatar: other.avatar || '',
+        lastMessageAt: c.lastMessageAt,
+        conversationId: c._id,
+      });
+    }
+    res.json({ success: true, buyers });
+  } catch (error) {
+    next(error);
+  }
+};
+
+// @desc    Mark a goods listing as sold, optionally to one of the chat participants
+// @route   POST /api/listings/:id/mark-sold   body: { soldToUserId?: string | null }
+export const markListingSold = async (req, res, next) => {
+  try {
+    const listing = await loadOwnedListing(req, res);
+    if (!listing) return;
+    if (!isPhysicalMode(listing.mode)) {
+      return res.status(400).json({
+        success: false,
+        code: 'service_not_sellable',
+        message: 'Services are not sold out. Mark a job as completed or pause the service instead.',
+      });
+    }
+    if (listing.status === 'sold') {
+      return res.status(400).json({ success: false, message: 'This listing is already marked as sold.' });
+    }
+
+    const rawBuyer = req.body?.soldToUserId;
+    let buyerId = null;
+    if (rawBuyer !== undefined && rawBuyer !== null && rawBuyer !== '') {
+      if (typeof rawBuyer !== 'string' || !mongoose.Types.ObjectId.isValid(rawBuyer)) {
+        return res.status(400).json({ success: false, message: 'Invalid buyer.' });
+      }
+      if (rawBuyer === String(req.user._id)) {
+        return res.status(400).json({ success: false, message: 'You cannot mark an item as sold to yourself.' });
+      }
+      const chatted = await Conversation.exists({
+        listing: listing._id,
+        participants: { $all: [req.user._id, rawBuyer] },
+      });
+      if (!chatted) {
+        return res.status(400).json({ success: false, message: 'Pick someone who chatted with you about this item.' });
+      }
+      buyerId = rawBuyer;
+    }
+
+    const now = new Date();
+    listing.status = 'sold';
+    listing.soldAt = now;
+    listing.soldTo = buyerId;
+    listing.stillAvailablePromptedAt = null;
+    await listing.save();
+    invalidateListingsCache(listing._id);
+    emitStatus(req, listing);
+
+    if (buyerId) {
+      const sellerName = req.user?.name || 'The seller';
+      sendPushToUser(buyerId, {
+        title: 'How did the deal go?',
+        body: `${sellerName} marked "${listing.title}" as sold to you. Leave a quick review to help other buyers.`,
+        url: `/usr/${req.user._id}?review=1`,
+        tag: `review-${listing._id}`,
+      }).catch(() => {});
+    }
+
+    res.json({ success: true, message: 'Marked as sold.', listing });
   } catch (error) {
     next(error);
   }
