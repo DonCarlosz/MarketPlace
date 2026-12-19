@@ -100,84 +100,78 @@ export default function LogisticsPage() {
 
   return (
     <PullToRefresh onRefresh={() => fetchLogistics({ silent: true, forceFresh: true })}>
-    <div className="min-h-screen bg-white w-full">
-      {/* Flat Editorial Header Band (no rounded floating cards, no shadows) */}
-      <section className="bg-white border-b border-slate-200">
-        <div className="max-w-5xl mx-auto px-4 sm:px-6 lg:px-8 py-5 sm:py-7 space-y-3">
-          <div className="flex items-start justify-between gap-3">
-            <div className="space-y-1">
-              <h1 className="text-xl sm:text-2xl font-black tracking-tight text-slate-900">
-                {settings?.headline || 'Trusted oBuy Logistics'}
-              </h1>
-              <p className="text-xs sm:text-sm text-slate-600 max-w-2xl">
-                {settings?.subheadline ||
-                  'Call local dispatch riders and inter-state delivery agents directly.'}
-              </p>
+      <div className="min-h-screen bg-slate-50 pb-10 w-full">
+        {/* Edge-to-Edge Header Band (matches FavoritesPage & HomePage rhythm) */}
+        <section className="bg-white border-b border-slate-200 px-4 sm:px-6 lg:px-8 py-5 sm:py-6">
+          <div className="max-w-7xl mx-auto space-y-3.5">
+            <div className="flex flex-col sm:flex-row sm:items-center sm:justify-between gap-3">
+              <div className="space-y-1">
+                <h1 className="text-xl sm:text-2xl font-black tracking-tight text-slate-900">
+                  {settings?.headline || 'Trusted oBuy Logistics'}
+                </h1>
+                <p className="text-xs sm:text-sm text-slate-500 max-w-2xl">
+                  {settings?.subheadline ||
+                    'Call local dispatch riders and inter-state delivery agents directly.'}
+                </p>
+              </div>
+
+              <Link
+                to="/market"
+                className="inline-flex items-center justify-center gap-2 px-4 py-2 rounded-xl bg-slate-900 hover:bg-slate-800 text-white text-xs sm:text-sm font-bold transition shrink-0 self-start sm:self-auto"
+              >
+                <ArrowLeft className="w-3.5 h-3.5" />
+                <span>Explore Market</span>
+              </Link>
             </div>
 
-            <Link
-              to="/market"
-              className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-xl bg-slate-100 hover:bg-slate-200 text-slate-700 text-xs font-bold transition shrink-0"
-            >
-              <ArrowLeft className="w-3.5 h-3.5" />
-              <span className="hidden sm:inline">Market</span>
-            </Link>
-          </div>
-
-          {/* Quiet inline safety note (matches oBuy flat style) */}
-          <p className="flex items-start gap-2 text-[11px] sm:text-xs text-slate-500 leading-relaxed pt-1">
-            <ShieldAlert className="w-3.5 h-3.5 text-slate-400 shrink-0 mt-0.5" />
-            <span>
-              {settings?.safetyNotice ||
-                'Pickup, handling, and delivery fees are agreed directly with the agent. Always verify the item and confirm terms before paying.'}
-            </span>
-          </p>
-
-          {/* Covered States Quick Strip */}
-          {coveredStates.length > 0 && (
-            <div className="flex items-center gap-1.5 overflow-x-auto no-scrollbar pt-1">
-              <button
-                type="button"
-                onClick={() => setStateFilter('')}
-                className={`px-2.5 py-1 rounded-full text-[11px] font-bold border transition shrink-0 cursor-pointer ${
-                  !stateFilter
-                    ? 'bg-slate-900 text-white border-slate-900'
-                    : 'bg-white text-slate-700 border-slate-200 hover:bg-slate-50'
-                }`}
-              >
-                All ({totalGlobal})
-              </button>
-              {coveredStates.map((st) => (
+            {/* Covered States Quick Strip */}
+            {coveredStates.length > 0 && (
+              <div className="flex items-center gap-1.5 overflow-x-auto no-scrollbar pt-0.5">
                 <button
-                  key={st}
                   type="button"
-                  onClick={() => setStateFilter(stateFilter === st ? '' : st)}
-                  className={`px-2.5 py-1 rounded-full text-[11px] font-bold border transition shrink-0 cursor-pointer ${
-                    stateFilter === st
-                      ? 'bg-brand-600 text-white border-brand-600'
-                      : 'bg-white text-slate-700 border-slate-200 hover:bg-slate-50'
+                  onClick={() => setStateFilter('')}
+                  className={`px-3 py-1.5 rounded-full text-xs font-bold border transition shrink-0 cursor-pointer ${
+                    !stateFilter
+                      ? 'bg-slate-900 text-white border-slate-900'
+                      : 'bg-white text-slate-600 border-slate-200 hover:bg-slate-50'
                   }`}
                 >
-                  {st}
+                  All ({totalGlobal})
                 </button>
-              ))}
-            </div>
-          )}
-        </div>
-      </section>
+                {coveredStates.map((st) => (
+                  <button
+                    key={st}
+                    type="button"
+                    onClick={() => setStateFilter(stateFilter === st ? '' : st)}
+                    className={`px-3 py-1.5 rounded-full text-xs font-bold border transition shrink-0 cursor-pointer ${
+                      stateFilter === st
+                        ? 'bg-brand-600 text-white border-brand-600'
+                        : 'bg-white text-slate-600 border-slate-200 hover:bg-slate-50'
+                    }`}
+                  >
+                    {st}
+                  </button>
+                ))}
+              </div>
+            )}
+          </div>
+        </section>
 
-      {!enabled ? (
-        <div className="max-w-5xl mx-auto px-4 sm:px-6 lg:px-8 py-14 text-center space-y-2">
-          <Truck className="w-7 h-7 text-slate-400 mx-auto" />
-          <h2 className="text-sm font-bold text-slate-800">Logistics directory is currently paused</h2>
-          <p className="text-xs text-slate-500">Please check back shortly.</p>
-        </div>
-      ) : (
-        <>
-          {/* Clean Flat Filter Strip */}
-          <section className="bg-slate-50/70 border-b border-slate-200">
-            <div className="max-w-5xl mx-auto px-4 sm:px-6 lg:px-8 py-3 space-y-2.5">
-              <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-2">
+        {!enabled ? (
+          <div className="max-w-7xl mx-auto px-4 sm:px-6 lg:px-8 pt-6">
+            <div className="bg-white border border-slate-200 rounded-2xl p-10 text-center space-y-2.5">
+              <div className="w-12 h-12 rounded-2xl bg-slate-100 text-slate-400 flex items-center justify-center mx-auto">
+                <Truck className="w-6 h-6" />
+              </div>
+              <h2 className="text-sm font-bold text-slate-900">Logistics directory is currently paused</h2>
+              <p className="text-xs text-slate-500">Please check back shortly.</p>
+            </div>
+          </div>
+        ) : (
+          <main className="max-w-7xl mx-auto px-4 sm:px-6 lg:px-8 pt-5 space-y-5">
+            {/* Compact Filter Panel */}
+            <div className="bg-white border border-slate-200 rounded-2xl p-3.5 sm:p-4 space-y-3">
+              <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-2.5">
                 <div className="relative">
                   <Search className="w-3.5 h-3.5 text-slate-400 absolute left-3 top-1/2 -translate-y-1/2" />
                   <input
@@ -185,7 +179,7 @@ export default function LogisticsPage() {
                     value={searchInput}
                     onChange={(e) => setSearchInput(e.target.value)}
                     placeholder="Search agent, town, park..."
-                    className="w-full pl-8 pr-3 py-2 bg-white border border-slate-200 rounded-xl text-xs text-slate-900 focus:outline-none focus:border-brand-500"
+                    className="w-full pl-8 pr-3 py-2 bg-slate-50 border border-slate-200 rounded-xl text-xs text-slate-900 focus:bg-white focus:outline-none focus:border-brand-500 transition"
                   />
                 </div>
 
@@ -193,7 +187,7 @@ export default function LogisticsPage() {
                   value={stateFilter}
                   onChange={(e) => setStateFilter(e.target.value)}
                   aria-label="Pickup State"
-                  className="w-full px-3 py-2 bg-white border border-slate-200 rounded-xl text-xs font-medium text-slate-800 focus:outline-none focus:border-brand-500"
+                  className="w-full px-3 py-2 bg-slate-50 border border-slate-200 rounded-xl text-xs font-medium text-slate-800 focus:bg-white focus:outline-none focus:border-brand-500 transition"
                 >
                   <option value="">From: Any State</option>
                   {NIGERIA_STATES.map((st) => (
@@ -207,7 +201,7 @@ export default function LogisticsPage() {
                   value={destFilter}
                   onChange={(e) => setDestFilter(e.target.value)}
                   aria-label="Destination State"
-                  className="w-full px-3 py-2 bg-white border border-slate-200 rounded-xl text-xs font-medium text-slate-800 focus:outline-none focus:border-brand-500"
+                  className="w-full px-3 py-2 bg-slate-50 border border-slate-200 rounded-xl text-xs font-medium text-slate-800 focus:bg-white focus:outline-none focus:border-brand-500 transition"
                 >
                   <option value="">To: Local / Any State</option>
                   {NIGERIA_STATES.map((st) => (
@@ -221,7 +215,7 @@ export default function LogisticsPage() {
                   value={vehicle}
                   onChange={(e) => setVehicle(e.target.value)}
                   aria-label="Vehicle Type"
-                  className="w-full px-3 py-2 bg-white border border-slate-200 rounded-xl text-xs font-medium text-slate-800 focus:outline-none focus:border-brand-500"
+                  className="w-full px-3 py-2 bg-slate-50 border border-slate-200 rounded-xl text-xs font-medium text-slate-800 focus:bg-white focus:outline-none focus:border-brand-500 transition"
                 >
                   {VEHICLE_OPTIONS.map((v) => (
                     <option key={v.id} value={v.id}>
@@ -231,17 +225,17 @@ export default function LogisticsPage() {
                 </select>
               </div>
 
-              <div className="flex items-center justify-between gap-2">
+              <div className="flex items-center justify-between gap-2 pt-0.5">
                 <div className="flex items-center gap-1.5 overflow-x-auto no-scrollbar">
                   {SCOPE_TABS.map((t) => (
                     <button
                       key={t.id}
                       type="button"
                       onClick={() => setScope(t.id)}
-                      className={`px-3 py-1 rounded-lg text-xs font-bold border transition whitespace-nowrap cursor-pointer ${
+                      className={`px-3.5 py-1.5 rounded-full text-xs font-bold border transition whitespace-nowrap cursor-pointer ${
                         scope === t.id
                           ? 'bg-slate-900 text-white border-slate-900'
-                          : 'bg-white text-slate-600 border-slate-200 hover:bg-slate-100'
+                          : 'bg-white text-slate-600 border-slate-200 hover:bg-slate-50'
                       }`}
                     >
                       {t.label}
@@ -261,14 +255,15 @@ export default function LogisticsPage() {
                 )}
               </div>
             </div>
-          </section>
 
-          {/* Flat Directory List (divide-y on mobile, clean hairline 2-col on desktop) */}
-          <main className="max-w-5xl mx-auto px-4 sm:px-6 lg:px-8 py-2 md:py-6">
+            {/* Agent Directory Grid */}
             {loading ? (
-              <div className="divide-y divide-slate-200">
-                {[1, 2, 3].map((n) => (
-                  <div key={n} className="py-5 space-y-2.5">
+              <div className="grid grid-cols-1 md:grid-cols-2 gap-3.5 sm:gap-4">
+                {[1, 2, 3, 4].map((n) => (
+                  <div
+                    key={n}
+                    className="bg-white border border-slate-200 rounded-2xl p-5 space-y-3"
+                  >
                     <div className="h-4 w-44 rounded obuy-shimmer" />
                     <div className="h-3.5 w-2/3 rounded obuy-shimmer" />
                     <div className="h-9 w-40 rounded-xl obuy-shimmer" />
@@ -276,15 +271,17 @@ export default function LogisticsPage() {
                 ))}
               </div>
             ) : partners.length > 0 ? (
-              <div className="divide-y divide-slate-200 md:divide-y-0 md:grid md:grid-cols-2 md:gap-4">
+              <div className="grid grid-cols-1 md:grid-cols-2 gap-3.5 sm:gap-4">
                 {partners.map((partner) => (
                   <LogisticsPartnerCard key={partner._id} partner={partner} />
                 ))}
               </div>
             ) : (
-              <div className="py-12 text-center space-y-2.5">
-                <Truck className="w-7 h-7 text-slate-400 mx-auto" />
-                <h2 className="text-sm font-bold text-slate-900">
+              <div className="bg-white border border-slate-200 rounded-2xl p-8 sm:p-12 text-center space-y-3">
+                <div className="w-12 h-12 rounded-2xl bg-slate-100 text-slate-400 flex items-center justify-center mx-auto">
+                  <Truck className="w-6 h-6" />
+                </div>
+                <h2 className="text-base font-black text-slate-900">
                   {totalGlobal === 0
                     ? 'Delivery agents are coming online soon'
                     : 'No delivery agents match these filters'}
@@ -295,16 +292,18 @@ export default function LogisticsPage() {
                     : 'Clear the route or vehicle filter to view all available agents.'}
                 </p>
                 {hasFilters && (
-                  <button
-                    type="button"
-                    onClick={clearFilters}
-                    className="inline-flex items-center gap-1.5 px-4 py-2 rounded-xl bg-brand-600 hover:bg-brand-700 text-white text-xs font-bold transition cursor-pointer"
-                  >
-                    Show All Agents
-                  </button>
+                  <div className="pt-1">
+                    <button
+                      type="button"
+                      onClick={clearFilters}
+                      className="inline-flex items-center gap-1.5 px-4 py-2 rounded-xl bg-brand-600 hover:bg-brand-700 text-white text-xs font-bold transition cursor-pointer"
+                    >
+                      Show All Agents
+                    </button>
+                  </div>
                 )}
                 {settings?.onboardingContact && (
-                  <p className="text-[11px] text-slate-500 pt-3">
+                  <p className="text-[11px] text-slate-500 pt-2">
                     Partner with oBuy:{' '}
                     <span className="font-bold text-slate-800 inline-flex items-center gap-1">
                       <Phone className="w-3 h-3 text-brand-600" />
@@ -314,10 +313,18 @@ export default function LogisticsPage() {
                 )}
               </div>
             )}
+
+            {/* Safety Note (matches FavoritesPage bottom safety band) */}
+            <div className="p-3.5 rounded-2xl bg-emerald-50/80 border border-emerald-200/80 flex items-start gap-2.5 text-xs text-emerald-900">
+              <ShieldAlert className="w-4 h-4 text-emerald-700 shrink-0 mt-0.5" />
+              <span className="leading-relaxed">
+                {settings?.safetyNotice ||
+                  'Pickup, handling, and delivery fees are agreed directly with the agent. Always verify the item and confirm terms before paying.'}
+              </span>
+            </div>
           </main>
-        </>
-      )}
-    </div>
+        )}
+      </div>
     </PullToRefresh>
   );
 }

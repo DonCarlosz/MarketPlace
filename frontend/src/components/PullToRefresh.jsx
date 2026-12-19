@@ -108,7 +108,7 @@ export default function PullToRefresh({
     if (typeof navigator !== 'undefined' && navigator.onLine === false) {
       pullDistanceRef.current = 0;
       setPullDistance(0);
-      showToast('You are offline — showing saved data.', 'info');
+      showToast('You are offline, showing saved data.', 'info');
       return;
     }
 

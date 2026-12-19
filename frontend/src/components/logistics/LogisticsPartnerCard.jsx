@@ -87,175 +87,177 @@ export default function LogisticsPartnerCard({
 
   const containerClasses = flat
     ? `${compact ? 'py-3.5' : 'py-5'} space-y-2.5`
-    : `bg-white border-b border-slate-200 md:border md:rounded-2xl ${
-        compact ? 'py-3.5 md:p-4' : 'py-5 md:p-5'
-      } space-y-3`;
+    : `bg-white border border-slate-200 rounded-2xl ${
+        compact ? 'p-4' : 'p-4 sm:p-5'
+      } flex flex-col justify-between gap-3.5`;
 
   return (
     <article className={containerClasses}>
-      {/* Top row: Avatar + Name + Clean Inline Meta */}
-      <div className="flex items-start gap-3">
-        <div
-          className={`${
-            compact ? 'w-10 h-10' : 'w-11 h-11'
-          } rounded-xl bg-slate-100 border border-slate-200 text-slate-600 flex items-center justify-center shrink-0 overflow-hidden`}
-        >
-          {avatarSrc ? (
-            <img
-              src={avatarSrc}
-              alt={partner.name}
-              className="w-full h-full object-cover"
-              loading="lazy"
-              decoding="async"
-            />
-          ) : (
-            <Truck className="w-5 h-5 text-brand-600" />
-          )}
-        </div>
-
-        <div className="min-w-0 flex-1">
-          <div className="flex flex-wrap items-baseline justify-between gap-x-2 gap-y-0.5">
-            <h3 className="text-sm font-bold text-slate-900 truncate">{partner.name}</h3>
-            <span className="text-[11px] font-semibold text-slate-500 shrink-0">
-              {scopeLabel}
-              {partner.nationwide ? ' · Nationwide' : ''}
-            </span>
+      <div className="space-y-3">
+        {/* Top row: Avatar + Name + Clean Inline Meta */}
+        <div className="flex items-start gap-3">
+          <div
+            className={`${
+              compact ? 'w-10 h-10' : 'w-11 h-11'
+            } rounded-xl bg-brand-50 border border-brand-100 text-brand-600 flex items-center justify-center shrink-0 overflow-hidden`}
+          >
+            {avatarSrc ? (
+              <img
+                src={avatarSrc}
+                alt={partner.name}
+                className="w-full h-full object-cover"
+                loading="lazy"
+                decoding="async"
+              />
+            ) : (
+              <Truck className="w-5 h-5 text-brand-600" />
+            )}
           </div>
 
-          {locationSummary && (
-            <p className="text-xs text-slate-600 mt-0.5 flex items-center gap-1">
-              <MapPin className="w-3.5 h-3.5 text-slate-400 shrink-0" />
-              <span className="truncate">{locationSummary}</span>
+          <div className="min-w-0 flex-1">
+            <div className="flex flex-wrap items-baseline justify-between gap-x-2 gap-y-0.5">
+              <h3 className="text-sm font-bold text-slate-900 truncate">{partner.name}</h3>
+              <span className="text-[11px] font-semibold text-slate-500 shrink-0">
+                {scopeLabel}
+                {partner.nationwide ? ' · Nationwide' : ''}
+              </span>
+            </div>
+
+            {locationSummary && (
+              <p className="text-xs text-slate-600 mt-0.5 flex items-center gap-1">
+                <MapPin className="w-3.5 h-3.5 text-slate-400 shrink-0" />
+                <span className="truncate">{locationSummary}</span>
+              </p>
+            )}
+
+            {(partner.contactPerson || partner.matchReason) && (
+              <p className="text-[11px] text-slate-500 mt-0.5 truncate">
+                {partner.contactPerson ? `Contact: ${partner.contactPerson}` : ''}
+                {partner.contactPerson && partner.matchReason ? ' · ' : ''}
+                {partner.matchReason ? (
+                  <span className="font-semibold text-brand-700">{partner.matchReason}</span>
+                ) : null}
+              </p>
+            )}
+          </div>
+        </div>
+
+        {/* Coverage, Routes, Vehicles & Rates (clean flat text, no pill clutter) */}
+        <div className="space-y-1.5 text-xs text-slate-600">
+          {partner.coverageAreas?.length > 0 && (
+            <p className="text-[11px] text-slate-600 leading-relaxed">
+              <span className="font-semibold text-slate-800">Areas: </span>
+              {partner.coverageAreas.join(', ')}
             </p>
           )}
 
-          {(partner.contactPerson || partner.matchReason) && (
-            <p className="text-[11px] text-slate-500 mt-0.5 truncate">
-              {partner.contactPerson ? `Contact: ${partner.contactPerson}` : ''}
-              {partner.contactPerson && partner.matchReason ? ' · ' : ''}
-              {partner.matchReason ? (
-                <span className="font-semibold text-brand-700">{partner.matchReason}</span>
-              ) : null}
+          {partner.travelStates?.length > 0 && (
+            <p className="text-[11px] text-slate-600 leading-relaxed">
+              <span className="font-semibold text-slate-800">Travels to: </span>
+              {partner.travelStates.join(', ')}
             </p>
+          )}
+
+          {partner.routes?.length > 0 && (
+            <div className="flex flex-wrap gap-x-3 gap-y-1 text-[11px] text-slate-700 pt-0.5">
+              {partner.routes.slice(0, compact ? 3 : 6).map((rt, idx) => (
+                <span key={idx} className="inline-flex items-center gap-1 font-medium">
+                  <span>{rt.fromCity || rt.fromState}</span>
+                  <ArrowRight className="w-3 h-3 text-slate-400" />
+                  <span>{rt.toCity || rt.toState}</span>
+                  {rt.eta && <span className="text-slate-400">({rt.eta})</span>}
+                </span>
+              ))}
+            </div>
+          )}
+
+          {officeAddress && (
+            <p className="text-[11px] text-slate-500 flex items-start gap-1.5">
+              <Building2 className="w-3.5 h-3.5 text-slate-400 shrink-0 mt-0.5" />
+              <span>{officeAddress}</span>
+            </p>
+          )}
+
+          {(vehiclesText || partner.workingHours || partner.priceGuide) && (
+            <div className="flex flex-wrap items-center gap-x-3 gap-y-1 text-[11px] text-slate-500 pt-0.5">
+              {vehiclesText && <span className="font-medium text-slate-700">{vehiclesText}</span>}
+              {partner.priceGuide && <span className="font-semibold text-slate-800">{partner.priceGuide}</span>}
+              {partner.workingHours && (
+                <span className="inline-flex items-center gap-1">
+                  <Clock className="w-3 h-3 text-slate-400" />
+                  {partner.workingHours}
+                </span>
+              )}
+            </div>
+          )}
+
+          {!compact && partner.bio && (
+            <p className="text-[11px] text-slate-500 leading-relaxed pt-0.5">{partner.bio}</p>
           )}
         </div>
       </div>
 
-      {/* Coverage, Routes, Vehicles & Rates (clean flat text, no pill clutter) */}
-      <div className="space-y-1.5 text-xs text-slate-600 pl-0 sm:pl-14">
-        {partner.coverageAreas?.length > 0 && (
-          <p className="text-[11px] text-slate-600 leading-relaxed">
-            <span className="font-semibold text-slate-800">Areas: </span>
-            {partner.coverageAreas.join(', ')}
-          </p>
+      {/* Action Row: Clean primary Call CTA + quiet secondary utilities */}
+      <div className={`${flat ? 'pt-1' : 'pt-3 border-t border-slate-100'} flex flex-wrap items-center gap-2`}>
+        {phone && (
+          <a
+            href={toTelHref(phone)}
+            onClick={trackClick}
+            className="flex-1 sm:flex-none inline-flex items-center justify-center gap-1.5 px-4 py-2 rounded-xl bg-brand-600 hover:bg-brand-700 text-white text-xs font-bold transition"
+          >
+            <Phone className="w-3.5 h-3.5 shrink-0" />
+            <span>Call {phone}</span>
+          </a>
         )}
 
-        {partner.travelStates?.length > 0 && (
-          <p className="text-[11px] text-slate-600 leading-relaxed">
-            <span className="font-semibold text-slate-800">Travels to: </span>
-            {partner.travelStates.join(', ')}
-          </p>
+        {phone && (
+          <button
+            type="button"
+            onClick={handleCopyPhone}
+            className="inline-flex items-center justify-center gap-1 px-2.5 py-2 rounded-xl text-slate-600 hover:text-slate-900 hover:bg-slate-50 border border-slate-200 text-xs font-semibold transition cursor-pointer"
+            title="Copy phone number"
+            aria-label="Copy phone number"
+          >
+            {copied ? <Check className="w-3.5 h-3.5 text-emerald-600" /> : <Copy className="w-3.5 h-3.5" />}
+          </button>
         )}
 
-        {partner.routes?.length > 0 && (
-          <div className="flex flex-wrap gap-x-3 gap-y-1 text-[11px] text-slate-700 pt-0.5">
-            {partner.routes.slice(0, compact ? 3 : 6).map((rt, idx) => (
-              <span key={idx} className="inline-flex items-center gap-1 font-medium">
-                <span>{rt.fromCity || rt.fromState}</span>
-                <ArrowRight className="w-3 h-3 text-slate-400" />
-                <span>{rt.toCity || rt.toState}</span>
-                {rt.eta && <span className="text-slate-400">({rt.eta})</span>}
-              </span>
-            ))}
-          </div>
+        {secondaryPhone && (
+          <a
+            href={toTelHref(secondaryPhone)}
+            onClick={trackClick}
+            className="inline-flex items-center justify-center gap-1 px-3 py-2 rounded-xl text-slate-700 hover:bg-slate-50 border border-slate-200 text-xs font-semibold transition"
+            title={`Call alternate number ${secondaryPhone}`}
+          >
+            <Phone className="w-3.5 h-3.5 text-slate-400" />
+            <span>Alt</span>
+          </a>
         )}
 
-        {officeAddress && (
-          <p className="text-[11px] text-slate-500 flex items-start gap-1.5">
-            <Building2 className="w-3.5 h-3.5 text-slate-400 shrink-0 mt-0.5" />
-            <span>{officeAddress}</span>
-          </p>
+        {whatsapp && (
+          <a
+            href={toWhatsAppHref(whatsapp, itemTitle)}
+            target="_blank"
+            rel="noopener noreferrer"
+            onClick={trackClick}
+            className="inline-flex items-center justify-center gap-1 px-3 py-2 rounded-xl text-slate-700 hover:bg-slate-50 border border-slate-200 text-xs font-semibold transition"
+          >
+            <MessageCircle className="w-3.5 h-3.5 text-emerald-600" />
+            <span>WhatsApp</span>
+          </a>
         )}
 
-        {(vehiclesText || partner.workingHours || partner.priceGuide) && (
-          <div className="flex flex-wrap items-center gap-x-3 gap-y-1 text-[11px] text-slate-500 pt-0.5">
-            {vehiclesText && <span className="font-medium text-slate-700">{vehiclesText}</span>}
-            {partner.priceGuide && <span className="font-semibold text-slate-800">{partner.priceGuide}</span>}
-            {partner.workingHours && (
-              <span className="inline-flex items-center gap-1">
-                <Clock className="w-3 h-3 text-slate-400" />
-                {partner.workingHours}
-              </span>
-            )}
-          </div>
+        {onShareToChat && (
+          <button
+            type="button"
+            disabled={sharing}
+            onClick={() => onShareToChat(partner)}
+            className="w-full sm:w-auto inline-flex items-center justify-center gap-1.5 px-3 py-2 rounded-xl bg-slate-900 hover:bg-slate-800 disabled:opacity-50 text-white text-xs font-bold transition cursor-pointer"
+          >
+            <Send className="w-3.5 h-3.5" />
+            <span>Share in Chat</span>
+          </button>
         )}
-
-        {!compact && partner.bio && (
-          <p className="text-[11px] text-slate-500 leading-relaxed pt-0.5">{partner.bio}</p>
-        )}
-
-        {/* Action Row: Clean primary Call CTA + quiet secondary utilities */}
-        <div className="pt-2 flex flex-wrap items-center gap-2">
-          {phone && (
-            <a
-              href={toTelHref(phone)}
-              onClick={trackClick}
-              className="flex-1 sm:flex-none inline-flex items-center justify-center gap-1.5 px-4 py-2 rounded-xl bg-brand-600 hover:bg-brand-700 text-white text-xs font-bold transition"
-            >
-              <Phone className="w-3.5 h-3.5 shrink-0" />
-              <span>Call {phone}</span>
-            </a>
-          )}
-
-          {phone && (
-            <button
-              type="button"
-              onClick={handleCopyPhone}
-              className="inline-flex items-center justify-center gap-1 px-2.5 py-2 rounded-xl text-slate-600 hover:text-slate-900 hover:bg-slate-100 border border-slate-200 text-xs font-semibold transition cursor-pointer"
-              title="Copy phone number"
-              aria-label="Copy phone number"
-            >
-              {copied ? <Check className="w-3.5 h-3.5 text-emerald-600" /> : <Copy className="w-3.5 h-3.5" />}
-            </button>
-          )}
-
-          {secondaryPhone && (
-            <a
-              href={toTelHref(secondaryPhone)}
-              onClick={trackClick}
-              className="inline-flex items-center justify-center gap-1 px-3 py-2 rounded-xl text-slate-700 hover:bg-slate-100 border border-slate-200 text-xs font-semibold transition"
-              title={`Call alternate number ${secondaryPhone}`}
-            >
-              <Phone className="w-3.5 h-3.5 text-slate-400" />
-              <span>Alt</span>
-            </a>
-          )}
-
-          {whatsapp && (
-            <a
-              href={toWhatsAppHref(whatsapp, itemTitle)}
-              target="_blank"
-              rel="noopener noreferrer"
-              onClick={trackClick}
-              className="inline-flex items-center justify-center gap-1 px-3 py-2 rounded-xl text-slate-700 hover:bg-slate-100 border border-slate-200 text-xs font-semibold transition"
-            >
-              <MessageCircle className="w-3.5 h-3.5 text-emerald-600" />
-              <span>WhatsApp</span>
-            </a>
-          )}
-
-          {onShareToChat && (
-            <button
-              type="button"
-              disabled={sharing}
-              onClick={() => onShareToChat(partner)}
-              className="w-full sm:w-auto inline-flex items-center justify-center gap-1.5 px-3 py-2 rounded-xl bg-slate-900 hover:bg-slate-800 disabled:opacity-50 text-white text-xs font-bold transition cursor-pointer"
-            >
-              <Send className="w-3.5 h-3.5" />
-              <span>Share in Chat</span>
-            </button>
-          )}
-        </div>
       </div>
     </article>
   );

@@ -44,7 +44,7 @@ const logisticsPartnerSchema = new mongoose.Schema(
       default: 'oBuy Vetted',
     },
 
-    // Direct contact channels — primary Call first, optional secondary/WhatsApp/address
+    // Direct contact channels: primary Call first, optional secondary/WhatsApp/address
     contacts: {
       phone: {
         type: String,
@@ -192,7 +192,7 @@ const logisticsPartnerSchema = new mongoose.Schema(
       type: Date,
       default: Date.now,
     },
-    // Private admin-only notes — NEVER returned by public /api/logistics routes
+    // Private admin-only notes: NEVER returned by public /api/logistics routes
     internalNotes: {
       type: String,
       trim: true,

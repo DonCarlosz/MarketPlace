@@ -1375,7 +1375,7 @@ export default function CreateListingPage() {
  value={availabilityNotes}
  maxLength={160}
  onChange={(e) => setAvailabilityNotes(e.target.value)}
- placeholder="e.g., Mon–Sat, 9am–6pm (Same-day bookings available)"
+ placeholder="e.g., Mon-Sat, 9am-6pm (Same-day bookings available)"
  className="w-full text-xs sm:text-sm border border-slate-300 rounded-xl p-3 focus:outline-none focus:border-brand-600"
  />
  </div>

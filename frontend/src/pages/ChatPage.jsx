@@ -4205,7 +4205,7 @@ export default function ChatPage() {
  <p className="text-[10px] font-extrabold text-emerald-800 truncate">
  {isActiveListingUnavailable
  ? isListingSeller
- ? 'Expired or paused — tap to open and renew'
+ ? 'Expired or paused. Tap to open and renew'
  : 'This listing is currently unavailable'
  : formatPrice(
  activeConversation.listing?.price,

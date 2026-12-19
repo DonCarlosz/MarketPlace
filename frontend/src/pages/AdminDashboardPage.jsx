@@ -50,24 +50,25 @@ const TABS = [
 ];
 
 const formatDateShort = (val) => {
-  if (!val) return '—';
+  if (!val) return '-';
   const d = new Date(val);
-  if (Number.isNaN(d.getTime())) return '—';
+  if (Number.isNaN(d.getTime())) return '-';
   return d.toLocaleString('en-NG', { day: 'numeric', month: 'short', hour: 'numeric', minute: '2-digit' });
 };
 
 const t = {
-  page: 'bg-white text-slate-900',
+  page: 'bg-slate-50 text-slate-900',
   surface: 'bg-white',
+  panel: 'bg-white border border-slate-200 rounded-2xl',
   subtleBg: 'bg-slate-50',
-  hoverBg: 'hover:bg-slate-50',
+  hoverBg: 'hover:bg-slate-50/80',
   border: 'border-slate-200',
-  divide: 'divide-slate-200',
+  divide: 'divide-slate-100',
   heading: 'text-slate-900',
   body: 'text-slate-700',
   muted: 'text-slate-500',
   input:
-    'bg-slate-50 border-slate-200 text-slate-900 placeholder:text-slate-400 focus:bg-white focus:border-brand-500',
+    'bg-white border-slate-200 text-slate-900 placeholder:text-slate-400 focus:border-brand-500',
   btnSecondary:
     'bg-white hover:bg-slate-50 text-slate-800 border border-slate-200',
   btnGhost: 'text-slate-600 hover:bg-slate-100 hover:text-slate-900',
@@ -817,14 +818,14 @@ export default function AdminDashboardPage() {
 
       {/* Responsive Workspace: Persistent Sidebar on lg+, full width on mobile/tablet */}
       <div className="flex-1 max-w-7xl w-full mx-auto flex min-h-0">
-        <aside className={`hidden lg:block w-60 shrink-0 border-r p-4 ${t.border}`}>
+        <aside className={`hidden lg:block w-60 shrink-0 border-r p-4 ${t.surface} ${t.border}`}>
           <div className="sticky top-20">{renderSidebarNav()}</div>
         </aside>
 
-        <main className="flex-1 min-w-0 px-4 sm:px-6 lg:px-8 py-5 sm:py-6 space-y-6">
+        <main className="flex-1 min-w-0 px-4 sm:px-6 lg:px-8 py-5 sm:py-6 space-y-5">
           {/* ================= OVERVIEW TAB ================= */}
           {activeTab === 'overview' && (
-            <div className="space-y-6">
+            <div className="space-y-5">
               <div className="flex flex-wrap items-center justify-between gap-3">
                 <div>
                   <h1 className={`text-lg sm:text-xl font-black tracking-tight ${t.heading}`}>
@@ -859,7 +860,7 @@ export default function AdminDashboardPage() {
               </div>
 
               {loadingOverview && !overview ? (
-                <div className={`grid grid-cols-2 lg:grid-cols-4 border-y py-5 gap-4 ${t.border}`}>
+                <div className={`${t.panel} p-5 grid grid-cols-2 lg:grid-cols-4 gap-4`}>
                   {[1, 2, 3, 4].map((n) => (
                     <div key={n} className="space-y-2">
                       <div className="h-3 w-16 rounded obuy-shimmer" />
@@ -869,9 +870,11 @@ export default function AdminDashboardPage() {
                 </div>
               ) : overview ? (
                 <>
-                  {/* Flat Hairline KPI Band (zero heavy boxed cards) */}
-                  <div className={`grid grid-cols-2 lg:grid-cols-4 border-y ${t.border} divide-y lg:divide-y-0 lg:divide-x ${t.divide}`}>
-                    <div className="py-4 pr-4">
+                  {/* Unified KPI Strip Panel (matches ListingDetailPage horizontal metrics strip) */}
+                  <div
+                    className={`${t.panel} overflow-hidden grid grid-cols-2 lg:grid-cols-4 divide-y lg:divide-y-0 lg:divide-x ${t.divide}`}
+                  >
+                    <div className="p-4 sm:p-5">
                       <p className={`text-[11px] font-bold uppercase tracking-wider ${t.muted}`}>Users</p>
                       <p className={`text-2xl font-black mt-1 tabular-nums ${t.heading}`}>
                         {overview.metrics.users.total}
@@ -881,7 +884,7 @@ export default function AdminDashboardPage() {
                       </p>
                     </div>
 
-                    <div className="py-4 pl-4 lg:px-5">
+                    <div className="p-4 sm:p-5 border-l border-slate-100 lg:border-l-0">
                       <p className={`text-[11px] font-bold uppercase tracking-wider ${t.muted}`}>Active Listings</p>
                       <p className={`text-2xl font-black mt-1 tabular-nums ${t.heading}`}>
                         {overview.metrics.listings.active}
@@ -894,7 +897,7 @@ export default function AdminDashboardPage() {
                     <button
                       type="button"
                       onClick={() => selectTab('reports')}
-                      className={`py-4 pr-4 lg:px-5 text-left transition cursor-pointer ${t.hoverBg}`}
+                      className={`p-4 sm:p-5 text-left transition cursor-pointer ${t.hoverBg}`}
                     >
                       <p className={`text-[11px] font-bold uppercase tracking-wider ${t.muted}`}>Open Reports</p>
                       <p
@@ -912,7 +915,7 @@ export default function AdminDashboardPage() {
                     <button
                       type="button"
                       onClick={() => selectTab('logistics')}
-                      className={`py-4 pl-4 lg:pl-5 text-left transition cursor-pointer ${t.hoverBg}`}
+                      className={`p-4 sm:p-5 border-l border-slate-100 lg:border-l-0 text-left transition cursor-pointer ${t.hoverBg}`}
                     >
                       <p className={`text-[11px] font-bold uppercase tracking-wider ${t.muted}`}>Logistics</p>
                       <p className="text-2xl font-black mt-1 tabular-nums text-brand-600">
@@ -926,7 +929,7 @@ export default function AdminDashboardPage() {
                   </div>
 
                   {/* Quiet Inline Health Row */}
-                  <div className={`flex flex-wrap items-center gap-x-4 gap-y-1.5 text-[11px] font-semibold ${t.muted}`}>
+                  <div className={`flex flex-wrap items-center gap-x-4 gap-y-1.5 px-1 text-[11px] font-semibold ${t.muted}`}>
                     <span>System:</span>
                     {[
                       { label: 'MongoDB', ok: overview.health.database === 'connected' },
@@ -945,11 +948,11 @@ export default function AdminDashboardPage() {
                     ))}
                   </div>
 
-                  {/* Flat 2-Column Editorial Queues */}
-                  <div className="grid grid-cols-1 xl:grid-cols-2 gap-6">
+                  {/* Structured 2-Column Operational Queues */}
+                  <div className="grid grid-cols-1 xl:grid-cols-2 gap-4 sm:gap-5">
                     {/* Open Reports Queue */}
-                    <section className="space-y-2">
-                      <div className={`flex items-center justify-between pb-2 border-b ${t.border}`}>
+                    <section className={`${t.panel} overflow-hidden`}>
+                      <div className="flex items-center justify-between px-4 sm:px-5 py-3 border-b border-slate-100">
                         <h2 className={`text-xs font-bold uppercase tracking-wider ${t.muted}`}>
                           Open Safety Reports
                         </h2>
@@ -962,7 +965,9 @@ export default function AdminDashboardPage() {
                         </button>
                       </div>
                       {overview.queues.recentReports.length === 0 ? (
-                        <p className={`text-xs py-4 ${t.muted}`}>All clear — no open reports.</p>
+                        <p className={`text-xs px-4 sm:px-5 py-6 text-center ${t.muted}`}>
+                          All clear. No open reports.
+                        </p>
                       ) : (
                         <div className={`divide-y ${t.divide}`}>
                           {overview.queues.recentReports.map((r) => (
@@ -974,7 +979,7 @@ export default function AdminDashboardPage() {
                                 setSelectedReport(r);
                                 setReportNotes(r.resolutionNotes || '');
                               }}
-                              className={`w-full py-3 flex items-center justify-between gap-3 text-left transition cursor-pointer ${t.hoverBg}`}
+                              className={`w-full px-4 sm:px-5 py-3 flex items-center justify-between gap-3 text-left transition cursor-pointer ${t.hoverBg}`}
                             >
                               <div className="min-w-0">
                                 <p className={`text-xs font-bold capitalize truncate ${t.heading}`}>
@@ -994,8 +999,8 @@ export default function AdminDashboardPage() {
                     </section>
 
                     {/* Top Logistics Agents Queue */}
-                    <section className="space-y-2">
-                      <div className={`flex items-center justify-between pb-2 border-b ${t.border}`}>
+                    <section className={`${t.panel} overflow-hidden`}>
+                      <div className="flex items-center justify-between px-4 sm:px-5 py-3 border-b border-slate-100">
                         <h2 className={`text-xs font-bold uppercase tracking-wider ${t.muted}`}>
                           Logistics Agents
                         </h2>
@@ -1008,7 +1013,7 @@ export default function AdminDashboardPage() {
                         </button>
                       </div>
                       {overview.queues.topLogistics.length === 0 ? (
-                        <div className="py-4 space-y-1.5">
+                        <div className="px-4 sm:px-5 py-6 text-center space-y-1.5">
                           <p className={`text-xs ${t.muted}`}>No logistics agents added yet.</p>
                           <button
                             type="button"
@@ -1027,7 +1032,7 @@ export default function AdminDashboardPage() {
                           {overview.queues.topLogistics.map((p) => (
                             <div
                               key={p._id}
-                              className="py-3 flex items-center justify-between gap-3"
+                              className="px-4 sm:px-5 py-3 flex items-center justify-between gap-3"
                             >
                               <div className="min-w-0">
                                 <p className={`text-xs font-bold truncate ${t.heading}`}>{p.name}</p>
@@ -1046,8 +1051,8 @@ export default function AdminDashboardPage() {
                   </div>
 
                   {/* Recent Listings Queue */}
-                  <section className="space-y-2">
-                    <div className={`flex items-center justify-between pb-2 border-b ${t.border}`}>
+                  <section className={`${t.panel} overflow-hidden`}>
+                    <div className="flex items-center justify-between px-4 sm:px-5 py-3 border-b border-slate-100">
                       <h2 className={`text-xs font-bold uppercase tracking-wider ${t.muted}`}>
                         Recent Listings
                       </h2>
@@ -1061,7 +1066,7 @@ export default function AdminDashboardPage() {
                     </div>
                     <div className={`divide-y ${t.divide}`}>
                       {overview.queues.recentListings.map((l) => (
-                        <div key={l._id} className="py-3 flex items-center justify-between gap-3">
+                        <div key={l._id} className="px-4 sm:px-5 py-3 flex items-center justify-between gap-3">
                           <div className="min-w-0">
                             <p className={`text-xs font-bold truncate ${t.heading}`}>{l.title}</p>
                             <p className={`text-[11px] truncate ${t.muted}`}>
@@ -1083,14 +1088,14 @@ export default function AdminDashboardPage() {
 
           {/* ================= LOGISTICS CMS TAB ================= */}
           {activeTab === 'logistics' && (
-            <div className="space-y-5">
+            <div className="space-y-4">
               <div className="flex flex-wrap items-center justify-between gap-3">
                 <div>
                   <h1 className={`text-lg sm:text-xl font-black tracking-tight ${t.heading}`}>
                     Logistics Directory
                   </h1>
                   <p className={`text-xs mt-0.5 ${t.muted}`}>
-                    Add, update, or pause delivery agents anytime — changes go live immediately.
+                    Add, update, or pause delivery agents anytime. Changes go live immediately.
                   </p>
                 </div>
                 <div className="flex flex-wrap items-center gap-2">
@@ -1120,9 +1125,9 @@ export default function AdminDashboardPage() {
               {settingsOpen && logisticsSettings && (
                 <form
                   onSubmit={handleSaveLogisticsSettings}
-                  className={`border rounded-2xl p-4 sm:p-5 space-y-3 ${t.subtleBg} ${t.border}`}
+                  className={`${t.panel} p-4 sm:p-5 space-y-3`}
                 >
-                  <div className="flex flex-wrap items-center justify-between gap-2">
+                  <div className="flex flex-wrap items-center justify-between gap-2 pb-2 border-b border-slate-100">
                     <h2 className={`text-xs font-bold uppercase tracking-wider ${t.muted}`}>
                       Global Logistics Settings
                     </h2>
@@ -1239,13 +1244,13 @@ export default function AdminDashboardPage() {
                 </select>
               </div>
 
-              {/* Flat List of Partners */}
+              {/* Partners List Panel */}
               {loadingPartners ? (
-                <div className="py-12 flex justify-center">
+                <div className={`${t.panel} py-12 flex justify-center`}>
                   <Loader2 className="w-5 h-5 text-brand-600 animate-spin" />
                 </div>
               ) : partners.length === 0 ? (
-                <div className={`border-t py-10 text-center space-y-2.5 ${t.border}`}>
+                <div className={`${t.panel} py-10 px-6 text-center space-y-2.5`}>
                   <Truck className={`w-7 h-7 mx-auto ${t.muted}`} />
                   <p className={`text-sm font-bold ${t.heading}`}>No logistics agents yet</p>
                   <p className={`text-xs max-w-sm mx-auto ${t.muted}`}>
@@ -1264,9 +1269,9 @@ export default function AdminDashboardPage() {
                   </button>
                 </div>
               ) : (
-                <div className={`border-t divide-y ${t.border} ${t.divide}`}>
+                <div className={`${t.panel} overflow-hidden divide-y ${t.divide}`}>
                   {partners.map((p) => (
-                    <div key={p._id} className="py-4 flex flex-col sm:flex-row sm:items-start justify-between gap-3">
+                    <div key={p._id} className="px-4 sm:px-5 py-4 flex flex-col sm:flex-row sm:items-start justify-between gap-3">
                       <div className="flex items-start gap-3 min-w-0">
                         <div className={`w-10 h-10 rounded-xl border flex items-center justify-center shrink-0 overflow-hidden ${t.subtleBg} ${t.border}`}>
                           {p.avatar ? (
@@ -1346,7 +1351,7 @@ export default function AdminDashboardPage() {
                         <button
                           type="button"
                           onClick={() => promptDeletePartner(p)}
-                          className="p-2 rounded-xl text-rose-600 hover:bg-rose-500/10 cursor-pointer"
+                          className="p-2 rounded-xl text-rose-600 hover:bg-rose-50 cursor-pointer"
                           title="Delete partner"
                           aria-label="Delete partner"
                         >
@@ -1378,7 +1383,7 @@ export default function AdminDashboardPage() {
                       key={st}
                       type="button"
                       onClick={() => setReportStatusFilter(st)}
-                      className={`px-3 py-1.5 rounded-xl text-xs font-bold capitalize border cursor-pointer ${
+                      className={`px-3 py-1.5 rounded-full text-xs font-bold capitalize border cursor-pointer ${
                         reportStatusFilter === st ? t.chipActive : t.chipIdle
                       }`}
                     >
@@ -1390,19 +1395,19 @@ export default function AdminDashboardPage() {
               </div>
 
               {loadingReports ? (
-                <div className="py-12 flex justify-center">
+                <div className={`${t.panel} py-12 flex justify-center`}>
                   <Loader2 className="w-5 h-5 text-brand-600 animate-spin" />
                 </div>
               ) : reports.length === 0 ? (
-                <p className={`border-t py-10 text-center text-xs ${t.border} ${t.muted}`}>
+                <p className={`${t.panel} py-10 px-6 text-center text-xs ${t.muted}`}>
                   No {reportStatusFilter === 'all' ? '' : reportStatusFilter} safety reports found.
                 </p>
               ) : (
-                <div className={`border-t divide-y ${t.border} ${t.divide}`}>
+                <div className={`${t.panel} overflow-hidden divide-y ${t.divide}`}>
                   {reports.map((r) => (
                     <div
                       key={r._id}
-                      className="py-4 flex flex-col sm:flex-row sm:items-center justify-between gap-3"
+                      className="px-4 sm:px-5 py-4 flex flex-col sm:flex-row sm:items-center justify-between gap-3"
                     >
                       <div className="space-y-0.5 min-w-0">
                         <div className="flex flex-wrap items-center gap-2 text-[11px] font-bold">
@@ -1417,7 +1422,7 @@ export default function AdminDashboardPage() {
                         </p>
                         {r.details && <p className={`text-xs line-clamp-2 ${t.body}`}>{r.details}</p>}
                         <p className={`text-[11px] ${t.muted}`}>
-                          By {r.reporter?.name || 'Member'} ({r.reporter?.email || '—'}) ·{' '}
+                          By {r.reporter?.name || 'Member'} ({r.reporter?.email || '-'}) ·{' '}
                           {formatDateShort(r.createdAt)}
                           {r.actionTaken && r.actionTaken !== 'none' ? ` · Action: ${r.actionTaken}` : ''}
                         </p>
@@ -1499,19 +1504,19 @@ export default function AdminDashboardPage() {
               </div>
 
               {loadingListings ? (
-                <div className="py-12 flex justify-center">
+                <div className={`${t.panel} py-12 flex justify-center`}>
                   <Loader2 className="w-5 h-5 text-brand-600 animate-spin" />
                 </div>
               ) : listings.length === 0 ? (
-                <p className={`border-t py-10 text-center text-xs ${t.border} ${t.muted}`}>
+                <p className={`${t.panel} py-10 px-6 text-center text-xs ${t.muted}`}>
                   No listings match these filters.
                 </p>
               ) : (
-                <div className={`border-t divide-y ${t.border} ${t.divide}`}>
+                <div className={`${t.panel} overflow-hidden divide-y ${t.divide}`}>
                   {listings.map((l) => (
                     <div
                       key={l._id}
-                      className="py-3.5 flex flex-col sm:flex-row sm:items-center justify-between gap-3"
+                      className="px-4 sm:px-5 py-3.5 flex flex-col sm:flex-row sm:items-center justify-between gap-3"
                     >
                       <div className="flex items-center gap-3 min-w-0">
                         <div className={`w-11 h-11 rounded-xl border overflow-hidden shrink-0 ${t.subtleBg} ${t.border}`}>
@@ -1581,7 +1586,7 @@ export default function AdminDashboardPage() {
                         <button
                           type="button"
                           onClick={() => promptDeleteListing(l)}
-                          className="p-1.5 rounded-xl text-rose-600 hover:bg-rose-500/10 cursor-pointer"
+                          className="p-1.5 rounded-xl text-rose-600 hover:bg-rose-50 cursor-pointer"
                           title="Delete permanently"
                         >
                           <Trash2 className="w-4 h-4" />
@@ -1628,7 +1633,7 @@ export default function AdminDashboardPage() {
                       key={f.id}
                       type="button"
                       onClick={() => setUserFilter(f.id)}
-                      className={`px-3 py-1.5 rounded-xl text-xs font-bold border cursor-pointer ${
+                      className={`px-3 py-1.5 rounded-full text-xs font-bold border cursor-pointer ${
                         userFilter === f.id ? t.chipActive : t.chipIdle
                       }`}
                     >
@@ -1639,17 +1644,21 @@ export default function AdminDashboardPage() {
               </div>
 
               {loadingUsers ? (
-                <div className="py-12 flex justify-center">
+                <div className={`${t.panel} py-12 flex justify-center`}>
                   <Loader2 className="w-5 h-5 text-brand-600 animate-spin" />
                 </div>
+              ) : usersList.length === 0 ? (
+                <p className={`${t.panel} py-10 px-6 text-center text-xs ${t.muted}`}>
+                  No users match these filters.
+                </p>
               ) : (
-                <div className={`border-t divide-y ${t.border} ${t.divide}`}>
+                <div className={`${t.panel} overflow-hidden divide-y ${t.divide}`}>
                   {usersList.map((u) => {
                     const isSelf = String(u._id) === String(user._id || user.id);
                     return (
                       <div
                         key={u._id}
-                        className="py-4 flex flex-col lg:flex-row lg:items-center justify-between gap-3"
+                        className="px-4 sm:px-5 py-4 flex flex-col lg:flex-row lg:items-center justify-between gap-3"
                       >
                         <div className="space-y-0.5 min-w-0">
                           <div className="flex flex-wrap items-center gap-2">
@@ -1708,7 +1717,7 @@ export default function AdminDashboardPage() {
                                 className={`inline-flex items-center gap-1 px-3 py-1.5 rounded-xl text-[11px] font-bold cursor-pointer ${
                                   u.isSuspended
                                     ? 'bg-brand-600 hover:bg-brand-700 text-white'
-                                    : 'text-rose-600 border border-rose-500/30 hover:bg-rose-500/10'
+                                    : 'text-rose-600 border border-rose-200 hover:bg-rose-50'
                                 }`}
                               >
                                 <Ban className="w-3.5 h-3.5" />
@@ -1752,19 +1761,19 @@ export default function AdminDashboardPage() {
               </div>
 
               {loadingAudit ? (
-                <div className="py-12 flex justify-center">
+                <div className={`${t.panel} py-12 flex justify-center`}>
                   <Loader2 className="w-5 h-5 text-brand-600 animate-spin" />
                 </div>
               ) : auditLogs.length === 0 ? (
-                <p className={`border-t py-10 text-center text-xs ${t.border} ${t.muted}`}>
+                <p className={`${t.panel} py-10 px-6 text-center text-xs ${t.muted}`}>
                   No audit entries recorded yet.
                 </p>
               ) : (
-                <div className={`border-t divide-y ${t.border} ${t.divide}`}>
+                <div className={`${t.panel} overflow-hidden divide-y ${t.divide}`}>
                   {auditLogs.map((log) => (
                     <div
                       key={log._id}
-                      className="py-3.5 flex flex-col sm:flex-row sm:items-center justify-between gap-1.5"
+                      className="px-4 sm:px-5 py-3.5 flex flex-col sm:flex-row sm:items-center justify-between gap-1.5"
                     >
                       <div className="space-y-0.5 min-w-0">
                         <p className={`text-xs font-bold ${t.heading}`}>{log.summary}</p>

@@ -1097,7 +1097,7 @@ export default function LandingPage() {
  Need a Delivery Rider or Waybill Agent?
  </h2>
  <p className="text-xs text-slate-500 leading-relaxed max-w-2xl">
- Call local dispatch riders and inter-state delivery agents directly — no middleman fees.
+ Call local dispatch riders and inter-state delivery agents directly, with no middleman fees.
  </p>
  </div>
  </div>
