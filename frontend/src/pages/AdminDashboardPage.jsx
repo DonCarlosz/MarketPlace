@@ -572,40 +572,32 @@ export default function AdminDashboardPage() {
 
   const renderSidebarNav = () => (
     <div className="flex flex-col h-full justify-between">
-      <div className="space-y-5">
-        <div className="px-2">
-          <p className={`text-[11px] font-bold uppercase tracking-wider ${t.muted}`}>Signed in</p>
-          <p className={`text-xs font-bold truncate mt-0.5 ${t.heading}`}>{user.name}</p>
-          <p className={`text-[11px] truncate ${t.muted}`}>{user.email}</p>
-        </div>
-
-        <nav className="space-y-1">
-          {TABS.map((tab) => {
-            const Icon = tab.icon;
-            const active = activeTab === tab.id;
-            return (
-              <button
-                key={tab.id}
-                type="button"
-                onClick={() => selectTab(tab.id)}
-                className={`w-full flex items-center justify-between px-3 py-2.5 rounded-xl text-xs transition cursor-pointer ${
-                  active ? t.navActive : t.navIdle
-                }`}
-              >
-                <span className="flex items-center gap-2.5">
-                  <Icon className="w-4 h-4 shrink-0" />
-                  <span>{tab.label}</span>
+      <nav className="space-y-1">
+        {TABS.map((tab) => {
+          const Icon = tab.icon;
+          const active = activeTab === tab.id;
+          return (
+            <button
+              key={tab.id}
+              type="button"
+              onClick={() => selectTab(tab.id)}
+              className={`w-full flex items-center justify-between px-3 py-2.5 rounded-xl text-xs transition cursor-pointer ${
+                active ? t.navActive : t.navIdle
+              }`}
+            >
+              <span className="flex items-center gap-2.5">
+                <Icon className="w-4 h-4 shrink-0" />
+                <span>{tab.label}</span>
+              </span>
+              {tab.id === 'reports' && openReportsCount > 0 && (
+                <span className="px-1.5 py-0.5 rounded-full bg-rose-600 text-white text-[10px] font-bold leading-none">
+                  {openReportsCount}
                 </span>
-                {tab.id === 'reports' && openReportsCount > 0 && (
-                  <span className="px-1.5 py-0.5 rounded-full bg-rose-600 text-white text-[10px] font-bold leading-none">
-                    {openReportsCount}
-                  </span>
-                )}
-              </button>
-            );
-          })}
-        </nav>
-      </div>
+              )}
+            </button>
+          );
+        })}
+      </nav>
 
       <div className={`pt-4 mt-6 border-t space-y-1 ${t.border}`}>
         <Link
@@ -647,7 +639,7 @@ export default function AdminDashboardPage() {
             </button>
 
             <Link to="/admin" onClick={() => selectTab('overview')} className="flex items-center shrink-0">
-              <BrandLogo variant="default" size="sm" />
+              <BrandLogo variant={isDark ? 'inverse' : 'default'} size="sm" />
             </Link>
 
             <span className={`text-sm font-light select-none ${t.muted}`}>/</span>
@@ -692,10 +684,7 @@ export default function AdminDashboardPage() {
               style={{ paddingTop: 'max(1rem, env(safe-area-inset-top, 0px))' }}
             >
               <div className={`flex items-center justify-between pb-3 mb-4 border-b ${t.border}`}>
-                <div className="flex items-center gap-2">
-                  <BrandLogo variant="default" size="sm" />
-                  <span className={`text-xs font-bold ${t.muted}`}>Admin</span>
-                </div>
+                <BrandLogo variant={isDark ? 'inverse' : 'default'} size="sm" />
                 <button
                   type="button"
                   onClick={() => setMenuOpen(false)}
