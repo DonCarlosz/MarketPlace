@@ -1,3 +1,4 @@
+import './config/env.js';
 import express from 'express';
 import http from 'http';
 import { Server } from 'socket.io';
@@ -5,14 +6,14 @@ import cors from 'cors';
 import compression from 'compression';
 import helmet from 'helmet';
 import morgan from 'morgan';
-import dotenv from 'dotenv';
 import path from 'path';
 import { fileURLToPath } from 'url';
 
 import connectDB from './config/db.js';
-import { apiLimiter } from './middleware/rateLimiter.js';
+import { apiLimiter, seoLimiter } from './middleware/rateLimiter.js';
 import { errorHandler, notFound } from './middleware/errorHandler.js';
 import { noSqlSanitize } from './utils/sanitize.js';
+import { assertAuthSecretsConfigured } from './utils/token.js';
 import { setupChatSocket } from './sockets/chatSocket.js';
 
 import authRoutes from './routes/authRoutes.js';
@@ -31,7 +32,7 @@ import { startBackgroundJobs } from './jobs/backgroundJobs.js';
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
 
-dotenv.config({ path: path.join(__dirname, '../.env') });
+assertAuthSecretsConfigured();
 
 const app = express();
 const server = http.createServer(app);
@@ -39,28 +40,18 @@ const server = http.createServer(app);
 // Respect reverse proxy headers (Render / Vercel / Nginx) for accurate rate-limit IPs
 app.set('trust proxy', 1);
 
-// Connect MongoDB
-connectDB();
-
 // Strict CORS origin validator (prevents wildcard third-party credentialed requests)
 const isProd = process.env.NODE_ENV === 'production';
 const normalizeOrigin = (val) => String(val || '').trim().replace(/\/+$/, '').toLowerCase();
 
 const extraAllowedOrigins = new Set(
-  (process.env.ALLOWED_ORIGINS || '')
-    .split(',')
+  [
+    ...(process.env.ALLOWED_ORIGINS || '').split(','),
+    process.env.PUBLIC_SITE_URL || '',
+  ]
     .map(normalizeOrigin)
     .filter(Boolean)
 );
-
-const strictCorsActive =
-  extraAllowedOrigins.size > 0 || String(process.env.CORS_STRICT_MODE || '').toLowerCase() === 'true';
-
-if (isProd && !strictCorsActive) {
-  console.warn(
-    '[SECURITY] ALLOWED_ORIGINS is not set. Add ALLOWED_ORIGINS=https://<your-exact-frontend-domain> in Render to lock down CORS completely.'
-  );
-}
 
 const isOriginAllowed = (origin) => {
   // Allow same-origin requests, server-to-server health checks, or native mobile clients without Origin
@@ -76,7 +67,12 @@ const isOriginAllowed = (origin) => {
     // Always allow official oBuy production domains & self-origin Render API
     if (
       isHttps &&
-      (host === 'obuy.ng' || host.endsWith('.obuy.ng') || host === 'marketplace-5wy3.onrender.com')
+      (host === 'obuy.vercel.app' ||
+        host === 'obuy.ng' ||
+        host.endsWith('.obuy.ng') ||
+        host === 'marketplace-5wy3.onrender.com' ||
+        (process.env.RENDER_EXTERNAL_HOSTNAME &&
+          host === String(process.env.RENDER_EXTERNAL_HOSTNAME).toLowerCase()))
     ) {
       return true;
     }
@@ -89,11 +85,6 @@ const isOriginAllowed = (origin) => {
         /^192\.168\.\d{1,3}\.\d{1,3}$/.test(host) ||
         /^10\.\d{1,3}\.\d{1,3}\.\d{1,3}$/.test(host))
     ) {
-      return true;
-    }
-
-    // Transitional HTTPS-only Vercel preview fallback ONLY when ALLOWED_ORIGINS is not yet set
-    if (!strictCorsActive && isHttps && host.endsWith('.vercel.app')) {
       return true;
     }
   } catch {
@@ -125,8 +116,10 @@ const io = new Server(server, {
 setupChatSocket(io);
 app.set('io', io);
 
-// Idempotent periodic jobs: State/LGA backfill, goods expiry + "Still available?", saved-search digests
-startBackgroundJobs({ io });
+// Connect MongoDB and start background jobs only once the connection is established
+connectDB({
+  onConnected: () => startBackgroundJobs({ io }),
+});
 
 // Security, gzip compression & utility middlewares
 app.use(
@@ -199,7 +192,7 @@ app.get('/api/health', (req, res) => {
 });
 
 // Crawler link previews (/og/listing/:id, /og/user/:userId, /og/image/:name.jpg) & live sitemap.xml
-app.use('/', seoRoutes);
+app.use('/', seoLimiter, seoRoutes);
 
 // API Routes
 app.use('/api/auth', authRoutes);

@@ -254,7 +254,8 @@ const LEGACY_SPEC_LABELS = {
 
 export const humanizeSpecKey = (key) => {
   const raw = String(key || '');
-  const legacy = LEGACY_SPEC_LABELS[raw.toLowerCase()];
+  const lower = raw.toLowerCase();
+  const legacy = Object.hasOwn(LEGACY_SPEC_LABELS, lower) ? LEGACY_SPEC_LABELS[lower] : null;
   if (legacy) return legacy;
   const spaced = raw.replace(/([a-z])([A-Z])/g, '$1 $2').replace(/[_-]+/g, ' ').trim();
   return spaced ? spaced.charAt(0).toUpperCase() + spaced.slice(1).toLowerCase() : '';

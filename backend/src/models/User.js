@@ -158,15 +158,14 @@ const userSchema = new mongoose.Schema(
 userSchema.index({ 'location.coordinates': '2dsphere' });
 userSchema.index({ favorites: 1 });
 
-// Hash password before saving (skip if already a bcrypt hash)
-userSchema.pre('save', async function (next) {
-  if (!this.isModified('password')) return next();
-  if (typeof this.password === 'string' && /^\$2[aby]\$\d{2}\$/.test(this.password)) {
-    return next();
+// Hash password before saving (skip only if already a full 60-character bcrypt hash)
+userSchema.pre('save', async function () {
+  if (!this.isModified('password')) return;
+  if (typeof this.password === 'string' && /^\$2[aby]\$\d{2}\$[./A-Za-z0-9]{53}$/.test(this.password)) {
+    return;
   }
   const salt = await bcrypt.genSalt(12);
   this.password = await bcrypt.hash(this.password, salt);
-  next();
 });
 
 // Compare password method

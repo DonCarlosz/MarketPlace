@@ -1,9 +1,11 @@
 export const formatPrice = (price, priceType = 'fixed') => {
-  if (price === 0 || priceType === 'free') {
+  const hasValue = price !== '' && price !== null && price !== undefined;
+  const parsed = hasValue ? Number(price) : NaN;
+  if (priceType === 'free' || (Number.isFinite(parsed) && parsed === 0)) {
     return 'Free';
   }
 
-  const numPrice = Number(price) || 0;
+  const numPrice = Number.isFinite(parsed) ? parsed : 0;
   const formattedNum = `₦${numPrice.toLocaleString()}`;
 
   switch (priceType) {

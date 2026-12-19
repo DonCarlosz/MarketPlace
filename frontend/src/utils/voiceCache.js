@@ -2,7 +2,7 @@
 // Voice notes are downloaded in full as soon as they are sent or received, stored in the
 // Cache API (persistent) plus an in-memory map, and played back from a local blob: URL.
 
-import { resolveMediaUrl } from '../services/api';
+import { resolveMediaUrl, SERVER_BASE_URL } from '../services/api';
 
 export const VOICE_CACHE_NAME = 'obuy-voice-notes-v1';
 export const MAX_PERSISTED_VOICE_NOTES = 100;
@@ -17,16 +17,56 @@ const retained = new Map(); // blob: URL -> retain count
 const pendingRevokes = new Set(); // blob: URLs waiting to be revoked once released
 const lru = []; // keys, least recently used first
 let persistChain = Promise.resolve();
+let cacheEpoch = 0;
 
 // Queue entries: { key, priority, run }
 const queue = [];
 let activeDownloads = 0;
 let pumpScheduled = false;
 
+const isTrustedVoiceDownloadUrl = (resolved) => {
+  try {
+    const parsed = new URL(resolved);
+    if (parsed.protocol !== 'https:' && parsed.protocol !== 'http:') return false;
+    if (parsed.pathname.includes('..')) return false;
+
+    const allowedOrigins = new Set();
+    try {
+      allowedOrigins.add(new URL(SERVER_BASE_URL).origin);
+    } catch {
+      // ignore
+    }
+    if (typeof window !== 'undefined' && window.location?.origin) {
+      allowedOrigins.add(window.location.origin);
+    }
+
+    if (
+      allowedOrigins.has(parsed.origin) &&
+      /^\/(?:api\/media|uploads)\/[a-zA-Z0-9._-]+$/.test(parsed.pathname)
+    ) {
+      return true;
+    }
+
+    if (
+      parsed.protocol === 'https:' &&
+      parsed.hostname.toLowerCase() === 'res.cloudinary.com' &&
+      /^\/[^/]+\/video\/upload\/.+\/obuy\/voice\/[^/]+$/i.test(parsed.pathname)
+    ) {
+      return true;
+    }
+
+    return false;
+  } catch {
+    return false;
+  }
+};
+
 export const normalizeVoiceUrl = (url) => {
   if (!url || typeof url !== 'string') return '';
   if (url.startsWith('blob:') || url.startsWith('data:')) return '';
-  return resolveMediaUrl(url) || '';
+  const resolved = resolveMediaUrl(url) || '';
+  if (!resolved || !isTrustedVoiceDownloadUrl(resolved)) return '';
+  return resolved;
 };
 
 const emit = (key) => {
@@ -68,11 +108,16 @@ const safeRevoke = (blobUrl) => {
 };
 
 const rememberBlob = (key, blob) => {
+  const prevBlob = memoryBlobs.get(key);
+  const prevUrl = objectUrls.get(key);
   memoryBlobs.set(key, blob);
-  let objUrl = objectUrls.get(key);
-  if (!objUrl) {
+  let objUrl = prevUrl;
+  if (!objUrl || prevBlob !== blob) {
     objUrl = URL.createObjectURL(blob);
     objectUrls.set(key, objUrl);
+    if (prevUrl && prevUrl !== objUrl) {
+      safeRevoke(prevUrl);
+    }
   }
   touch(key);
   setStatus(key, 'ready');
@@ -100,10 +145,11 @@ const readPersisted = async (key) => {
   }
 };
 
-const persistBlob = (key, blob) => {
+const persistBlob = (key, blob, epoch = cacheEpoch) => {
   if (!cacheStorageAvailable()) return Promise.resolve();
   persistChain = persistChain
     .then(async () => {
+      if (epoch !== cacheEpoch) return;
       const cache = await caches.open(VOICE_CACHE_NAME);
       const type = blob.type && blob.type !== 'application/octet-stream' ? blob.type : 'audio/mpeg';
       await cache.put(
@@ -222,6 +268,7 @@ export const prefetchVoiceNote = (url, { priority = 'normal' } = {}) => {
     return inflight.get(key);
   }
 
+  const reqEpoch = cacheEpoch;
   setStatus(key, 'downloading');
   const promise = new Promise((resolve, reject) => {
     enqueue({
@@ -229,19 +276,35 @@ export const prefetchVoiceNote = (url, { priority = 'normal' } = {}) => {
       priority,
       run: async () => {
         try {
+          if (reqEpoch !== cacheEpoch) {
+            resolve('');
+            return;
+          }
           setStatus(key, 'downloading');
           const persisted = await readPersisted(key);
+          if (reqEpoch !== cacheEpoch) {
+            resolve('');
+            return;
+          }
           if (persisted) {
-            resolve(rememberBlob(key, persisted));
+            const objUrl = rememberBlob(key, persisted);
+            evictMemory();
+            resolve(objUrl);
             return;
           }
           const blob = await download(key);
+          if (reqEpoch !== cacheEpoch) {
+            resolve('');
+            return;
+          }
           const objUrl = rememberBlob(key, blob);
-          persistBlob(key, blob);
+          persistBlob(key, blob, reqEpoch);
           evictMemory();
           resolve(objUrl);
         } catch (err) {
-          setStatus(key, 'error');
+          if (reqEpoch === cacheEpoch) {
+            setStatus(key, 'error');
+          }
           reject(err);
         } finally {
           inflight.delete(key);
@@ -259,9 +322,26 @@ export const prefetchVoiceNote = (url, { priority = 'normal' } = {}) => {
 export const seedVoiceNoteCache = async (url, blob) => {
   const key = normalizeVoiceUrl(url);
   if (!key || !blob || !blob.size) return '';
+  const reqEpoch = cacheEpoch;
   const objUrl = rememberBlob(key, blob);
-  await persistBlob(key, blob);
+  evictMemory();
+  await persistBlob(key, blob, reqEpoch);
   return objUrl;
+};
+
+/** Wipe cached voice notes (memory + Cache API) on logout or account switch. */
+export const clearVoiceCache = () => {
+  cacheEpoch += 1;
+  queue.length = 0;
+  inflight.clear();
+  objectUrls.forEach((blobUrl) => safeRevoke(blobUrl));
+  objectUrls.clear();
+  memoryBlobs.clear();
+  statuses.clear();
+  lru.length = 0;
+  if (cacheStorageAvailable()) {
+    caches.delete(VOICE_CACHE_NAME).catch(() => {});
+  }
 };
 
 /** Synchronous lookup of an already-downloaded blob: URL (empty string if not ready). */

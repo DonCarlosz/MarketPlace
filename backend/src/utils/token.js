@@ -17,6 +17,14 @@ const getJwtRefreshSecret = () => {
   return 'obuy_local_dev_refresh_secret_key_2026';
 };
 
+export const assertAuthSecretsConfigured = () => {
+  getJwtSecret();
+  getJwtRefreshSecret();
+  if (process.env.NODE_ENV !== 'production' && (!process.env.JWT_SECRET || !process.env.JWT_REFRESH_SECRET)) {
+    console.warn('[Auth] Using local dev JWT fallback secrets. Set JWT_SECRET and JWT_REFRESH_SECRET in .env.');
+  }
+};
+
 export const verifyAccessToken = (token) => {
   return jwt.verify(token, getJwtSecret());
 };

@@ -54,17 +54,46 @@ const API = axios.create({
   },
 });
 
+// Session epoch increments on every login, logout, or account switch so late in-flight GETs
+// or refresh responses from a previous session can never contaminate the new session.
+let sessionEpoch = 0;
+export const getSessionEpoch = () => sessionEpoch;
+
 // Deduplicate identical concurrent GET requests (eliminates double mount/navigation calls)
 const inFlightGets = new Map();
 const rawGet = API.get.bind(API);
 
+export const bumpSessionEpoch = () => {
+  sessionEpoch += 1;
+  inFlightGets.clear();
+  return sessionEpoch;
+};
+
+const serializeParams = (params) => {
+  if (!params) return '';
+  if (typeof URLSearchParams !== 'undefined' && params instanceof URLSearchParams) {
+    return params.toString();
+  }
+  try {
+    return JSON.stringify(params);
+  } catch {
+    return String(params);
+  }
+};
+
 API.get = (url, config = {}) => {
-  // Never deduplicate requests that carry a custom AbortSignal (caller owns cancellation)
-  if (config?.signal || config?.skipDedupe) {
+  // Never deduplicate requests that carry a custom AbortSignal, custom headers, or non-JSON responseType
+  if (config?.signal || config?.skipDedupe || config?.responseType || config?.headers) {
     return rawGet(url, config);
   }
-  const tokenKey = localStorage.getItem('accessToken') ? 'auth' : 'anon';
-  const dedupeKey = `${tokenKey}|${url}|${JSON.stringify(config?.params || {})}`;
+  const tokenKey = (() => {
+    try {
+      return localStorage.getItem('accessToken') ? 'auth' : 'anon';
+    } catch {
+      return 'anon';
+    }
+  })();
+  const dedupeKey = `${sessionEpoch}|${tokenKey}|${url}|${serializeParams(config?.params)}`;
   if (inFlightGets.has(dedupeKey)) {
     return inFlightGets.get(dedupeKey);
   }
@@ -75,12 +104,40 @@ API.get = (url, config = {}) => {
   return promise;
 };
 
+// Safe localStorage setter for auth tokens: if storage quota is full, evicts non-critical cache
+// snapshots first and retries so a rotated refresh token is never silently lost.
+export const safeAuthStorageSet = (key, value) => {
+  try {
+    localStorage.setItem(key, value);
+    return true;
+  } catch {
+    try {
+      const evictable = [];
+      for (let i = 0; i < localStorage.length; i += 1) {
+        const k = localStorage.key(i);
+        if (k && (k.startsWith('obuy_snap_v1:') || k.startsWith('obuy_chat_v2:'))) {
+          evictable.push(k);
+        }
+      }
+      evictable.forEach((k) => localStorage.removeItem(k));
+      localStorage.setItem(key, value);
+      return true;
+    } catch {
+      return false;
+    }
+  }
+};
+
 // Attach access token on every request
 API.interceptors.request.use(
   (config) => {
-    const token = localStorage.getItem('accessToken');
-    if (token) {
-      config.headers.Authorization = `Bearer ${token}`;
+    try {
+      const token = localStorage.getItem('accessToken');
+      if (token) {
+        config.headers.Authorization = `Bearer ${token}`;
+      }
+    } catch {
+      // ignore storage errors
     }
     return config;
   },
@@ -92,10 +149,15 @@ API.interceptors.request.use(
 // Network errors, timeouts, 429 and 5xx (offline, Render cold start) keep the session intact.
 export const isAuthRejection = (status) => status === 401 || status === 403 || status === 404;
 
-const clearStoredSession = () => {
-  localStorage.removeItem('accessToken');
-  localStorage.removeItem('refreshToken');
-  localStorage.removeItem('user');
+export const clearStoredSession = () => {
+  bumpSessionEpoch();
+  try {
+    localStorage.removeItem('accessToken');
+    localStorage.removeItem('refreshToken');
+    localStorage.removeItem('user');
+  } catch {
+    /* ignore */
+  }
   syncSocketAuth(null);
   try {
     window.dispatchEvent(new CustomEvent('obuy:session-expired'));
@@ -107,7 +169,13 @@ const clearStoredSession = () => {
 let refreshPromise = null;
 
 const runRefresh = async (attempt = 0) => {
-  const usedToken = localStorage.getItem('refreshToken');
+  const startEpoch = sessionEpoch;
+  let usedToken = null;
+  try {
+    usedToken = localStorage.getItem('refreshToken');
+  } catch {
+    usedToken = null;
+  }
   if (!usedToken) {
     const err = new Error('No refresh token');
     err.authInvalid = true;
@@ -115,17 +183,36 @@ const runRefresh = async (attempt = 0) => {
   }
   try {
     const res = await axios.post(`${API_BASE_URL}/auth/refresh`, { token: usedToken, rotate: true }, { timeout: 35000 });
+    if (sessionEpoch !== startEpoch) {
+      // User logged out or switched accounts while refresh was in flight: never write back old tokens
+      const err = new Error('Session changed during refresh');
+      err.authInvalid = false;
+      err.abortedBySessionChange = true;
+      throw err;
+    }
     if (!res.data?.accessToken) throw new Error('Malformed refresh response');
-    localStorage.setItem('accessToken', res.data.accessToken);
+    safeAuthStorageSet('accessToken', res.data.accessToken);
     // Refresh tokens rotate on every refresh: always keep the newest one
-    if (res.data.refreshToken) localStorage.setItem('refreshToken', res.data.refreshToken);
+    if (res.data.refreshToken) safeAuthStorageSet('refreshToken', res.data.refreshToken);
     syncSocketAuth(res.data.accessToken);
     return res.data.accessToken;
   } catch (error) {
+    if (error?.abortedBySessionChange) throw error;
+    if (sessionEpoch !== startEpoch) {
+      const err = new Error('Session changed during refresh');
+      err.authInvalid = false;
+      err.abortedBySessionChange = true;
+      throw err;
+    }
     const status = error.response?.status;
     if (isAuthRejection(status)) {
       // Another tab may have rotated the token while this request was in flight: retry once with it
-      const latest = localStorage.getItem('refreshToken');
+      let latest = null;
+      try {
+        latest = localStorage.getItem('refreshToken');
+      } catch {
+        latest = null;
+      }
       if (attempt === 0 && latest && latest !== usedToken) return runRefresh(1);
       const err = new Error('Session expired');
       err.authInvalid = true;
@@ -170,13 +257,24 @@ API.interceptors.response.use(
       return API(originalRequest);
     }
 
+    const reqUrl = String(originalRequest?.url || '');
     const isAuthEndpoint =
-      originalRequest?.url?.includes('/auth/login') ||
-      originalRequest?.url?.includes('/auth/refresh');
+      reqUrl.includes('/auth/login') ||
+      reqUrl.includes('/auth/refresh') ||
+      reqUrl.includes('/auth/logout');
 
     if (status === 401 && originalRequest && !originalRequest._retry && !isAuthEndpoint) {
       originalRequest._retry = true;
-      if (localStorage.getItem('refreshToken')) {
+      let hasRefresh = false;
+      let hasAccess = false;
+      try {
+        hasRefresh = Boolean(localStorage.getItem('refreshToken'));
+        hasAccess = Boolean(localStorage.getItem('accessToken'));
+      } catch {
+        hasRefresh = false;
+      }
+
+      if (hasRefresh) {
         try {
           const newAccessToken = await refreshSession();
           originalRequest.headers.Authorization = `Bearer ${newAccessToken}`;
@@ -190,6 +288,9 @@ API.interceptors.response.use(
           }
           // Transient failure: keep tokens and cached user, the next request retries quietly
         }
+      } else if (hasAccess) {
+        // Access token was rejected and no refresh token exists to recover it
+        clearStoredSession();
       }
     }
     return Promise.reject(error);

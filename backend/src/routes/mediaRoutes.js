@@ -51,6 +51,40 @@ export function evictCachedMedia(filename) {
   mediaMemoryCache.delete(filename);
 }
 
+/**
+ * Parse a single HTTP `Range: bytes=start-end` header per RFC 9110.
+ * Returns `{ start, end }`, `'invalid'` (respond 416), or `null` (ignore unrecognized unit).
+ */
+export function parseByteRange(rangeHeader, totalLength) {
+  if (typeof rangeHeader !== 'string') return null;
+  const trimmed = rangeHeader.trim();
+  if (!trimmed.startsWith('bytes=')) return null;
+  const match = /^bytes=(\d*)-(\d*)$/.exec(trimmed);
+  if (!match) return 'invalid';
+
+  const [, rawStart, rawEnd] = match;
+  if (!rawStart && !rawEnd) return 'invalid';
+  if (!Number.isInteger(totalLength) || totalLength <= 0) return 'invalid';
+
+  let start;
+  let end;
+  if (!rawStart && rawEnd) {
+    // Suffix byte range: last N bytes (`bytes=-N`)
+    const suffixLength = parseInt(rawEnd, 10);
+    if (!Number.isFinite(suffixLength) || suffixLength <= 0) return 'invalid';
+    start = Math.max(0, totalLength - suffixLength);
+    end = totalLength - 1;
+  } else {
+    start = parseInt(rawStart, 10);
+    end = rawEnd ? Math.min(parseInt(rawEnd, 10), totalLength - 1) : totalLength - 1;
+  }
+
+  if (!Number.isFinite(start) || !Number.isFinite(end) || start < 0 || start >= totalLength || start > end) {
+    return 'invalid';
+  }
+  return { start, end };
+}
+
 // @route   HEAD /api/media/:filename
 // @desc    Lightweight metadata probe (required by iOS Safari <audio> pre-playback Range negotiation)
 router.head('/:filename', async (req, res, next) => {
@@ -129,16 +163,13 @@ router.get('/:filename', async (req, res, next) => {
     // Support HTTP Range requests (required for HTML5 <audio> playback & seeking on iOS Safari and Chrome)
     const range = req.headers.range;
     if (range) {
-      const match = /^bytes=(\d*)-(\d*)$/.exec(range.trim());
-      if (match) {
-        const start = match[1] ? parseInt(match[1], 10) : 0;
-        const end = match[2] ? Math.min(parseInt(match[2], 10), totalLength - 1) : totalLength - 1;
-
-        if (start >= totalLength || start > end || start < 0) {
-          res.set('Content-Range', `bytes */${totalLength}`);
-          return res.status(416).end();
-        }
-
+      const parsed = parseByteRange(range, totalLength);
+      if (parsed === 'invalid') {
+        res.set('Content-Range', `bytes */${totalLength}`);
+        return res.status(416).end();
+      }
+      if (parsed) {
+        const { start, end } = parsed;
         const chunk = buffer.subarray(start, end + 1);
         res.set({
           'Content-Type': contentType,

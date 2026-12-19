@@ -46,7 +46,7 @@ export const normalizeSavedSearchInput = (body = {}) => {
   let maxPrice = toPrice(f.maxPrice);
   if (minPrice !== null && maxPrice !== null && minPrice > maxPrice) [minPrice, maxPrice] = [maxPrice, minPrice];
 
-  const condition = mode !== 'service' && CONDITIONS.includes(f.condition) ? f.condition : '';
+  const condition = mode !== 'service' && mode !== 'new' && CONDITIONS.includes(f.condition) ? f.condition : '';
 
   // Optional distance: a radius only counts with an anchor point (GPS or a chosen place).
   // The anchor is rounded to about 100 m before it is stored.
@@ -185,9 +185,14 @@ export const listingMatchesSavedSearch = (listing, saved) => {
       .filter(Boolean)
       .join(' ')
       .toLowerCase();
-    const tokens = query.split(/\s+/).filter((t) => t.length >= 2);
-    if (tokens.length === 0 && !haystack.includes(query)) return false;
-    if (!tokens.every((t) => haystack.includes(t))) return false;
+    const tokens = query.split(/\s+/).filter(Boolean);
+    if (tokens.length === 0) return true;
+    const matchesToken = (t) => {
+      if (t.length >= 2) return haystack.includes(t);
+      const escaped = t.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+      return new RegExp(`(?:^|[^a-z0-9])${escaped}(?:$|[^a-z0-9])`, 'i').test(haystack);
+    };
+    if (!tokens.every(matchesToken)) return false;
   }
 
   return true;
@@ -223,45 +228,77 @@ export async function notifySavedSearchMatches(listing, { now = new Date(), push
   try {
     if (!listing || listing.status !== 'active') return { matched: 0, pushed: 0 };
     const sellerId = String(listing.seller?._id || listing.seller || '');
-    const candidates = await SavedSearch.find({
-      active: true,
-      user: { $ne: sellerId },
-      $or: [{ 'filters.mode': null }, { 'filters.mode': listing.mode }],
-    })
-      .limit(2000)
-      .lean();
-
-    const matches = candidates.filter((s) => listingMatchesSavedSearch(listing, s));
+    const cutoff = new Date(now.getTime() - PUSH_COOLDOWN_MS);
     const pushedUsers = new Set();
+    let matched = 0;
     let pushed = 0;
 
-    for (const saved of matches) {
-      const userKey = String(saved.user);
-      const coolingDown = saved.lastNotifiedAt && now - new Date(saved.lastNotifiedAt) < PUSH_COOLDOWN_MS;
-      const canPush = !coolingDown && !pushedUsers.has(userKey);
+    const BATCH_SIZE = 500;
+    let lastId = null;
 
-      if (canPush) {
-        pushedUsers.add(userKey);
-        pushed += 1;
-        await SavedSearch.updateOne(
-          { _id: saved._id },
-          { $inc: { newMatchCount: 1 }, $set: { lastNotifiedAt: now, lastMatchListing: listing._id, pendingPushCount: 0 } }
-        );
-        const place = listing.location?.city ? ` in ${listing.location.city}` : '';
-        push(saved.user, {
-          title: `New match: ${saved.name || 'your saved search'}`,
-          body: `${listing.title}, ${formatNairaPlain(listing.price)}${place}`,
-          url: `/listing/${listing._id}`,
-          tag: `saved-search-${saved._id}`,
-        })?.catch?.(() => {});
-      } else {
-        await SavedSearch.updateOne(
-          { _id: saved._id },
-          { $inc: { newMatchCount: 1, pendingPushCount: coolingDown ? 1 : 0 }, $set: { lastMatchListing: listing._id } }
-        );
+    while (true) {
+      const filter = {
+        active: true,
+        user: { $ne: sellerId },
+        $or: [{ 'filters.mode': null }, { 'filters.mode': listing.mode }],
+        ...(lastId ? { _id: { $gt: lastId } } : {}),
+      };
+      const batch = await SavedSearch.find(filter).sort({ _id: 1 }).limit(BATCH_SIZE).lean();
+      if (batch.length === 0) break;
+      lastId = batch[batch.length - 1]._id;
+
+      const matches = batch.filter((s) => listingMatchesSavedSearch(listing, s));
+      matched += matches.length;
+
+      for (const saved of matches) {
+        const userKey = String(saved.user);
+        const alreadyPushedUser = pushedUsers.has(userKey);
+        let claimedPush = false;
+
+        if (!alreadyPushedUser) {
+          // Atomic cooldown claim so concurrent listing publishes cannot send duplicate pushes
+          const claimRes = await SavedSearch.updateOne(
+            {
+              _id: saved._id,
+              $or: [
+                { lastNotifiedAt: null },
+                { lastNotifiedAt: { $exists: false } },
+                { lastNotifiedAt: { $lte: cutoff } },
+              ],
+            },
+            {
+              $inc: { newMatchCount: 1 },
+              $set: { lastNotifiedAt: now, lastMatchListing: listing._id, pendingPushCount: 0 },
+            }
+          );
+          claimedPush = claimRes.modifiedCount === 1;
+        }
+
+        if (claimedPush) {
+          pushedUsers.add(userKey);
+          pushed += 1;
+          const place = listing.location?.city ? ` in ${listing.location.city}` : '';
+          push(saved.user, {
+            title: `New match: ${saved.name || 'your saved search'}`,
+            body: `${listing.title}, ${formatNairaPlain(listing.price)}${place}`,
+            url: `/listing/${listing._id}`,
+            tag: `saved-search-${saved._id}`,
+          })?.catch?.(() => {});
+        } else {
+          await SavedSearch.updateOne(
+            { _id: saved._id },
+            {
+              $inc: { newMatchCount: 1, pendingPushCount: alreadyPushedUser ? 0 : 1 },
+              $set: { lastMatchListing: listing._id },
+            }
+          );
+        }
       }
+
+      if (batch.length < BATCH_SIZE) break;
     }
-    return { matched: matches.length, pushed };
+
+    return { matched, pushed };
   } catch (err) {
     console.warn('[SavedSearch] match failed:', err?.message || err);
     return { matched: 0, pushed: 0 };

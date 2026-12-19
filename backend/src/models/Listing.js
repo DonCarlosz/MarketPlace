@@ -237,12 +237,14 @@ listingSchema.index({ status: 1, mode: 1, category: 1, createdAt: -1 });
 listingSchema.index({ status: 1, seller: 1, createdAt: -1 });
 listingSchema.index({ status: 1, mode: 1, price: 1 });
 listingSchema.index({ status: 1, createdAt: -1 });
+listingSchema.index({ status: 1, bumpedAt: -1, createdAt: -1 });
 listingSchema.index({ status: 1, mode: 1, bumpedAt: -1, createdAt: -1 });
 listingSchema.index({ status: 1, views: -1 });
 listingSchema.index({ status: 1, state: 1, lga: 1, createdAt: -1 });
 // Lifecycle job scans: only active listings with an expiry date
 listingSchema.index({ status: 1, expiresAt: 1 });
 listingSchema.index({ seller: 1, bulkBatchId: 1, createdAt: 1 }, { partialFilterExpression: { bulkBatchId: { $type: 'string' } } });
+listingSchema.index({ 'images.url': 1 });
 listingSchema.index({ imageHashes: 1 });
 listingSchema.index({ imageHashBands: 1, status: 1 });
 

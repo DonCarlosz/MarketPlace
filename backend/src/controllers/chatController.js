@@ -1,13 +1,12 @@
+import mongoose from 'mongoose';
 import Conversation, { buildThreadKey, buildListingSnapshot } from '../models/Conversation.js';
 import Message from '../models/Message.js';
 import Listing from '../models/Listing.js';
 import User from '../models/User.js';
-import Media from '../models/Media.js';
 import { getSmartSafeMeetupSpots } from '../services/safePlacesService.js';
 import { sendPushToUser } from '../services/pushService.js';
-import { deleteMediaAssets } from '../services/mediaStorageService.js';
-import { isSafeImageUrl } from '../utils/sanitize.js';
-import { isUserOnline } from '../sockets/chatSocket.js';
+import { deleteMediaAssets, isTrustedVoiceUrl } from '../services/mediaStorageService.js';
+import { isUserOnline, invalidatePartnerCache } from '../sockets/chatSocket.js';
 import { scoreChatMessage, toSafetyFlag } from '../utils/chatSafety.js';
 import { touchListingActivity } from '../services/listingLifecycleService.js';
 import {
@@ -19,6 +18,8 @@ import {
 
 const ALLOWED_REACTION_EMOJIS = new Set(['👍', '❤️', '😂', '🤝', '🙏', '🔥', '😮', '😢']);
 const EDIT_WINDOW_MS = 15 * 60 * 1000; // 15 minutes
+const LISTING_CHAT_FIELDS =
+  'title price priceType mode images status expiredAt location preferredMeetup seller acceptsOffers minimumOfferPrice';
 
 const sanitizeWaveform = (raw) => {
   if (!Array.isArray(raw) || raw.length === 0) return [];
@@ -51,6 +52,74 @@ const getDistinctOtherParticipantId = (conversation, currentUserId) => {
   return other && other !== selfStr ? other : null;
 };
 
+const getUserClearedAt = (conversation, userIdStr) => {
+  const raw = conversation?.clearedAt?.get
+    ? conversation.clearedAt.get(userIdStr)
+    : conversation?.clearedAt?.[userIdStr];
+  if (!raw) return null;
+  const d = new Date(raw);
+  return Number.isNaN(d.getTime()) ? null : d;
+};
+
+// Shared guard for offer, meetup, edit, and reaction endpoints: blocks actions on declined threads or blocked users
+const assertNotBlockedOrDeclined = async (conversation, currentUserId, res) => {
+  if (!conversation) {
+    res.status(404).json({ success: false, message: 'Conversation not found' });
+    return null;
+  }
+  if (conversation.status === 'declined') {
+    res.status(403).json({
+      success: false,
+      message: 'This message request has been declined.',
+      declined: true,
+    });
+    return null;
+  }
+  const otherParticipantId = getDistinctOtherParticipantId(conversation, currentUserId);
+  if (!otherParticipantId) {
+    res.status(400).json({ success: false, message: 'Invalid conversation participants.' });
+    return null;
+  }
+  const [currentUser, otherUser] = await Promise.all([
+    User.findById(currentUserId).select('blockedUsers').lean(),
+    User.findById(otherParticipantId).select('blockedUsers').lean(),
+  ]);
+  const selfStr = currentUserId.toString();
+  const isBlocked =
+    currentUser?.blockedUsers?.some((id) => id.toString() === otherParticipantId) ||
+    otherUser?.blockedUsers?.some((id) => id.toString() === selfStr);
+  if (isBlocked) {
+    res.status(403).json({
+      success: false,
+      message: 'You cannot perform this action because one of you has blocked the other.',
+      blocked: true,
+    });
+    return null;
+  }
+  return { otherParticipantId };
+};
+
+// Build a MongoDB $or filter that respects each conversation's per-user clearedAt timestamp
+const buildClearedAwareConvFilter = (conversations, userIdStr) => {
+  const withoutCleared = [];
+  const withCleared = [];
+  for (const c of conversations) {
+    const cleared = getUserClearedAt(c, userIdStr);
+    if (cleared) {
+      withCleared.push({ conversation: c._id, createdAt: { $gt: cleared } });
+    } else {
+      withoutCleared.push(c._id);
+    }
+  }
+  if (withCleared.length === 0) {
+    return withoutCleared.length ? { conversation: { $in: withoutCleared } } : null;
+  }
+  if (withoutCleared.length === 0) {
+    return { $or: withCleared };
+  }
+  return { $or: [{ conversation: { $in: withoutCleared } }, ...withCleared] };
+};
+
 // Helper to emit real-time WhatsApp-style notification + closed-app Web Push to the recipient
 const emitUserNotification = (io, recipientId, payload) => {
   if (!recipientId) return;
@@ -74,6 +143,7 @@ const emitUserNotification = (io, recipientId, payload) => {
 export const getUnreadSummary = async (req, res, next) => {
   try {
     const userId = req.user._id;
+    const userIdStr = userId.toString();
     const conversations = await Conversation.find({
       participants: userId,
       deletedBy: { $ne: userId },
@@ -82,33 +152,48 @@ export const getUnreadSummary = async (req, res, next) => {
       .select('_id status receiver clearedAt markedUnreadBy')
       .lean();
 
-    const convIds = conversations.map((c) => c._id);
     const pendingRequests = conversations.filter(
-      (c) => c.status === 'pending' && c.receiver?.toString() === userId.toString()
+      (c) => c.status === 'pending' && c.receiver?.toString() === userIdStr
     ).length;
 
-    let unreadMessages = 0;
-    if (convIds.length > 0) {
-      unreadMessages = await Message.countDocuments({
-        conversation: { $in: convIds },
-        sender: { $ne: userId },
-        readBy: { $ne: userId },
-        deletedFor: { $ne: userId },
-      });
+    const unreadByConv = new Map();
+    const convScopeFilter = buildClearedAwareConvFilter(conversations, userIdStr);
+    if (convScopeFilter) {
+      const rows = await Message.aggregate([
+        {
+          $match: {
+            ...convScopeFilter,
+            sender: { $ne: userId },
+            readBy: { $ne: userId },
+            deletedFor: { $ne: userId },
+          },
+        },
+        { $group: { _id: '$conversation', count: { $sum: 1 } } },
+      ]);
+      rows.forEach((row) => unreadByConv.set(row._id.toString(), row.count));
     }
 
-    const markedUnreadCount = conversations.filter(
-      (c) =>
-        Array.isArray(c.markedUnreadBy) &&
-        c.markedUnreadBy.some((id) => id.toString() === userId.toString())
-    ).length;
+    let unreadMessages = 0;
+    for (const c of unreadByConv.values()) unreadMessages += c;
 
-    const totalUnread =
-      unreadMessages > 0
-        ? unreadMessages
-        : markedUnreadCount > 0
-          ? markedUnreadCount
-          : pendingRequests;
+    let markedUnreadCount = 0;
+    let markedUnreadExtra = 0;
+    let pendingRequestsExtra = 0;
+    for (const c of conversations) {
+      const cid = c._id.toString();
+      const hasUnreadMsgs = (unreadByConv.get(cid) || 0) > 0;
+      const isMarked =
+        Array.isArray(c.markedUnreadBy) &&
+        c.markedUnreadBy.some((id) => id.toString() === userIdStr);
+      if (isMarked) {
+        markedUnreadCount += 1;
+        if (!hasUnreadMsgs) markedUnreadExtra += 1;
+      } else if (c.status === 'pending' && c.receiver?.toString() === userIdStr && !hasUnreadMsgs) {
+        pendingRequestsExtra += 1;
+      }
+    }
+
+    const totalUnread = unreadMessages + markedUnreadExtra + pendingRequestsExtra;
 
     res.json({
       success: true,
@@ -134,7 +219,7 @@ export const getConversations = async (req, res, next) => {
     const withPopulate = (q) =>
       q
         .populate('participants', 'name avatar location isVerified lastSeenAt')
-        .populate('listing', 'title price priceType mode images status location preferredMeetup seller acceptsOffers minimumOfferPrice')
+        .populate('listing', LISTING_CHAT_FIELDS)
         .populate('lastMessage')
         .populate('initiator', 'name avatar')
         .populate('receiver', 'name avatar')
@@ -159,13 +244,14 @@ export const getConversations = async (req, res, next) => {
       Boolean(getDistinctOtherParticipantId(c, userId))
     );
 
-    const convIds = validConversations.map((c) => c._id);
+    const nonDeclinedConvs = validConversations.filter((c) => c.status !== 'declined');
+    const unreadScopeFilter = buildClearedAwareConvFilter(nonDeclinedConvs, userIdStr);
     const unreadMap = new Map();
-    if (convIds.length > 0) {
+    if (unreadScopeFilter) {
       const counts = await Message.aggregate([
         {
           $match: {
-            conversation: { $in: convIds },
+            ...unreadScopeFilter,
             sender: { $ne: userId },
             readBy: { $ne: userId },
             deletedFor: { $ne: userId },
@@ -181,11 +267,13 @@ export const getConversations = async (req, res, next) => {
       counts.forEach((row) => unreadMap.set(row._id.toString(), row.count));
     }
 
-    // Chats with an offer still waiting for an answer (drives the "Offer pending" chip)
+    // Chats with an offer still waiting for an answer (drives the "Offer pending" chip; respects clearedAt and active listing)
     const pendingOfferSet = new Set();
-    if (convIds.length > 0) {
+    const activeListingConvs = nonDeclinedConvs.filter((c) => c.listing?.status === 'active');
+    const offerScopeFilter = buildClearedAwareConvFilter(activeListingConvs, userIdStr);
+    if (offerScopeFilter) {
       const pendingOfferConvIds = await Message.distinct('conversation', {
-        conversation: { $in: convIds },
+        ...offerScopeFilter,
         messageType: 'offer',
         'offer.status': 'pending',
         deletedForEveryone: { $ne: true },
@@ -203,11 +291,27 @@ export const getConversations = async (req, res, next) => {
         const isPinned =
           Array.isArray(c.pinnedBy) && c.pinnedBy.some((id) => id.toString() === userIdStr);
         const isMarkedUnread =
+          c.status !== 'declined' &&
           Array.isArray(c.markedUnreadBy) &&
           c.markedUnreadBy.some((id) => id.toString() === userIdStr);
 
+        // Hide lastMessage preview if it predates this user's clearedAt or was deleted for this user
+        const clearedAt = getUserClearedAt(c, userIdStr);
+        let visibleLastMessage = c.lastMessage || null;
+        if (visibleLastMessage) {
+          const msgDeletedForMe =
+            Array.isArray(visibleLastMessage.deletedFor) &&
+            visibleLastMessage.deletedFor.some((id) => id.toString() === userIdStr);
+          const msgBeforeClear =
+            clearedAt && visibleLastMessage.createdAt && new Date(visibleLastMessage.createdAt) <= clearedAt;
+          if (msgDeletedForMe || msgBeforeClear) {
+            visibleLastMessage = null;
+          }
+        }
+
         return {
           ...c,
+          lastMessage: visibleLastMessage,
           unreadCount: unreadMap.get(c._id.toString()) || 0,
           hasPendingOffer: pendingOfferSet.has(c._id.toString()),
           listingRemoved: !c.listing || Boolean(c.listingRemovedAt),
@@ -345,6 +449,14 @@ export const createOrGetConversation = async (req, res, next) => {
     let conversationId = existing?._id || null;
 
     if (!conversationId) {
+      if (listing.status === 'inactive') {
+        return res.status(404).json({
+          success: false,
+          code: 'listing_unavailable',
+          message: 'This listing is no longer available.',
+        });
+      }
+
       // 2. Skip the request step if the seller has already accepted chats with this buyer.
       const alreadyAccepted = await Conversation.exists({
         participants: { $all: [buyerId, sellerId] },
@@ -376,12 +488,14 @@ export const createOrGetConversation = async (req, res, next) => {
         const winner = await Conversation.findOne({ threadKey }).select('_id').lean();
         conversationId = winner?._id || null;
       }
+      invalidatePartnerCache(buyerId, sellerId);
     } else if (
       Array.isArray(existing.deletedBy) &&
       existing.deletedBy.some((id) => id.toString() === buyerId.toString())
     ) {
       // Restore conversation in this user's inbox if they reopen it from the listing page
       await Conversation.updateOne({ _id: conversationId }, { $pull: { deletedBy: buyerId } });
+      invalidatePartnerCache(buyerId, sellerId);
     }
 
     if (!conversationId) {
@@ -390,7 +504,7 @@ export const createOrGetConversation = async (req, res, next) => {
 
     const conversation = await Conversation.findById(conversationId)
       .populate('participants', 'name avatar location isVerified')
-      .populate('listing', 'title price priceType mode images status location preferredMeetup seller acceptsOffers minimumOfferPrice')
+      .populate('listing', LISTING_CHAT_FIELDS)
       .populate('lastMessage')
       .populate('initiator', 'name avatar')
       .populate('receiver', 'name avatar');
@@ -408,24 +522,40 @@ export const createOrGetConversation = async (req, res, next) => {
 // @route   GET /api/chat/conversations/:id/messages
 const MESSAGE_PAGE_DEFAULT = 50;
 const MESSAGE_PAGE_MAX = 200;
-const parseCursorDate = (val) => {
+const parseCursor = (val, explicitId = null) => {
   if (typeof val !== 'string' || !val) return null;
-  const d = new Date(val);
-  return Number.isNaN(d.getTime()) ? null : d;
+  // Support both ISO strings (`2026-...Z`) and composite cursors (`2026-...Z_<objectId>`)
+  let datePart = val;
+  let idPart = typeof explicitId === 'string' ? explicitId.trim() : null;
+  const sepIdx = val.indexOf('_');
+  if (sepIdx > 0) {
+    datePart = val.slice(0, sepIdx);
+    if (!idPart) idPart = val.slice(sepIdx + 1);
+  }
+  const d = new Date(datePart);
+  if (Number.isNaN(d.getTime())) return null;
+  const oid = idPart && /^[a-f0-9]{24}$/i.test(idPart) ? new mongoose.Types.ObjectId(idPart) : null;
+  return { date: d, id: oid };
 };
 export const parseMessagePageQuery = (query = {}) => {
   const rawLimit = Number.parseInt(query.limit, 10);
   const limit = Number.isFinite(rawLimit) && rawLimit > 0 ? Math.min(rawLimit, MESSAGE_PAGE_MAX) : MESSAGE_PAGE_DEFAULT;
-  const before = parseCursorDate(query.before);
-  const after = before ? null : parseCursorDate(query.after);
-  return { limit, before, after };
+  const beforeCursor = parseCursor(query.before, query.beforeId);
+  const afterCursor = beforeCursor ? null : parseCursor(query.after, query.afterId);
+  return {
+    limit,
+    before: beforeCursor?.date || null,
+    beforeId: beforeCursor?.id || null,
+    after: afterCursor?.date || null,
+    afterId: afterCursor?.id || null,
+  };
 };
 
 export const getMessages = async (req, res, next) => {
   try {
     const conversation = await Conversation.findById(req.params.id)
       .populate('participants', 'name avatar location isVerified lastSeenAt')
-      .populate('listing', 'title price priceType mode images status location preferredMeetup seller acceptsOffers minimumOfferPrice')
+      .populate('listing', LISTING_CHAT_FIELDS)
       .populate('lastMessage')
       .populate('initiator', 'name avatar')
       .populate('receiver', 'name avatar');
@@ -451,37 +581,54 @@ export const getMessages = async (req, res, next) => {
     }
 
     const userIdStr = req.user._id.toString();
-    const userClearedAt = conversation.clearedAt?.get
-      ? conversation.clearedAt.get(userIdStr)
-      : conversation.clearedAt?.[userIdStr];
+    const userClearedAt = getUserClearedAt(conversation, userIdStr);
 
-    const messageFilter = {
-      conversation: req.params.id,
-      deletedFor: { $ne: req.user._id },
-    };
+    const andClauses = [
+      {
+        conversation: req.params.id,
+        deletedFor: { $ne: req.user._id },
+      },
+    ];
     if (userClearedAt) {
-      messageFilter.createdAt = { $gt: new Date(userClearedAt) };
+      andClauses.push({ createdAt: { $gt: userClearedAt } });
     }
 
-    // Cursor pagination: default returns the newest page in chronological order.
-    //   ?before=<iso>  older page (scroll-up history)
-    //   ?after=<iso>   incremental catch-up of newer messages
-    const { limit, before, after } = parseMessagePageQuery(req.query);
-    const createdAtFilter = { ...(messageFilter.createdAt || {}) };
-    if (before) createdAtFilter.$lt = before;
-    if (after) createdAtFilter.$gt = userClearedAt && new Date(userClearedAt) > after ? new Date(userClearedAt) : after;
-    if (Object.keys(createdAtFilter).length) messageFilter.createdAt = createdAtFilter;
+    // Cursor pagination with _id tie-breaker so same-millisecond messages are never skipped:
+    //   ?before=<iso>[&beforeId=<id>]  older page (scroll-up history)
+    //   ?after=<iso>[&afterId=<id>]    incremental catch-up of newer messages
+    const { limit, before, beforeId, after, afterId } = parseMessagePageQuery(req.query);
+    if (before) {
+      if (beforeId) {
+        andClauses.push({
+          $or: [{ createdAt: { $lt: before } }, { createdAt: before, _id: { $lt: beforeId } }],
+        });
+      } else {
+        andClauses.push({ createdAt: { $lt: before } });
+      }
+    } else if (after) {
+      if (afterId) {
+        andClauses.push({
+          $or: [{ createdAt: { $gt: after } }, { createdAt: after, _id: { $gt: afterId } }],
+        });
+      } else {
+        andClauses.push({ createdAt: { $gt: after } });
+      }
+    }
+
+    const messageFilter = andClauses.length === 1 ? andClauses[0] : { $and: andClauses };
 
     const pageDocs = await Message.find(messageFilter)
       .populate('sender', 'name avatar')
-      .sort({ createdAt: after ? 1 : -1 })
+      .sort({ createdAt: after ? 1 : -1, _id: after ? 1 : -1 })
       .limit(limit + 1)
       .lean();
     const hasMore = pageDocs.length > limit;
     const pageSlice = hasMore ? pageDocs.slice(0, limit) : pageDocs;
     const messages = after ? pageSlice : pageSlice.reverse();
     const oldestCursor = messages.length ? new Date(messages[0].createdAt).toISOString() : null;
+    const oldestId = messages.length ? String(messages[0]._id) : null;
     const newestCursor = messages.length ? new Date(messages[messages.length - 1].createdAt).toISOString() : null;
+    const newestId = messages.length ? String(messages[messages.length - 1]._id) : null;
 
     // Count unread messages BEFORE marking read so frontend can render an "X Unread Messages" divider cleanly
     const unreadMessageIds = messages
@@ -515,7 +662,7 @@ export const getMessages = async (req, res, next) => {
       );
     }
 
-    // Emit live read receipt to sender so their ticks turn colored immediately
+    // Emit live read receipt to sender so their ticks turn colored immediately (chained rooms prevent duplicate emits)
     if ((readUpdate?.modifiedCount || 0) > 0) {
       const io = req.app.get('io');
       if (io) {
@@ -524,8 +671,7 @@ export const getMessages = async (req, res, next) => {
           readerId: userIdStr,
           readAt: new Date().toISOString(),
         };
-        io.to(`conv_${req.params.id}`).emit('messages_read', readPayload);
-        io.to(`user_${otherParticipantId}`).emit('messages_read', readPayload);
+        io.to(`conv_${req.params.id}`).to(`user_${otherParticipantId}`).emit('messages_read', readPayload);
       }
     }
 
@@ -552,7 +698,9 @@ export const getMessages = async (req, res, next) => {
       partnerPresence,
       hasMore,
       oldestCursor,
+      oldestId,
       newestCursor,
+      newestId,
       pageSize: limit,
     });
   } catch (error) {
@@ -606,7 +754,7 @@ export const sendMessage = async (req, res, next) => {
     };
     if (await respondWithExisting()) return;
 
-    // Enforce real offer rules (acceptsOffers & minimumOfferPrice)
+    // Enforce real offer rules (active listing, acceptsOffers & minimumOfferPrice)
     let cleanOffer = undefined;
     let cleanVoice = undefined;
     if (messageType === 'offer') {
@@ -615,27 +763,32 @@ export const sendMessage = async (req, res, next) => {
         return res.status(400).json({ success: false, message: 'Offer amount must be a valid positive number' });
       }
       const listing = conversation.listing;
-      if (listing) {
-        if (listing.seller?.toString() === req.user._id.toString()) {
-          return res.status(400).json({
-            success: false,
-            message: 'Sellers cannot submit buyer offers on their own listing. Use Counter on an incoming offer.',
-          });
-        }
-        if (listing.acceptsOffers === false) {
-          return res.status(400).json({
-            success: false,
-            message: 'This listing has a fixed price and does not accept price offers.',
-          });
-        }
-        if (listing.minimumOfferPrice > 0 && amount < listing.minimumOfferPrice) {
-          return res.status(400).json({
-            success: false,
-            message: `Auto-declined: your offer is below the seller's minimum acceptable price of ₦${Number(
-              listing.minimumOfferPrice
-            ).toLocaleString()}.`,
-          });
-        }
+      if (!listing || listing.status !== 'active') {
+        return res.status(400).json({
+          success: false,
+          code: 'listing_unavailable',
+          message: 'Price offers can only be sent on active listings.',
+        });
+      }
+      if (listing.seller?.toString() === req.user._id.toString()) {
+        return res.status(400).json({
+          success: false,
+          message: 'Sellers cannot submit buyer offers on their own listing. Use Counter on an incoming offer.',
+        });
+      }
+      if (listing.acceptsOffers === false) {
+        return res.status(400).json({
+          success: false,
+          message: 'This listing has a fixed price and does not accept price offers.',
+        });
+      }
+      if (listing.minimumOfferPrice > 0 && amount < listing.minimumOfferPrice) {
+        return res.status(400).json({
+          success: false,
+          message: `Auto-declined: your offer is below the seller's minimum acceptable price of ₦${Number(
+            listing.minimumOfferPrice
+          ).toLocaleString()}.`,
+        });
       }
       cleanOffer = {
         amount,
@@ -656,8 +809,8 @@ export const sendMessage = async (req, res, next) => {
         content = `Suggested Public Meetup: ${meetup.spotName}${meetup.address ? ` (${meetup.address})` : ''}`;
       }
     } else if (messageType === 'voice') {
-      if (!voice?.url || !isSafeImageUrl(voice.url)) {
-        return res.status(400).json({ success: false, message: 'Valid voice note URL is required.' });
+      if (!voice?.url || !isTrustedVoiceUrl(voice.url)) {
+        return res.status(400).json({ success: false, message: 'Valid oBuy voice note URL is required.' });
       }
       const rawDur = Number(voice.duration);
       const duration = Number.isFinite(rawDur) ? Math.max(1, Math.min(300, Math.round(rawDur))) : 1;
@@ -707,32 +860,74 @@ export const sendMessage = async (req, res, next) => {
       });
     }
 
-    // Message request acceptance & 5-message anti-spam limit
+    // Message request acceptance & atomic 5-message anti-spam limit
     const currentUserIdStr = req.user._id.toString();
     const isInitiator = conversation.initiator
       ? conversation.initiator.toString() === currentUserIdStr
       : false;
 
-    if (conversation.status === 'pending') {
-      if (isInitiator) {
-        if ((conversation.senderMessageCount || 0) >= 5) {
-          return res.status(403).json({
-            success: false,
-            message:
-              'Message limit reached (5/5). Waiting for the recipient to accept your message request.',
-            limitReached: true,
-          });
-        }
-        conversation.senderMessageCount = (conversation.senderMessageCount || 0) + 1;
-      } else {
-        conversation.status = 'accepted';
-      }
-    } else if (conversation.status === 'declined') {
+    let effectiveStatus = conversation.status;
+    let effectiveSenderCount = conversation.senderMessageCount || 0;
+    let didAutoAccept = false;
+    let claimedPendingSlot = false;
+
+    if (effectiveStatus === 'declined') {
       return res.status(403).json({
         success: false,
         message: 'This message request has been declined.',
         declined: true,
       });
+    }
+
+    if (effectiveStatus === 'pending') {
+      if (isInitiator) {
+        const claimedConv = await Conversation.findOneAndUpdate(
+          {
+            _id: conversation._id,
+            status: 'pending',
+            $or: [{ senderMessageCount: { $lt: 5 } }, { senderMessageCount: { $exists: false } }],
+          },
+          { $inc: { senderMessageCount: 1 } },
+          { new: true }
+        )
+          .select('status senderMessageCount')
+          .lean();
+
+        if (claimedConv) {
+          claimedPendingSlot = true;
+          effectiveStatus = claimedConv.status;
+          effectiveSenderCount = claimedConv.senderMessageCount || 1;
+        } else {
+          const latest = await Conversation.findById(conversation._id)
+            .select('status senderMessageCount')
+            .lean();
+          if (latest?.status === 'declined') {
+            return res.status(403).json({
+              success: false,
+              message: 'This message request has been declined.',
+              declined: true,
+            });
+          }
+          if (latest?.status === 'accepted') {
+            effectiveStatus = 'accepted';
+            effectiveSenderCount = latest.senderMessageCount || 0;
+          } else {
+            return res.status(403).json({
+              success: false,
+              message:
+                'Message limit reached (5/5). Waiting for the recipient to accept your message request.',
+              limitReached: true,
+            });
+          }
+        }
+      } else {
+        const acceptedRes = await Conversation.updateOne(
+          { _id: conversation._id, status: 'pending' },
+          { $set: { status: 'accepted' } }
+        );
+        didAutoAccept = acceptedRes.modifiedCount === 1;
+        effectiveStatus = 'accepted';
+      }
     }
 
     // Optional Reply-To quote snapshot (must belong to same conversation)
@@ -793,23 +988,29 @@ export const sendMessage = async (req, res, next) => {
         ...(cleanTempId ? { clientTempId: cleanTempId } : {}),
       });
     } catch (createErr) {
+      if (claimedPendingSlot) {
+        await Conversation.updateOne(
+          { _id: conversation._id, senderMessageCount: { $gt: 0 } },
+          { $inc: { senderMessageCount: -1 } }
+        ).catch(() => {});
+      }
       // Two identical retries raced past the pre-check: the unique index kept only one
       if (createErr?.code === 11000 && (await respondWithExisting())) return;
       throw createErr;
     }
 
-    conversation.lastMessage = message._id;
-    conversation.lastMessageAt = new Date();
-    // Re-surface the conversation in both participants' inboxes whenever a fresh message arrives
-    if (Array.isArray(conversation.deletedBy) && conversation.deletedBy.length > 0) {
-      conversation.deletedBy = [];
-    }
-    if (Array.isArray(conversation.markedUnreadBy) && conversation.markedUnreadBy.length > 0) {
-      conversation.markedUnreadBy = conversation.markedUnreadBy.filter(
-        (id) => id.toString() !== currentUserIdStr
-      );
-    }
-    await conversation.save();
+    // Atomic update so concurrent senderMessageCount / clearedAt writes are never overwritten
+    await Conversation.updateOne(
+      { _id: conversation._id },
+      {
+        $set: {
+          lastMessage: message._id,
+          lastMessageAt: new Date(),
+          deletedBy: [],
+        },
+        $pull: { markedUnreadBy: req.user._id },
+      }
+    );
 
     // A seller replying about their own goods listing counts as listing activity (G10)
     const listingSellerId = conversation.listing?.seller?._id || conversation.listing?.seller;
@@ -826,7 +1027,7 @@ export const sendMessage = async (req, res, next) => {
     const io = req.app.get('io');
     if (io) {
       io.to(`conv_${conversationId}`).emit('receive_message', populatedMessage);
-      if (conversation.status === 'accepted') {
+      if (didAutoAccept) {
         io.to(`conv_${conversationId}`).emit('conversation_accepted', { conversationId });
       }
       emitUserNotification(io, otherParticipantId, {
@@ -838,7 +1039,7 @@ export const sendMessage = async (req, res, next) => {
         listingTitle: conversation.listing?.title || 'oBuy Listing',
         preview: populatedMessage.content,
         messageType,
-        isRequest: conversation.status === 'pending' && isInitiator,
+        isRequest: effectiveStatus === 'pending' && isInitiator,
         createdAt: populatedMessage.createdAt,
       });
     }
@@ -847,8 +1048,8 @@ export const sendMessage = async (req, res, next) => {
       success: true,
       message: populatedMessage,
       safetyWarning: safetyFlag,
-      conversationStatus: conversation.status,
-      senderMessageCount: conversation.senderMessageCount,
+      conversationStatus: effectiveStatus,
+      senderMessageCount: effectiveSenderCount,
     });
   } catch (error) {
     next(error);
@@ -859,7 +1060,7 @@ export const sendMessage = async (req, res, next) => {
 // @route   PATCH /api/chat/conversations/:id/accept
 export const acceptConversation = async (req, res, next) => {
   try {
-    const conversation = await Conversation.findById(req.params.id);
+    const conversation = await Conversation.findById(req.params.id).select('participants initiator status').lean();
 
     if (!conversation) {
       return res.status(404).json({ success: false, message: 'Conversation not found' });
@@ -880,20 +1081,39 @@ export const acceptConversation = async (req, res, next) => {
       });
     }
 
-    conversation.status = 'accepted';
-    await conversation.save();
+    if (conversation.status !== 'pending') {
+      return res.status(409).json({
+        success: false,
+        message:
+          conversation.status === 'accepted'
+            ? 'This message request has already been accepted.'
+            : 'This message request has already been declined.',
+      });
+    }
+
+    const updated = await Conversation.findOneAndUpdate(
+      { _id: req.params.id, status: 'pending' },
+      { $set: { status: 'accepted' } },
+      { new: true }
+    );
+    if (!updated) {
+      return res.status(409).json({
+        success: false,
+        message: 'This message request has already been answered.',
+      });
+    }
 
     const io = req.app.get('io');
     if (io) {
-      io.to(`conv_${conversation._id}`).emit('conversation_accepted', {
-        conversationId: conversation._id,
+      io.to(`conv_${updated._id}`).emit('conversation_accepted', {
+        conversationId: updated._id,
       });
     }
 
     res.json({
       success: true,
       message: 'Message request accepted',
-      conversation,
+      conversation: updated,
     });
   } catch (error) {
     next(error);
@@ -904,7 +1124,7 @@ export const acceptConversation = async (req, res, next) => {
 // @route   PATCH /api/chat/conversations/:id/decline
 export const declineConversation = async (req, res, next) => {
   try {
-    const conversation = await Conversation.findById(req.params.id);
+    const conversation = await Conversation.findById(req.params.id).select('participants initiator status').lean();
 
     if (!conversation) {
       return res.status(404).json({ success: false, message: 'Conversation not found' });
@@ -924,20 +1144,41 @@ export const declineConversation = async (req, res, next) => {
       });
     }
 
-    conversation.status = 'declined';
-    await conversation.save();
+    if (conversation.status !== 'pending') {
+      return res.status(409).json({
+        success: false,
+        message:
+          conversation.status === 'declined'
+            ? 'This message request has already been declined.'
+            : 'Accepted conversations cannot be declined.',
+      });
+    }
+
+    const updated = await Conversation.findOneAndUpdate(
+      { _id: req.params.id, status: 'pending' },
+      { $set: { status: 'declined' } },
+      { new: true }
+    );
+    if (!updated) {
+      return res.status(409).json({
+        success: false,
+        message: 'This message request has already been answered.',
+      });
+    }
+
+    invalidatePartnerCache(...(updated.participants || []));
 
     const io = req.app.get('io');
     if (io) {
-      io.to(`conv_${conversation._id}`).emit('conversation_declined', {
-        conversationId: conversation._id,
+      io.to(`conv_${updated._id}`).emit('conversation_declined', {
+        conversationId: updated._id,
       });
     }
 
     res.json({
       success: true,
       message: 'Message request declined',
-      conversation,
+      conversation: updated,
     });
   } catch (error) {
     next(error);
@@ -948,7 +1189,7 @@ export const declineConversation = async (req, res, next) => {
 // @route   DELETE /api/chat/conversations/:id
 export const deleteConversation = async (req, res, next) => {
   try {
-    const conversation = await Conversation.findById(req.params.id);
+    const conversation = await Conversation.findById(req.params.id).select('participants').lean();
 
     if (!conversation) {
       return res.status(404).json({ success: false, message: 'Conversation not found' });
@@ -972,17 +1213,30 @@ export const deleteConversation = async (req, res, next) => {
       { $addToSet: { readBy: userId } }
     );
 
-    // Record per-user soft deletion + clearedAt timestamp
-    const existingDeleted = new Set((conversation.deletedBy || []).map((id) => id.toString()));
-    existingDeleted.add(userIdStr);
-    conversation.deletedBy = Array.from(existingDeleted);
-    if (!conversation.clearedAt) {
-      conversation.clearedAt = new Map();
-    }
-    conversation.clearedAt.set(userIdStr, new Date());
+    // Atomic per-user soft deletion + clearedAt timestamp so concurrent deletes by both users never clobber each other
+    const updated = await Conversation.findOneAndUpdate(
+      { _id: conversation._id },
+      {
+        $addToSet: { deletedBy: userId },
+        $set: { [`clearedAt.${userIdStr}`]: new Date() },
+        $pull: { markedUnreadBy: userId, pinnedBy: userId },
+      },
+      { new: true }
+    )
+      .select('participants deletedBy')
+      .lean();
 
-    // If all participants have deleted the chat, physically purge messages, voice media, and conversation
-    const allDeleted = conversation.participants.every((p) => existingDeleted.has(p.toString()));
+    if (!updated) {
+      return res.json({
+        success: true,
+        message: 'Conversation deleted from your inbox.',
+        conversationId: req.params.id,
+        purged: true,
+      });
+    }
+
+    const deletedSet = new Set((updated.deletedBy || []).map((id) => id.toString()));
+    const allDeleted = (updated.participants || []).every((p) => deletedSet.has(p.toString()));
     if (allDeleted) {
       const voiceMsgs = await Message.find({
         conversation: conversation._id,
@@ -1001,9 +1255,9 @@ export const deleteConversation = async (req, res, next) => {
             .map((m) => deleteMediaAssets([m.voice.url], { ownerId: m.sender }))
         ),
       ]);
-    } else {
-      await conversation.save();
     }
+
+    invalidatePartnerCache(...(updated.participants || []));
 
     res.json({
       success: true,
@@ -1034,6 +1288,7 @@ export const blockUser = async (req, res, next) => {
     await User.findByIdAndUpdate(req.user._id, {
       $addToSet: { blockedUsers: targetUserId },
     });
+    invalidatePartnerCache(req.user._id, targetUserId);
 
     res.json({
       success: true,
@@ -1053,6 +1308,7 @@ export const unblockUser = async (req, res, next) => {
     await User.findByIdAndUpdate(req.user._id, {
       $pull: { blockedUsers: targetUserId },
     });
+    invalidatePartnerCache(req.user._id, targetUserId);
 
     res.json({
       success: true,
@@ -1089,16 +1345,22 @@ export const respondToOffer = async (req, res, next) => {
     }
 
     const message = await Message.findById(messageId);
-    if (!message || message.messageType !== 'offer') {
+    if (!message || message.messageType !== 'offer' || message.deletedForEveryone) {
       return res.status(404).json({ success: false, message: 'Offer message not found' });
     }
 
-    const conversation = await Conversation.findById(message.conversation).populate('listing', 'title');
+    const conversation = await Conversation.findById(message.conversation).populate(
+      'listing',
+      'title seller status acceptsOffers minimumOfferPrice'
+    );
     const userIdStr = req.user._id.toString();
     const isParticipant = conversation?.participants.some((p) => p.toString() === userIdStr);
     if (!isParticipant) {
       return res.status(403).json({ success: false, message: 'Unauthorized' });
     }
+
+    const guard = await assertNotBlockedOrDeclined(conversation, req.user._id, res);
+    if (!guard) return;
 
     // Security check: offer sender cannot accept/decline/counter their own offer!
     if (message.sender.toString() === userIdStr) {
@@ -1108,11 +1370,29 @@ export const respondToOffer = async (req, res, next) => {
       });
     }
 
+    const listing = conversation.listing;
+    if ((action === 'accept' || action === 'counter') && (!listing || listing.status !== 'active')) {
+      return res.status(400).json({
+        success: false,
+        code: 'listing_unavailable',
+        message: 'This listing is no longer active.',
+      });
+    }
+
     let parsedCounter = 0;
     if (action === 'counter') {
       parsedCounter = Number(counterAmount);
       if (!Number.isFinite(parsedCounter) || parsedCounter <= 0) {
         return res.status(400).json({ success: false, message: 'Valid counter-offer amount is required' });
+      }
+      const isBuyerCountering = String(listing?.seller?._id || listing?.seller || '') !== userIdStr;
+      if (isBuyerCountering && listing?.minimumOfferPrice > 0 && parsedCounter < listing.minimumOfferPrice) {
+        return res.status(400).json({
+          success: false,
+          message: `Auto-declined: your counter-offer is below the seller's minimum acceptable price of ₦${Number(
+            listing.minimumOfferPrice
+          ).toLocaleString()}.`,
+        });
       }
     }
 
@@ -1129,6 +1409,7 @@ export const respondToOffer = async (req, res, next) => {
         _id: message._id,
         conversation: conversation._id,
         messageType: 'offer',
+        deletedForEveryone: { $ne: true },
         sender: { $ne: req.user._id },
         $or: [{ 'offer.status': 'pending' }, { 'offer.status': { $exists: false } }, { 'offer.status': null }],
       },
@@ -1136,15 +1417,17 @@ export const respondToOffer = async (req, res, next) => {
       { new: true }
     );
     if (!claimed) {
-      const current = await Message.findById(message._id).select('offer.status').lean();
+      const current = await Message.findById(message._id).select('offer.status deletedForEveryone').lean();
       return res.status(409).json({
         success: false,
-        message: `This offer has already been ${current?.offer?.status || 'answered'}.`,
+        message: current?.deletedForEveryone
+          ? 'This offer was deleted.'
+          : `This offer has already been ${current?.offer?.status || 'answered'}.`,
         status: current?.offer?.status || null,
       });
     }
 
-    const otherParticipantId = conversation.participants.find((p) => p.toString() !== userIdStr);
+    const otherParticipantId = guard.otherParticipantId;
     const actingUser = await User.findById(req.user._id).select('name avatar').lean();
     const previousAmount = Number(claimed.offer?.amount) || 0;
 
@@ -1152,6 +1435,7 @@ export const respondToOffer = async (req, res, next) => {
 
     let populatedCounterMsg = null;
     let populatedSystemMsg = null;
+    let nextLastMessageId = null;
 
     if (action === 'counter') {
       // Send a BRAND NEW pending offer message FROM the counter-bidder at the bottom of the chat
@@ -1173,7 +1457,7 @@ export const respondToOffer = async (req, res, next) => {
         readBy: [req.user._id],
       });
       populatedCounterMsg = await Message.findById(counterMsg._id).populate('sender', 'name avatar');
-      conversation.lastMessage = counterMsg._id;
+      nextLastMessageId = counterMsg._id;
     } else {
       const actionText =
         action === 'accept'
@@ -1188,14 +1472,26 @@ export const respondToOffer = async (req, res, next) => {
         readBy: [req.user._id],
       });
       populatedSystemMsg = await Message.findById(systemMsg._id).populate('sender', 'name avatar');
-      conversation.lastMessage = systemMsg._id;
+      nextLastMessageId = systemMsg._id;
     }
 
-    conversation.lastMessageAt = new Date();
+    const convSet = {
+      lastMessage: nextLastMessageId,
+      lastMessageAt: new Date(),
+      deletedBy: [],
+    };
     if (conversation.status === 'pending') {
-      conversation.status = 'accepted';
+      convSet.status = 'accepted';
     }
-    await conversation.save();
+    await Conversation.updateOne(
+      { _id: conversation._id },
+      { $set: convSet, $pull: { markedUnreadBy: req.user._id } }
+    );
+
+    const listingSellerId = listing?.seller?._id || listing?.seller;
+    if (listingSellerId && String(listingSellerId) === userIdStr) {
+      touchListingActivity(listing._id, req.user._id);
+    }
 
     const io = req.app.get('io');
     const latestMsg = populatedCounterMsg || populatedSystemMsg;
@@ -1298,8 +1594,10 @@ export const markConversationRead = async (req, res, next) => {
           readerId: userIdStr,
           readAt: new Date().toISOString(),
         };
-        io.to(`conv_${req.params.id}`).emit('messages_read', payload);
-        if (otherId) io.to(`user_${otherId}`).emit('messages_read', payload);
+        const emitter = otherId
+          ? io.to(`conv_${req.params.id}`).to(`user_${otherId}`)
+          : io.to(`conv_${req.params.id}`);
+        emitter.emit('messages_read', payload);
       }
     }
 
@@ -1412,6 +1710,13 @@ export const editMessage = async (req, res, next) => {
     if (message.messageType !== 'text') {
       return res.status(400).json({ success: false, message: 'Only text messages can be edited' });
     }
+
+    const conversation = await Conversation.findById(message.conversation)
+      .select('participants status initiator receiver')
+      .lean();
+    const guard = await assertNotBlockedOrDeclined(conversation, req.user._id, res);
+    if (!guard) return;
+
     if (Date.now() - new Date(message.createdAt).getTime() > EDIT_WINDOW_MS) {
       return res.status(400).json({
         success: false,
@@ -1489,6 +1794,16 @@ export const deleteMessage = async (req, res, next) => {
     if (message.messageType === 'voice') {
       message.voice = { url: '', duration: 0, mimeType: 'audio/webm', waveform: [], playedBy: [] };
     }
+    if (message.messageType === 'offer' && message.offer && (!message.offer.status || message.offer.status === 'pending')) {
+      message.offer.status = 'declined';
+    }
+    if (
+      message.messageType === 'meetup_proposal' &&
+      message.meetup &&
+      (!message.meetup.status || message.meetup.status === 'proposed')
+    ) {
+      message.meetup.status = 'declined';
+    }
     await message.save();
 
     if (voiceUrlToClean) {
@@ -1502,10 +1817,11 @@ export const deleteMessage = async (req, res, next) => {
         conversationId: conversation._id.toString(),
         message: populated,
       };
-      io.to(`conv_${conversation._id}`).emit('message_deleted', payload);
+      let emitter = io.to(`conv_${conversation._id}`);
       conversation.participants.forEach((p) => {
-        io.to(`user_${p.toString()}`).emit('message_deleted', payload);
+        emitter = emitter.to(`user_${p.toString()}`);
       });
+      emitter.emit('message_deleted', payload);
     }
 
     res.json({
@@ -1527,33 +1843,45 @@ export const toggleReaction = async (req, res, next) => {
       return res.status(400).json({ success: false, message: 'Unsupported reaction emoji' });
     }
 
-    const message = await Message.findById(req.params.id);
+    const message = await Message.findById(req.params.id)
+      .select('conversation deletedForEveryone reactions')
+      .lean();
     if (!message || message.deletedForEveryone) {
       return res.status(404).json({ success: false, message: 'Message not found' });
     }
 
-    const conversation = await Conversation.findById(message.conversation).select('participants').lean();
+    const conversation = await Conversation.findById(message.conversation)
+      .select('participants status initiator receiver')
+      .lean();
     const userIdStr = req.user._id.toString();
     const isParticipant = conversation?.participants?.some((p) => p.toString() === userIdStr);
     if (!isParticipant) {
       return res.status(403).json({ success: false, message: 'Unauthorized' });
     }
 
-    const existingIdx = (message.reactions || []).findIndex(
+    const guard = await assertNotBlockedOrDeclined(conversation, req.user._id, res);
+    if (!guard) return;
+
+    const existing = (message.reactions || []).find(
       (r) => (r.user?._id || r.user)?.toString() === userIdStr
     );
 
-    if (existingIdx >= 0) {
-      if (message.reactions[existingIdx].emoji === emoji) {
-        message.reactions.splice(existingIdx, 1);
-      } else {
-        message.reactions[existingIdx].emoji = emoji;
-      }
+    // Atomic per-user reaction updates so concurrent reactions from both participants never overwrite each other
+    if (existing && existing.emoji === emoji) {
+      await Message.updateOne(
+        { _id: message._id },
+        { $pull: { reactions: { user: req.user._id } } }
+      );
     } else {
-      message.reactions.push({ user: req.user._id, emoji });
+      await Message.updateOne(
+        { _id: message._id },
+        { $pull: { reactions: { user: req.user._id } } }
+      );
+      await Message.updateOne(
+        { _id: message._id },
+        { $push: { reactions: { user: req.user._id, emoji } } }
+      );
     }
-
-    await message.save();
 
     const populated = await Message.findById(message._id).populate('sender', 'name avatar');
     const io = req.app.get('io');
@@ -1637,6 +1965,8 @@ export const respondToMeetup = async (req, res, next) => {
     const { message, conversation, isParticipant, userIdStr } = await loadMeetupContext(req);
     if (!message) return sendMeetupError(res, 'not_found');
     if (!isParticipant) return res.status(403).json({ success: false, message: 'Unauthorized' });
+    const guard = await assertNotBlockedOrDeclined(conversation, req.user._id, res);
+    if (!guard) return;
     const check = canRespondToMeetup(message, req.user._id);
     if (!check.ok) return sendMeetupError(res, check.code);
 
@@ -1646,6 +1976,7 @@ export const respondToMeetup = async (req, res, next) => {
       {
         _id: message._id,
         sender: { $ne: req.user._id },
+        deletedForEveryone: { $ne: true },
         $or: [{ 'meetup.status': 'proposed' }, { 'meetup.status': { $exists: false } }, { 'meetup.status': null }],
       },
       { $set: { 'meetup.status': nextStatus, 'meetup.respondedAt': new Date() } },
@@ -1662,15 +1993,26 @@ export const respondToMeetup = async (req, res, next) => {
       messageType: 'system',
       readBy: [req.user._id],
     });
-    conversation.lastMessage = systemMsg._id;
-    conversation.lastMessageAt = new Date();
-    if (conversation.status === 'pending') conversation.status = 'accepted';
-    await conversation.save();
+    const convSet = {
+      lastMessage: systemMsg._id,
+      lastMessageAt: new Date(),
+      deletedBy: [],
+    };
+    if (conversation.status === 'pending') convSet.status = 'accepted';
+    await Conversation.updateOne(
+      { _id: conversation._id },
+      { $set: convSet, $pull: { markedUnreadBy: req.user._id } }
+    );
+
+    const listingSellerId = conversation.listing?.seller?._id || conversation.listing?.seller;
+    if (listingSellerId && String(listingSellerId) === userIdStr) {
+      touchListingActivity(conversation.listing._id, req.user._id);
+    }
 
     const populatedMessage = await Message.findById(message._id).populate('sender', 'name avatar');
     const populatedSystem = await Message.findById(systemMsg._id).populate('sender', 'name avatar');
     const io = req.app.get('io');
-    const otherParticipantId = conversation.participants.find((p) => p.toString() !== userIdStr);
+    const otherParticipantId = guard.otherParticipantId;
     if (io) {
       io.to(`conv_${conversation._id}`).emit('message_updated', populatedMessage);
       io.to(`conv_${conversation._id}`).emit('receive_message', populatedSystem);
@@ -1701,6 +2043,8 @@ export const checkInMeetup = async (req, res, next) => {
     const { message, conversation, isParticipant, userIdStr } = await loadMeetupContext(req);
     if (!message) return sendMeetupError(res, 'not_found');
     if (!isParticipant) return res.status(403).json({ success: false, message: 'Unauthorized' });
+    const guard = await assertNotBlockedOrDeclined(conversation, req.user._id, res);
+    if (!guard) return;
     const check = canCheckIn(message, req.user._id);
     if (!check.ok) return sendMeetupError(res, check.code);
 
@@ -1708,7 +2052,12 @@ export const checkInMeetup = async (req, res, next) => {
     const firstName = String(actingUser?.name || 'oBuy member').split(' ')[0];
     const arrivedAt = new Date();
     const claimed = await Message.findOneAndUpdate(
-      { _id: message._id, 'meetup.status': 'accepted', 'meetup.arrivals.user': { $ne: req.user._id } },
+      {
+        _id: message._id,
+        deletedForEveryone: { $ne: true },
+        'meetup.status': 'accepted',
+        'meetup.arrivals.user': { $ne: req.user._id },
+      },
       { $push: { 'meetup.arrivals': { user: req.user._id, name: firstName, arrivedAt } } },
       { new: true }
     );
@@ -1721,14 +2070,23 @@ export const checkInMeetup = async (req, res, next) => {
       messageType: 'system',
       readBy: [req.user._id],
     });
-    conversation.lastMessage = systemMsg._id;
-    conversation.lastMessageAt = arrivedAt;
-    await conversation.save();
+    await Conversation.updateOne(
+      { _id: conversation._id },
+      {
+        $set: { lastMessage: systemMsg._id, lastMessageAt: arrivedAt, deletedBy: [] },
+        $pull: { markedUnreadBy: req.user._id },
+      }
+    );
+
+    const listingSellerId = conversation.listing?.seller?._id || conversation.listing?.seller;
+    if (listingSellerId && String(listingSellerId) === userIdStr) {
+      touchListingActivity(conversation.listing._id, req.user._id);
+    }
 
     const populatedMessage = await Message.findById(message._id).populate('sender', 'name avatar');
     const populatedSystem = await Message.findById(systemMsg._id).populate('sender', 'name avatar');
     const io = req.app.get('io');
-    const otherParticipantId = conversation.participants.find((p) => p.toString() !== userIdStr);
+    const otherParticipantId = guard.otherParticipantId;
     if (io) {
       io.to(`conv_${conversation._id}`).emit('message_updated', populatedMessage);
       io.to(`conv_${conversation._id}`).emit('receive_message', populatedSystem);

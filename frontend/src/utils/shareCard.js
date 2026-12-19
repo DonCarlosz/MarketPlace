@@ -102,27 +102,57 @@ const roundRect = (ctx, x, y, w, h, r) => {
   ctx.closePath();
 };
 
+const truncateToFit = (ctx, value, maxWidth) => {
+  if (ctx.measureText(value).width <= maxWidth) return value;
+  let trimmed = value;
+  while (trimmed.length > 1 && ctx.measureText(`${trimmed}...`).width > maxWidth) {
+    trimmed = trimmed.slice(0, -1);
+  }
+  return `${trimmed.trimEnd()}...`;
+};
+
 const wrapLines = (ctx, text, maxWidth, maxLines) => {
-  const words = String(text || '').replace(/\s+/g, ' ').trim().split(' ');
+  const words = String(text || '').replace(/\s+/g, ' ').trim().split(' ').filter(Boolean);
+  if (words.length === 0) return [];
   const lines = [];
   let line = '';
+  let overflowed = false;
+
   for (let i = 0; i < words.length; i += 1) {
-    const test = line ? `${line} ${words[i]}` : words[i];
+    let word = words[i];
+    if (ctx.measureText(word).width > maxWidth) {
+      word = truncateToFit(ctx, word, maxWidth);
+      overflowed = true;
+    }
+    const test = line ? `${line} ${word}` : word;
     if (ctx.measureText(test).width <= maxWidth) {
       line = test;
       continue;
     }
-    if (line) lines.push(line);
-    line = words[i];
-    if (lines.length === maxLines) break;
+    if (line) {
+      lines.push(line);
+      if (lines.length === maxLines) {
+        overflowed = true;
+        line = '';
+        break;
+      }
+    }
+    line = word;
   }
-  if (lines.length < maxLines && line) lines.push(line);
-  if (lines.length > maxLines) lines.length = maxLines;
-  const consumed = lines.join(' ').split(' ').length;
-  if (consumed < words.length && lines.length) {
-    let last = lines[lines.length - 1];
-    while (last && ctx.measureText(`${last}...`).width > maxWidth) last = last.slice(0, -1);
-    lines[lines.length - 1] = `${last.trimEnd()}...`;
+
+  if (line) {
+    if (lines.length < maxLines) {
+      lines.push(line);
+    } else {
+      overflowed = true;
+    }
+  }
+
+  if (overflowed && lines.length) {
+    const last = lines[lines.length - 1];
+    if (!last.endsWith('...')) {
+      lines[lines.length - 1] = truncateToFit(ctx, `${last}...`, maxWidth);
+    }
   }
   return lines;
 };

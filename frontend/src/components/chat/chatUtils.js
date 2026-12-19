@@ -258,6 +258,7 @@ export const getListingPreview = (conv) => {
   const removed = !listing || !listing._id || Boolean(conv?.listingRemoved) || Boolean(conv?.listingRemovedAt);
   const status = removed ? 'removed' : listing.status || 'active';
   const sold = !removed && (status === 'sold' || status === 'completed');
+  const unavailable = !removed && status === 'inactive';
   const source = removed ? snapshot : listing;
   const image = removed ? '' : listing.images?.find?.((img) => img?.url)?.url || '';
   const hasPrice = source && source.price !== undefined && source.price !== null && source.price !== '';
@@ -269,11 +270,13 @@ export const getListingPreview = (conv) => {
     image,
     removed,
     sold,
+    unavailable,
     soldLabel: status === 'completed' ? 'Completed' : 'Sold',
-    closed: removed || sold,
+    closed: removed || sold || unavailable,
     hasPendingOffer:
       !removed &&
       !sold &&
+      !unavailable &&
       (Boolean(conv?.hasPendingOffer) ||
         (conv?.lastMessage?.messageType === 'offer' && conv?.lastMessage?.offer?.status === 'pending')),
   };

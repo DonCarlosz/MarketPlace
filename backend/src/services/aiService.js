@@ -181,10 +181,11 @@ function serializeListingForAi(l, includeDetails = false) {
 
   if (includeDetails) {
     base.description = (l.description || '').slice(0, 360);
-    base.hasFlaws = Boolean(l.hasFlaws);
+    base.hasFlaws = Boolean(l.flawDescription && l.flawDescription.trim());
     base.flawDescription = l.flawDescription || '';
     base.allowsDelivery = Boolean(l.allowsDelivery);
     base.serviceType = l.serviceType || '';
+    base.availabilityNotes = l.availabilityNotes || '';
     base.views = l.views || 0;
     if (l.itemSpecifics && typeof l.itemSpecifics === 'object') {
       base.itemSpecifics =
@@ -374,8 +375,12 @@ function buildKeywordPatterns(queryText) {
   const expanded = new Set();
   for (const w of rawWords) {
     expanded.add(w);
-    if (w.endsWith('s') && w.length > 3) expanded.add(w.slice(0, -1));
-    const synList = KEYWORD_SYNONYMS[w] || KEYWORD_SYNONYMS[w.replace(/s$/, '')];
+    const singular = w.endsWith('s') && w.length > 3 ? w.slice(0, -1) : null;
+    if (singular) expanded.add(singular);
+    const synList =
+      (Object.hasOwn(KEYWORD_SYNONYMS, w) && KEYWORD_SYNONYMS[w]) ||
+      (singular && Object.hasOwn(KEYWORD_SYNONYMS, singular) && KEYWORD_SYNONYMS[singular]) ||
+      null;
     if (synList) {
       for (const s of synList) expanded.add(s);
     }
@@ -394,11 +399,14 @@ async function queryDatabaseListings(intent) {
 
       if (includeCity && typeof intent.city === 'string' && intent.city.trim()) {
         const safeCity = escapeRegex(intent.city.trim().slice(0, 60));
+        const cityRe = new RegExp(safeCity, 'i');
         filter.$and = filter.$and || [];
         filter.$and.push({
           $or: [
-            { 'location.city': { $regex: new RegExp(safeCity, 'i') } },
-            { 'location.neighborhood': { $regex: new RegExp(safeCity, 'i') } },
+            { 'location.city': { $regex: cityRe } },
+            { 'location.neighborhood': { $regex: cityRe } },
+            { state: { $regex: cityRe } },
+            { lga: { $regex: cityRe } },
           ],
         });
       }
@@ -497,7 +505,10 @@ async function queryDatabaseListings(intent) {
     if (rawListings.length === 0 && intent.city) {
       const crossFilter = buildFilter({ includeCity: false });
       if (sellerIds) crossFilter.seller = { $in: sellerIds };
-      delete crossFilter.category;
+      // Only relax category if there are keywords; otherwise keep the requested category
+      if (intent.query) {
+        delete crossFilter.category;
+      }
       const altDocs = await Listing.find(crossFilter)
         .populate('seller', 'name location isVerified feedbackScore avatar')
         .sort(sortSpec)
@@ -525,12 +536,12 @@ async function queryDatabaseListings(intent) {
 }
 
 /**
- * Fetch exact listing if the user is currently viewing /listing/:id
+ * Fetch exact active listing if the user is currently viewing /listing/:id
  */
 async function loadCurrentViewingListing(listingId) {
   if (!listingId || !mongoose.Types.ObjectId.isValid(listingId)) return null;
   try {
-    const doc = await Listing.findById(listingId)
+    const doc = await Listing.findOne({ _id: listingId, status: 'active' })
       .populate('seller', 'name location isVerified feedbackScore avatar')
       .lean();
     if (!doc) return null;
@@ -538,6 +549,22 @@ async function loadCurrentViewingListing(listingId) {
   } catch {
     return null;
   }
+}
+
+/**
+ * Merge consecutive turns with the same role so Gemini always receives strict alternating user/model turns.
+ */
+function mergeAdjacentTurns(turns) {
+  const merged = [];
+  for (const turn of turns) {
+    const prev = merged[merged.length - 1];
+    if (prev && prev.role === turn.role) {
+      prev.parts.push(...turn.parts);
+    } else {
+      merged.push({ role: turn.role, parts: [...turn.parts] });
+    }
+  }
+  return merged;
 }
 
 /**
@@ -614,7 +641,7 @@ export async function chatWithAssistant({ messages, userContext = {} }) {
       };
 
       const { text } = await generateWithFallback({
-        contents: [...priorTurns, finalUserTurn],
+        contents: mergeAdjacentTurns([...priorTurns, finalUserTurn]),
         systemInstruction: ASSISTANT_SYSTEM_INSTRUCTION,
         temperature: 0.2,
         maxOutputTokens: 700,
@@ -623,7 +650,7 @@ export async function chatWithAssistant({ messages, userContext = {} }) {
 
       // Strip internal detail-only fields before sending listing cards to frontend
       const cardListings = matchedListings.map(
-        ({ description, flawDescription, hasFlaws, itemSpecifics, allowsDelivery, serviceType, views, ...card }) =>
+        ({ description, flawDescription, hasFlaws, itemSpecifics, allowsDelivery, serviceType, availabilityNotes, views, ...card }) =>
           card
       );
 
@@ -645,7 +672,7 @@ export async function chatWithAssistant({ messages, userContext = {} }) {
   }
 
   const cardListings = matchedListings.map(
-    ({ description, flawDescription, hasFlaws, itemSpecifics, allowsDelivery, serviceType, views, ...card }) =>
+    ({ description, flawDescription, hasFlaws, itemSpecifics, allowsDelivery, serviceType, availabilityNotes, views, ...card }) =>
       card
   );
 
@@ -664,6 +691,23 @@ export async function chatWithAssistant({ messages, userContext = {} }) {
   };
 }
 
+const SERVICE_FORMAT_OPTIONS = [
+  'In-Shop / Studio',
+  'Home / Mobile Visits',
+  'Shop & Home Visits',
+  'Remote / Online',
+];
+
+const parsePriceNum = (raw, fallback) => {
+  if (typeof raw === 'number' && Number.isFinite(raw)) return raw;
+  if (typeof raw === 'string') {
+    const cleaned = raw.replace(/[₦,\s]/g, '');
+    const n = Number(cleaned);
+    if (Number.isFinite(n)) return n;
+  }
+  return fallback;
+};
+
 /**
  * Seller Listing Wizard Co-Pilot (Grounded Auto-Drafting & Nigerian Market Valuation)
  */
@@ -674,15 +718,30 @@ export async function draftListingCoPilot({ prompt: userPrompt, category, mode, 
   }
 
   const resolvedMode = ['second-hand', 'new', 'service'].includes(mode) ? mode : 'second-hand';
+  const isService = resolvedMode === 'service';
   const allowedCategories = CATEGORIES_BY_MODE[resolvedMode];
   const allowedConditions =
     resolvedMode === 'new'
       ? ['brand-new']
-      : resolvedMode === 'service'
+      : isService
       ? ['not-applicable']
       : ['like-new', 'good', 'fair', 'for-parts'];
 
-  const coPilotSystemInstruction = `
+  const coPilotSystemInstruction = isService
+    ? `
+You are the oBuy Service Listing Co-Pilot for Nigeria's local services marketplace.
+Generate an honest, clear, service-focused listing draft in strict JSON.
+
+STRICT ANTI-HALLUCINATION RULES:
+1. NEVER invent certifications, years of experience, warranties, or working hours the provider did not mention. If working hours are not mentioned, set "availabilityNotes" to "".
+2. If the provider states a rate (e.g. "15k", "₦10,000"), anchor "suggestedPrice" and "priceCorridor.recommended" closely to that exact number and build realistic "low" (~88-92%) and "high" (~108-115%) bounds around it.
+3. Select "category" STRICTLY from the Allowed Categories list provided.
+4. Select "serviceType" STRICTLY from the Allowed Service Formats list provided (pick the best match from context, or "Shop & Home Visits" if unclear).
+5. NEVER ask for or fabricate goods specs (brand, model, storage, RAM, color, flaws).
+6. NEVER use em dashes or en dashes anywhere in the output. Use standard hyphens (-) or bullets.
+7. Output ONLY valid JSON matching the exact schema requested.
+`.trim()
+    : `
 You are the oBuy Listing Wizard Co-Pilot for Nigeria's peer-to-peer marketplace.
 Generate an honest, accurate, high-converting listing draft in strict JSON.
 
@@ -696,7 +755,32 @@ STRICT ANTI-HALLUCINATION RULES:
 7. Output ONLY valid JSON matching the exact schema requested.
 `.trim();
 
-  const promptText = `
+  const promptText = isService
+    ? `
+Draft an oBuy Local Service listing from this provider input:
+- Listing Mode: "service"
+- Category Hint: "${category || 'None'}"
+- Allowed Categories (pick EXACTLY one): ${JSON.stringify(allowedCategories)}
+- Allowed Service Formats (pick EXACTLY one): ${JSON.stringify(SERVICE_FORMAT_OPTIONS)}
+- Provider Raw Notes: "${userPrompt || 'Service shown in attached work photo'}"
+
+Return strict JSON:
+{
+  "title": "clear service headline under 75 chars, no spam",
+  "description": "2 concise paragraphs + short bullet list of what the service covers and how clients can book or request a quote",
+  "category": "exact match from Allowed Categories",
+  "serviceType": "exact match from Allowed Service Formats",
+  "availabilityNotes": "working days/hours ONLY if mentioned by provider; otherwise empty string",
+  "suggestedPrice": number (realistic NGN starting rate integer),
+  "priceCorridor": {
+    "low": number (NGN integer, <= recommended),
+    "recommended": number (NGN integer),
+    "high": number (NGN integer, >= recommended)
+  },
+  "preferredMeetupAdvice": "short optional landmark or service-area note if mentioned, otherwise empty string"
+}
+`.trim()
+    : `
 Draft an oBuy listing from this seller input:
 - Seller Mode: "${resolvedMode}"
 - Seller Category Hint: "${category || 'None'}"
@@ -761,9 +845,18 @@ Return strict JSON:
     ? parsed.condition
     : allowedConditions[0];
 
-  const rawRec = Math.max(500, Math.round(Number(parsed?.priceCorridor?.recommended || parsed?.suggestedPrice || 15000)));
-  const rawLow = Math.max(500, Math.round(Number(parsed?.priceCorridor?.low || rawRec * 0.88)));
-  const rawHigh = Math.max(rawRec, Math.round(Number(parsed?.priceCorridor?.high || rawRec * 1.12)));
+  const rawRec = Math.max(
+    500,
+    Math.round(parsePriceNum(parsed?.priceCorridor?.recommended ?? parsed?.suggestedPrice, 15000))
+  );
+  const rawLow = Math.max(
+    500,
+    Math.round(parsePriceNum(parsed?.priceCorridor?.low, Math.round(rawRec * 0.88)))
+  );
+  const rawHigh = Math.max(
+    rawRec,
+    Math.round(parsePriceNum(parsed?.priceCorridor?.high, Math.round(rawRec * 1.12)))
+  );
 
   const sortedPrices = [rawLow, rawRec, rawHigh].sort((a, b) => a - b);
   const low = sortedPrices[0];
@@ -771,7 +864,7 @@ Return strict JSON:
   const high = sortedPrices[2];
 
   const cleanSpecifics = {};
-  if (parsed?.itemSpecifics && typeof parsed.itemSpecifics === 'object') {
+  if (!isService && parsed?.itemSpecifics && typeof parsed.itemSpecifics === 'object') {
     for (const [k, v] of Object.entries(parsed.itemSpecifics)) {
       if (typeof v === 'string' && v.trim() && !/^(unknown|n\/a|none|unspecified)$/i.test(v.trim())) {
         const key = String(k).trim();
@@ -781,6 +874,18 @@ Return strict JSON:
     }
   }
 
+  const safeServiceType = isService
+    ? SERVICE_FORMAT_OPTIONS.includes(parsed?.serviceType)
+      ? parsed.serviceType
+      : typeof parsed?.serviceType === 'string' && parsed.serviceType.trim()
+        ? sanitizeAiText(parsed.serviceType.trim().slice(0, 80))
+        : ''
+    : '';
+
+  const safeAvailabilityNotes = isService && typeof parsed?.availabilityNotes === 'string'
+    ? sanitizeAiText(parsed.availabilityNotes.trim().slice(0, 300))
+    : '';
+
   return {
     title: sanitizeAiText(String(parsed?.title || '').slice(0, 80)),
     description: sanitizeAiText(String(parsed?.description || '')),
@@ -789,15 +894,23 @@ Return strict JSON:
     suggestedPrice: recommended,
     priceCorridor: { low, recommended, high },
     itemSpecifics: cleanSpecifics,
+    ...(isService
+      ? {
+          serviceType: safeServiceType,
+          availabilityNotes: safeAvailabilityNotes,
+        }
+      : {}),
     flawDescription:
-      resolvedMode === 'new' || resolvedMode === 'service'
+      resolvedMode === 'new' || isService
         ? ''
         : sanitizeAiText(String(parsed?.flawDescription || '')),
-    preferredMeetupAdvice: sanitizeAiText(
-      String(
-        parsed?.preferredMeetupAdvice ||
-          'Meet in daylight at a busy bank ATM forecourt, supermarket car park, or shopping mall concourse.'
-      )
-    ),
+    preferredMeetupAdvice: isService
+      ? sanitizeAiText(String(parsed?.preferredMeetupAdvice || '').slice(0, 300))
+      : sanitizeAiText(
+          String(
+            parsed?.preferredMeetupAdvice ||
+              'Meet in daylight at a busy bank ATM forecourt, supermarket car park, or shopping mall concourse.'
+          )
+        ),
   };
 }

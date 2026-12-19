@@ -12,8 +12,9 @@ export default function WizardStepper({ steps, current, isReachable, isDone, onS
       {steps.map((s, idx) => {
         const n = idx + 1;
         const active = current === n;
-        const reachable = !active && isReachable?.(n);
-        const done = isDone?.(n);
+        const reachable = !active && Boolean(isReachable?.(n));
+        const done = Boolean(isDone?.(n));
+        const completed = done && !active;
         return (
           <React.Fragment key={s.label}>
             {idx > 0 && <ChevronRight className="w-3.5 h-3.5 text-slate-300 shrink-0" />}
@@ -21,16 +22,19 @@ export default function WizardStepper({ steps, current, isReachable, isDone, onS
               type="button"
               onClick={() => reachable && onSelect?.(n)}
               aria-current={active ? 'step' : undefined}
+              aria-disabled={!active && !reachable ? 'true' : undefined}
               className={`flex items-center gap-2 px-3 py-1.5 rounded-xl text-xs font-bold transition whitespace-nowrap ${
                 active
                   ? 'bg-brand-500 text-white '
                   : reachable
-                    ? 'bg-emerald-50 text-emerald-700 border border-emerald-200 cursor-pointer'
-                    : 'bg-slate-100 text-slate-400 cursor-default'
+                    ? 'bg-emerald-50 text-emerald-700 border border-emerald-200 cursor-pointer hover:bg-emerald-100/70'
+                    : completed
+                      ? 'bg-emerald-50 text-emerald-700 border border-emerald-200 cursor-default'
+                      : 'bg-slate-100 text-slate-400 cursor-default'
               }`}
             >
               <span className="w-4 h-4 rounded-full flex items-center justify-center text-[10px] bg-black/15">
-                {done && !active ? <Check className="w-3 h-3 stroke-[3]" /> : n}
+                {completed ? <Check className="w-3 h-3 stroke-[3]" /> : n}
               </span>
               {s.short ? (
                 <>

@@ -297,14 +297,20 @@ export default function ChatPage() {
   // Conversation the currently displayed `messages` belong to (guards cache writes on switch)
   const messagesConvIdRef = useRef(startingConvId);
   const currentUserIdRef = useRef(currentUserId);
+  const conversationsRef = useRef(conversations);
+  conversationsRef.current = conversations;
   const typingTimeoutRef = useRef(null);
   const isNearBottomRef = useRef(true);
   const forceScrollNextRef = useRef(true);
   const messageRefsMap = useRef(new Map());
   const highlightTimerRef = useRef(null);
+  const meetupFetchReqIdRef = useRef(0);
+  const meetupModalOpenRef = useRef(false);
+  meetupModalOpenRef.current = meetupModalOpen;
 
   // Voice Recorder Refs (Phase 3: Live Waveform + Pause/Resume + Preview)
   const mediaRecorderRef = useRef(null);
+  const recordingConvIdRef = useRef(null);
   const audioChunksRef = useRef([]);
   const micHealthRef = useRef(null);
   const recordingStreamRef = useRef(null);
@@ -588,6 +594,9 @@ export default function ChatPage() {
       // make sure the open thread never misses that message (deduped by _id / clientTempId).
       if (isActive && payload.message?._id) {
         const incoming = payload.message;
+        if (isNearBottomRef.current) {
+          forceScrollNextRef.current = true;
+        }
         setMessages((prev) => {
           if (prev.some((m) => m._id === incoming._id)) return prev;
           if (incoming.clientTempId) {
@@ -600,7 +609,6 @@ export default function ChatPage() {
               return next;
             }
           }
-          if (isNearBottomRef.current) forceScrollNextRef.current = true;
           return [...prev, incoming];
         });
         if (!isFromMe && !document.hidden) {
@@ -608,33 +616,34 @@ export default function ChatPage() {
         }
       }
 
-      setConversations((prev) => {
-        const exists = prev.some((c) => String(c._id) === targetId);
-        if (!exists) {
-          // Brand-new conversation started by another user: sync silently
-          fetchConversationsList(true);
-          return prev;
-        }
-        return sortConversations(
-          prev.map((c) => {
-            if (String(c._id) !== targetId) return c;
-            // If it's already the active room, handleReceiveMessage handles exact count
-            if (isActive) {
+      const existsInInbox = conversationsRef.current.some((c) => String(c._id) === targetId);
+      if (!existsInInbox) {
+        // Brand-new conversation started by another user: sync silently outside setState
+        fetchConversationsList(true);
+      } else {
+        setConversations((prev) => {
+          if (!prev.some((c) => String(c._id) === targetId)) return prev;
+          return sortConversations(
+            prev.map((c) => {
+              if (String(c._id) !== targetId) return c;
+              // If it's already the active room, handleReceiveMessage handles exact count
+              if (isActive) {
+                return {
+                  ...c,
+                  lastMessage: payload.message || c.lastMessage,
+                  lastMessageAt: payload.createdAt || new Date().toISOString(),
+                };
+              }
               return {
                 ...c,
                 lastMessage: payload.message || c.lastMessage,
                 lastMessageAt: payload.createdAt || new Date().toISOString(),
+                unreadCount: isFromMe ? c.unreadCount || 0 : (c.unreadCount || 0) + 1,
               };
-            }
-            return {
-              ...c,
-              lastMessage: payload.message || c.lastMessage,
-              lastMessageAt: payload.createdAt || new Date().toISOString(),
-              unreadCount: isFromMe ? c.unreadCount || 0 : (c.unreadCount || 0) + 1,
-            };
-          })
-        );
-      });
+            })
+          );
+        });
+      }
     };
 
     const handleMessagesRead = ({ conversationId, readerId }) => {
@@ -985,6 +994,18 @@ export default function ChatPage() {
 
   // Restore saved draft & reset transient UI state when switching active conversation
   useEffect(() => {
+    // Discard any active voice recording so audio from one thread never leaks into another
+    if (mediaRecorderRef.current && mediaRecorderRef.current.state !== 'inactive') {
+      recordingActionRef.current = 'cancel';
+      try {
+        mediaRecorderRef.current.stop();
+      } catch {
+        cleanupRecording();
+      }
+    } else if (recordingStreamRef.current || recordingTimerRef.current) {
+      cleanupRecording();
+    }
+
     setReplyTarget(null);
     setEditingMessage(null);
     setActiveMessageAction(null);
@@ -1047,7 +1068,7 @@ export default function ChatPage() {
     const fetchMessages = async () => {
       try {
         const res = await API.get(`/chat/conversations/${activeConvId}/messages`);
-        if (!cancelled && res.data?.success) {
+        if (!cancelled && res.data?.success && String(activeConvIdRef.current || '') === String(activeConvId)) {
           const freshMsgs = res.data.messages || [];
           const more = Boolean(res.data.hasMore);
           hasOlderRef.current = more;
@@ -1075,19 +1096,22 @@ export default function ChatPage() {
           }
 
           if (res.data.conversation) {
-            setConversations((prev) =>
-              sortConversations(
-                prev.map((c) =>
-                  c._id === activeConvId
-                    ? { ...c, ...res.data.conversation, unreadCount: 0, isMarkedUnread: false }
-                    : c
-                )
-              )
-            );
+            const fetchedConv = res.data.conversation;
+            setConversations((prev) => {
+              const exists = prev.some((c) => String(c._id) === String(activeConvId));
+              const updated = exists
+                ? prev.map((c) =>
+                    String(c._id) === String(activeConvId)
+                      ? { ...c, ...fetchedConv, unreadCount: 0, isMarkedUnread: false }
+                      : c
+                  )
+                : [...prev, { ...fetchedConv, unreadCount: 0, isMarkedUnread: false }];
+              return sortConversations(updated);
+            });
           } else {
             setConversations((prev) =>
               prev.map((c) =>
-                c._id === activeConvId ? { ...c, unreadCount: 0, isMarkedUnread: false } : c
+                String(c._id) === String(activeConvId) ? { ...c, unreadCount: 0, isMarkedUnread: false } : c
               )
             );
           }
@@ -1120,7 +1144,11 @@ export default function ChatPage() {
     setLoadingOlderMessages(true);
     try {
       const res = await API.get(`/chat/conversations/${cid}/messages`, {
-        params: { before: new Date(oldest.createdAt).toISOString(), limit: MESSAGE_PAGE_SIZE },
+        params: {
+          before: new Date(oldest.createdAt).toISOString(),
+          ...(oldest._id ? { beforeId: oldest._id } : {}),
+          limit: MESSAGE_PAGE_SIZE,
+        },
         skipDedupe: true,
       });
       if (!res.data?.success || String(activeConvIdRef.current || '') !== String(cid)) return;
@@ -1140,8 +1168,10 @@ export default function ChatPage() {
     } catch {
       // Network hiccup: the next scroll to the top retries
     } finally {
-      loadingOlderRef.current = false;
-      setLoadingOlderMessages(false);
+      if (String(activeConvIdRef.current || '') === String(cid)) {
+        loadingOlderRef.current = false;
+        setLoadingOlderMessages(false);
+      }
     }
   }, [messages]);
 
@@ -1437,12 +1467,21 @@ export default function ChatPage() {
       .map((m) => String(m._id));
   }, [messages, inChatSearchQuery]);
 
+  useEffect(() => {
+    if (inChatMatches.length === 0) {
+      if (inChatMatchIdx !== 0) setInChatMatchIdx(0);
+    } else if (inChatMatchIdx >= inChatMatches.length) {
+      setInChatMatchIdx(inChatMatches.length - 1);
+    }
+  }, [inChatMatches.length, inChatMatchIdx]);
+
   const navigateInChatMatch = (direction) => {
     if (inChatMatches.length === 0) return;
+    const clampedCurrent = Math.min(inChatMatchIdx, inChatMatches.length - 1);
     const nextIdx =
       direction === 'prev'
-        ? (inChatMatchIdx - 1 + inChatMatches.length) % inChatMatches.length
-        : (inChatMatchIdx + 1) % inChatMatches.length;
+        ? (clampedCurrent - 1 + inChatMatches.length) % inChatMatches.length
+        : (clampedCurrent + 1) % inChatMatches.length;
     setInChatMatchIdx(nextIdx);
     jumpToMessage(inChatMatches[nextIdx]);
   };
@@ -1465,7 +1504,15 @@ export default function ChatPage() {
   // Phase 1 & 2: Optimistic Instant Send + Edit + Reply + Retry
   const dispatchTextMessage = async (rawText, { retryTempId = null, customReplyTarget = undefined } = {}) => {
     const text = String(rawText || '').trim();
-    if (!text || !activeConvId || !user || isSelfConversation || isSenderLimitReached || isOtherUserBlocked) {
+    if (
+      !text ||
+      !activeConvId ||
+      !user ||
+      isSelfConversation ||
+      isSenderLimitReached ||
+      isOtherUserBlocked ||
+      activeConversation?.status === 'declined'
+    ) {
       return;
     }
 
@@ -1491,13 +1538,22 @@ export default function ChatPage() {
       try {
         const res = await API.patch(`/chat/messages/${targetEdit._id}`, { content: text });
         if (res.data?.success && res.data.message) {
-          setMessages((prev) =>
-            prev.map((m) => (m._id === targetEdit._id ? res.data.message : m))
+          if (String(activeConvIdRef.current || '') === String(convId)) {
+            setMessages((prev) =>
+              prev.map((m) => (m._id === targetEdit._id ? res.data.message : m))
+            );
+          }
+          setConversations((prev) =>
+            prev.map((c) =>
+              c.lastMessage?._id === targetEdit._id ? { ...c, lastMessage: res.data.message } : c
+            )
           );
         }
       } catch (err) {
         // Rollback on error
-        setMessages((prev) => prev.map((m) => (m._id === targetEdit._id ? targetEdit : m)));
+        if (String(activeConvIdRef.current || '') === String(convId)) {
+          setMessages((prev) => prev.map((m) => (m._id === targetEdit._id ? targetEdit : m)));
+        }
         showToast(err.response?.data?.message || 'Could not edit message.', 'error');
       }
       return;
@@ -1584,17 +1640,22 @@ export default function ChatPage() {
       const res = await API.post(`/chat/conversations/${convId}/messages`, payload);
       if (res.data?.success && res.data.message) {
         const realMsg = res.data.message;
-        setMessages((prev) => {
-          const hasTemp = prev.some((m) => m._id === tempId || m.clientTempId === tempId);
-          const alreadyHasReal = prev.some((m) => m._id === realMsg._id);
-          if (hasTemp && alreadyHasReal) {
-            return prev.filter((m) => m._id !== tempId);
-          }
-          if (hasTemp) {
-            return prev.map((m) => (m._id === tempId || m.clientTempId === tempId ? realMsg : m));
-          }
-          return alreadyHasReal ? prev : [...prev, realMsg];
-        });
+        if (currentUserIdRef.current) {
+          applyLiveMessageToCache(currentUserIdRef.current, { ...realMsg, conversation: convId });
+        }
+        if (String(activeConvIdRef.current || '') === String(convId)) {
+          setMessages((prev) => {
+            const hasTemp = prev.some((m) => m._id === tempId || m.clientTempId === tempId);
+            const alreadyHasReal = prev.some((m) => m._id === realMsg._id);
+            if (hasTemp && alreadyHasReal) {
+              return prev.filter((m) => m._id !== tempId);
+            }
+            if (hasTemp) {
+              return prev.map((m) => (m._id === tempId || m.clientTempId === tempId ? realMsg : m));
+            }
+            return alreadyHasReal ? prev : [...prev, realMsg];
+          });
+        }
 
         setConversations((prev) =>
           sortConversations(
@@ -1611,11 +1672,15 @@ export default function ChatPage() {
             )
           )
         );
+      } else {
+        throw new Error(res.data?.message || 'Failed to send message.');
       }
     } catch (err) {
-      setMessages((prev) =>
-        prev.map((m) => (m._id === tempId ? { ...m, _optimisticStatus: 'failed' } : m))
-      );
+      if (String(activeConvIdRef.current || '') === String(convId)) {
+        setMessages((prev) =>
+          prev.map((m) => (m._id === tempId ? { ...m, _optimisticStatus: 'failed' } : m))
+        );
+      }
       showToast(err.response?.data?.message || 'Failed to send message. Tap to retry.', 'error');
     }
   };
@@ -1650,9 +1715,12 @@ export default function ChatPage() {
   // Desktop: Enter = send, Shift+Enter = newline. Mobile touch: Enter = newline cleanly.
   const handleComposerKeyDown = (e) => {
     if (e.key === 'Escape' && (replyTarget || editingMessage)) {
+      const wasEditing = Boolean(editingMessage);
       setReplyTarget(null);
       setEditingMessage(null);
-      setMessageText('');
+      if (wasEditing) {
+        setMessageText(drafts[activeConvId] || '');
+      }
       return;
     }
     if (e.key === 'Enter' && !e.shiftKey) {
@@ -1671,6 +1739,7 @@ export default function ChatPage() {
   // Phase 2: Message Action Handlers (React, Reply, Copy, Edit, Delete, Voice Played)
   const handleToggleReaction = async (msg, emoji) => {
     if (!msg?._id || String(msg._id).startsWith('temp_')) return;
+    const convId = String(msg.conversation?._id || msg.conversation || activeConvIdRef.current || '');
     hapticTap();
 
     // Optimistic reaction update
@@ -1691,7 +1760,7 @@ export default function ChatPage() {
 
     try {
       const res = await API.post(`/chat/messages/${msg._id}/react`, { emoji });
-      if (res.data?.success && res.data.message) {
+      if (res.data?.success && res.data.message && (!convId || String(activeConvIdRef.current || '') === convId)) {
         setMessages((prev) => prev.map((m) => (m._id === msg._id ? res.data.message : m)));
       }
     } catch {
@@ -1734,10 +1803,25 @@ export default function ChatPage() {
 
   const handleDeleteMessageForMe = async (msg) => {
     if (!msg?._id) return;
+    const convId = String(msg.conversation?._id || msg.conversation || activeConvIdRef.current || '');
+    const remainingForPreview =
+      String(activeConvIdRef.current || '') === convId
+        ? messages.filter((m) => m._id !== msg._id && !m._optimisticStatus)
+        : [];
+    const fallbackLastMsg = remainingForPreview.length > 0 ? remainingForPreview[remainingForPreview.length - 1] : null;
     try {
       const res = await API.delete(`/chat/messages/${msg._id}?scope=me`);
       if (res.data?.success) {
-        setMessages((prev) => prev.filter((m) => m._id !== msg._id));
+        if (!convId || String(activeConvIdRef.current || '') === convId) {
+          setMessages((prev) => prev.filter((m) => m._id !== msg._id));
+        }
+        setConversations((prev) =>
+          prev.map((c) =>
+            String(c._id) === convId && c.lastMessage?._id === msg._id
+              ? { ...c, lastMessage: fallbackLastMsg }
+              : c
+          )
+        );
         showToast('Message removed for you.', 'info');
       }
     } catch (err) {
@@ -1747,10 +1831,13 @@ export default function ChatPage() {
 
   const handleDeleteMessageForEveryone = async (msg) => {
     if (!msg?._id) return;
+    const convId = String(msg.conversation?._id || msg.conversation || activeConvIdRef.current || '');
     try {
       const res = await API.delete(`/chat/messages/${msg._id}?scope=everyone`);
       if (res.data?.success && res.data.message) {
-        setMessages((prev) => prev.map((m) => (m._id === msg._id ? res.data.message : m)));
+        if (!convId || String(activeConvIdRef.current || '') === convId) {
+          setMessages((prev) => prev.map((m) => (m._id === msg._id ? res.data.message : m)));
+        }
         setConversations((prev) =>
           prev.map((c) =>
             c.lastMessage?._id === msg._id ? { ...c, lastMessage: res.data.message } : c
@@ -1766,10 +1853,14 @@ export default function ChatPage() {
   const handleMarkVoicePlayed = useCallback(async (messageId) => {
     const id = typeof messageId === 'string' ? messageId : messageId?._id;
     if (!id || String(id).startsWith('temp_')) return;
+    const convId = String(activeConvIdRef.current || '');
     try {
       const res = await API.patch(`/chat/messages/${id}/played`);
       if (res.data?.success && res.data.message) {
-        setMessages((prev) => prev.map((m) => (m._id === id ? res.data.message : m)));
+        const msgConvId = String(res.data.message.conversation?._id || res.data.message.conversation || convId);
+        if (!msgConvId || String(activeConvIdRef.current || '') === msgConvId) {
+          setMessages((prev) => prev.map((m) => (m._id === id ? res.data.message : m)));
+        }
       }
     } catch {
       // Ignore silent playback ack error
@@ -1958,9 +2049,11 @@ export default function ChatPage() {
     }
     // Recording finished: return the iOS audio session to playback so voice notes play out loud
     setAudioSessionType(AUDIO_SESSION_PLAYBACK);
-    if (socketRef.current && activeConvIdRef.current) {
-      socketRef.current.emit('stop_recording_voice', { conversationId: activeConvIdRef.current });
+    const stopConvId = recordingConvIdRef.current || activeConvIdRef.current;
+    if (socketRef.current && stopConvId) {
+      socketRef.current.emit('stop_recording_voice', { conversationId: stopConvId });
     }
+    recordingConvIdRef.current = null;
     mediaRecorderRef.current = null;
     audioChunksRef.current = [];
     recordingSecondsRef.current = 0;
@@ -1971,13 +2064,13 @@ export default function ChatPage() {
     setLiveWaveform([]);
   };
 
-  const uploadAndSendVoiceBlob = async ({ blob, duration, mimeType, waveform }) => {
-    const convId = activeConvIdRef.current;
+  const uploadAndSendVoiceBlob = async ({ blob, duration, mimeType, waveform, convId: explicitConvId }) => {
+    const convId = explicitConvId || activeConvIdRef.current;
     if (!convId || !blob) return;
 
     const tempId = `temp_voice_${Date.now()}_${Math.random().toString(36).slice(2, 7)}`;
     const localBlobUrl = URL.createObjectURL(blob);
-    const activeReply = replyTarget;
+    const activeReply = String(activeConvIdRef.current || '') === String(convId) ? replyTarget : null;
     const normWaveform = normalizeWaveformBars(waveform, tempId, 28);
 
     const optimisticVoiceMsg = {
@@ -2009,9 +2102,11 @@ export default function ChatPage() {
       _optimisticStatus: 'sending',
     };
 
-    forceScrollNextRef.current = true;
-    setReplyTarget(null);
-    setMessages((prev) => [...prev, optimisticVoiceMsg]);
+    if (String(activeConvIdRef.current || '') === String(convId)) {
+      forceScrollNextRef.current = true;
+      setReplyTarget(null);
+      setMessages((prev) => [...prev, optimisticVoiceMsg]);
+    }
     setConversations((prev) =>
       sortConversations(
         prev.map((c) =>
@@ -2049,11 +2144,18 @@ export default function ChatPage() {
         }
 
         const msgRes = await API.post(`/chat/conversations/${convId}/messages`, msgPayload);
-        if (msgRes.data?.success && msgRes.data.message) {
-          // Sender side: download the final server MP3 right away so playback is local and instant
-          const finalVoiceUrl = msgRes.data.message.voice?.url || upRes.data.audio.url;
-          prefetchVoiceNote(finalVoiceUrl, { priority: 'high' });
-          const realMsg = msgRes.data.message;
+        if (!msgRes.data?.success || !msgRes.data.message) {
+          throw new Error(msgRes.data?.message || 'Failed to save voice message.');
+        }
+
+        // Sender side: download the final server MP3 right away so playback is local and instant
+        const finalVoiceUrl = msgRes.data.message.voice?.url || upRes.data.audio.url;
+        prefetchVoiceNote(finalVoiceUrl, { priority: 'high' });
+        const realMsg = msgRes.data.message;
+        if (currentUserIdRef.current) {
+          applyLiveMessageToCache(currentUserIdRef.current, { ...realMsg, conversation: convId });
+        }
+        if (String(activeConvIdRef.current || '') === String(convId)) {
           setMessages((prev) => {
             const hasTemp = prev.some((m) => m._id === tempId || m.clientTempId === tempId);
             const alreadyReal = prev.some((m) => m._id === realMsg._id);
@@ -2061,29 +2163,31 @@ export default function ChatPage() {
             if (hasTemp) return prev.map((m) => (m._id === tempId || m.clientTempId === tempId ? realMsg : m));
             return alreadyReal ? prev : [...prev, realMsg];
           });
-          setConversations((prev) =>
-            sortConversations(
-              prev.map((c) =>
-                c._id === convId
-                  ? {
-                      ...c,
-                      status: msgRes.data.conversationStatus || c.status,
-                      senderMessageCount: msgRes.data.senderMessageCount ?? (c.senderMessageCount || 0) + 1,
-                      lastMessage: realMsg,
-                      lastMessageAt: realMsg.createdAt || new Date().toISOString(),
-                    }
-                  : c
-              )
-            )
-          );
-          // Grace delay so any immediate play tap finishes cleanly before blob URL cleanup
-          setTimeout(() => URL.revokeObjectURL(localBlobUrl), 5000);
         }
+        setConversations((prev) =>
+          sortConversations(
+            prev.map((c) =>
+              c._id === convId
+                ? {
+                    ...c,
+                    status: msgRes.data.conversationStatus || c.status,
+                    senderMessageCount: msgRes.data.senderMessageCount ?? (c.senderMessageCount || 0) + 1,
+                    lastMessage: realMsg,
+                    lastMessageAt: realMsg.createdAt || new Date().toISOString(),
+                  }
+                : c
+            )
+          )
+        );
+        // Grace delay so any immediate play tap finishes cleanly before blob URL cleanup
+        setTimeout(() => URL.revokeObjectURL(localBlobUrl), 5000);
       } else {
         throw new Error('Failed to upload voice note.');
       }
     } catch (err) {
-      setMessages((prev) => prev.filter((m) => m._id !== tempId));
+      if (String(activeConvIdRef.current || '') === String(convId)) {
+        setMessages((prev) => prev.filter((m) => m._id !== tempId));
+      }
       URL.revokeObjectURL(localBlobUrl);
       showToast(err.response?.data?.message || err.message || 'Failed to send voice message.', 'error');
     } finally {
@@ -2097,17 +2201,30 @@ export default function ChatPage() {
       (navigator.platform === 'MacIntel' && navigator.maxTouchPoints > 1));
 
   const startVoiceRecording = async () => {
-    if (!activeConvId || !user || isSelfConversation || isSenderLimitReached || isOtherUserBlocked || uploadingVoice) return;
+    if (
+      !activeConvId ||
+      !user ||
+      isSelfConversation ||
+      isSenderLimitReached ||
+      isOtherUserBlocked ||
+      activeConversation?.status === 'declined' ||
+      uploadingVoice
+    ) {
+      return;
+    }
     if (!navigator.mediaDevices?.getUserMedia || typeof MediaRecorder === 'undefined') {
       showToast('Voice recording is not supported in this browser.', 'error');
       return;
     }
+
+    const targetConvId = activeConvId;
 
     const micStatus = await ensurePermission('microphone', {
       customReason:
         'Allow microphone access so you can record and send quick voice notes inside this conversation.',
     });
     if (micStatus !== 'granted') return;
+    if (String(activeConvIdRef.current || '') !== String(targetConvId)) return;
 
     try {
       setRecordedPreview(null);
@@ -2117,7 +2234,13 @@ export default function ChatPage() {
       setAudioSessionType(AUDIO_SESSION_RECORD);
 
       const stream = await navigator.mediaDevices.getUserMedia({ audio: true });
+      if (String(activeConvIdRef.current || '') !== String(targetConvId)) {
+        stream.getTracks().forEach((t) => t.stop());
+        setAudioSessionType(AUDIO_SESSION_PLAYBACK);
+        return;
+      }
       recordingStreamRef.current = stream;
+      recordingConvIdRef.current = targetConvId;
 
       // Microphone health tracking (muted hardware mic, unplugged device, recorder crash)
       const audioTrack = stream.getAudioTracks()[0];
@@ -2232,6 +2355,7 @@ export default function ChatPage() {
 
         if (health.recorderError) return;
         if (action === 'cancel') return;
+        if (String(activeConvIdRef.current || '') !== String(targetConvId)) return;
 
         if (health.endedUnexpectedly || micNeverActive) {
           showToast('Your microphone stopped or was muted during recording. Please check your microphone and try again.', 'error');
@@ -2263,12 +2387,13 @@ export default function ChatPage() {
             duration: elapsedSec,
             mimeType,
             waveform,
+            convId: targetConvId,
           });
           setPreviewPlaying(false);
           return;
         }
 
-        await uploadAndSendVoiceBlob({ blob, duration: elapsedSec, mimeType, waveform });
+        await uploadAndSendVoiceBlob({ blob, duration: elapsedSec, mimeType, waveform, convId: targetConvId });
       };
 
       mediaRecorderRef.current = recorder;
@@ -2278,8 +2403,8 @@ export default function ChatPage() {
         recorder.start(250);
       }
 
-      if (socketRef.current && activeConvId) {
-        socketRef.current.emit('recording_voice', { conversationId: activeConvId, userName: user?.name });
+      if (socketRef.current && targetConvId) {
+        socketRef.current.emit('recording_voice', { conversationId: targetConvId, userName: user?.name });
       }
 
       hapticMedium();
@@ -2314,17 +2439,18 @@ export default function ChatPage() {
       stopAndPreviewRecording();
       return;
     }
+    const targetConvId = recordingConvIdRef.current || activeConvId;
     if (rec.state === 'recording' && typeof rec.pause === 'function') {
       rec.pause();
       setIsRecordingPaused(true);
-      if (socketRef.current && activeConvId) {
-        socketRef.current.emit('stop_recording_voice', { conversationId: activeConvId });
+      if (socketRef.current && targetConvId) {
+        socketRef.current.emit('stop_recording_voice', { conversationId: targetConvId });
       }
     } else if (rec.state === 'paused' && typeof rec.resume === 'function') {
       rec.resume();
       setIsRecordingPaused(false);
-      if (socketRef.current && activeConvId) {
-        socketRef.current.emit('recording_voice', { conversationId: activeConvId, userName: user?.name });
+      if (socketRef.current && targetConvId) {
+        socketRef.current.emit('recording_voice', { conversationId: targetConvId, userName: user?.name });
       }
     } else {
       stopAndPreviewRecording();
@@ -2386,10 +2512,11 @@ export default function ChatPage() {
  const handleMakeOffer = async (e) => {
  e.preventDefault();
  if (!offerAmount || Number(offerAmount) <= 0 || !activeConvId || isSelfConversation) return;
+ const convId = activeConvId;
 
  setOfferSubmitting(true);
  try {
- const res = await API.post(`/chat/conversations/${activeConvId}/messages`, {
+ const res = await API.post(`/chat/conversations/${convId}/messages`, {
  messageType: 'offer',
  offer: {
  amount: Number(offerAmount),
@@ -2398,10 +2525,15 @@ export default function ChatPage() {
  });
 
  if (res.data?.success && res.data.message) {
+ if (currentUserIdRef.current) {
+ applyLiveMessageToCache(currentUserIdRef.current, { ...res.data.message, conversation: convId });
+ }
+ if (String(activeConvIdRef.current || '') === String(convId)) {
  setMessages((prev) => {
  if (prev.some((m) => m._id === res.data.message._id)) return prev;
  return [...prev, res.data.message];
  });
+ }
  setMakeOfferModalOpen(false);
  setOfferAmount('');
  setOfferNote('');
@@ -2416,8 +2548,11 @@ export default function ChatPage() {
  }
  };
 
- // Smart Geo-AI Safe Meetup Spot Fetcher
+ // Smart Geo-AI Safe Meetup Spot Fetcher (with request-id cancellation so closing/re-searching never races)
  const fetchSmartSafeSpots = async (customCity = '') => {
+ const reqId = (meetupFetchReqIdRef.current += 1);
+ const isCurrent = () => meetupFetchReqIdRef.current === reqId && meetupModalOpenRef.current;
+
  setLoadingSmartSpots(true);
  const listingId = activeConversation?.listing?._id;
  const fallbackCity = customCity || activeConversation?.listing?.location?.city || user?.location?.city || 'Lagos';
@@ -2431,13 +2566,13 @@ export default function ChatPage() {
  lng: coords?.longitude || null,
  };
  const res = await API.post('/chat/suggest-safe-spots', payload);
- if (res.data?.success && res.data.spots) {
+ if (isCurrent() && res.data?.success && res.data.spots) {
  setSmartSpots(res.data.spots);
  }
  } catch (err) {
- console.error('Failed to load smart safe spots:', err);
+ if (isCurrent()) console.error('Failed to load smart safe spots:', err);
  } finally {
- setLoadingSmartSpots(false);
+ if (isCurrent()) setLoadingSmartSpots(false);
  }
  };
 
@@ -2451,10 +2586,12 @@ export default function ChatPage() {
  setLocationStatus('detecting');
  navigator.geolocation.getCurrentPosition(
  (pos) => {
+ if (!isCurrent()) return;
  setLocationStatus('gps');
  callApi(pos.coords);
  },
  (err) => {
+ if (!isCurrent()) return;
  setLocationStatus(err?.code === 1 ? 'denied' : 'fallback');
  callApi();
  },
@@ -2469,10 +2606,11 @@ export default function ChatPage() {
  // Submit In-Chat Safe Meetup Proposal
  const handleSendMeetupProposal = async (spot) => {
  if (!activeConvId || isSelfConversation) return;
+ const convId = activeConvId;
 
  setMeetupSubmitting(true);
  try {
- const res = await API.post(`/chat/conversations/${activeConvId}/messages`, {
+ const res = await API.post(`/chat/conversations/${convId}/messages`, {
  messageType: 'meetup_proposal',
  meetup: {
  spotName: spot.name,
@@ -2491,10 +2629,15 @@ export default function ChatPage() {
  });
 
  if (res.data?.success && res.data.message) {
+ if (currentUserIdRef.current) {
+ applyLiveMessageToCache(currentUserIdRef.current, { ...res.data.message, conversation: convId });
+ }
+ if (String(activeConvIdRef.current || '') === String(convId)) {
  setMessages((prev) => {
  if (prev.some((m) => m._id === res.data.message._id)) return prev;
  return [...prev, res.data.message];
  });
+ }
  setMeetupModalOpen(false);
  setMeetupWhen('');
  }
@@ -2506,8 +2649,9 @@ export default function ChatPage() {
  };
 
  // Accept / decline, check-in: swap in the updated card and append the system pill once
- const applyMeetupResult = (data) => {
+ const applyMeetupResult = (data, convId) => {
  if (!data?.message?._id) return;
+ if (convId && String(activeConvIdRef.current || '') !== String(convId)) return;
  setMessages((prev) => {
  let next = prev.map((m) => (m._id === data.message._id ? data.message : m));
  if (data.systemMessage?._id && !next.some((m) => m._id === data.systemMessage._id)) {
@@ -2519,11 +2663,12 @@ export default function ChatPage() {
 
  const handleRespondMeetup = async (msg, action) => {
  if (!msg?._id || meetupBusyId) return;
+ const convId = String(msg.conversation?._id || msg.conversation || activeConvIdRef.current || '');
  setMeetupBusyId(msg._id);
  try {
  const res = await API.patch(`/chat/messages/${msg._id}/meetup`, { action });
  if (res.data?.success) {
- applyMeetupResult(res.data);
+ applyMeetupResult(res.data, convId);
  if (action === 'accept') hapticSuccess();
  }
  } catch (err) {
@@ -2535,11 +2680,12 @@ export default function ChatPage() {
 
  const handleMeetupArrived = async (msg) => {
  if (!msg?._id || meetupBusyId) return;
+ const convId = String(msg.conversation?._id || msg.conversation || activeConvIdRef.current || '');
  setMeetupBusyId(msg._id);
  try {
  const res = await API.post(`/chat/messages/${msg._id}/arrived`);
  if (res.data?.success) {
- applyMeetupResult(res.data);
+ applyMeetupResult(res.data, convId);
  hapticSuccess();
  showToast(`${otherUser?.name?.split(' ')[0] || 'They'} can see that you have arrived.`, 'success');
  }
@@ -2602,16 +2748,19 @@ export default function ChatPage() {
  return null;
  }, [messages]);
 
- // Trigger smart meetup discovery when modal opens
+ // Trigger smart meetup discovery when modal opens; invalidate in-flight lookup on close
  useEffect(() => {
  if (meetupModalOpen) {
  fetchSmartSafeSpots();
+ } else {
+ meetupFetchReqIdRef.current += 1;
  }
  }, [meetupModalOpen]);
 
  // Respond to Offer (Accept / Decline)
- const markOfferSettled = (messageId, status) => {
+ const markOfferSettled = (messageId, status, convId) => {
  if (!status) return;
+ if (convId && String(activeConvIdRef.current || '') !== String(convId)) return;
  setMessages((prev) =>
  prev.map((m) =>
  m._id === messageId && m.offer ? { ...m, offer: { ...m.offer, status } } : m
@@ -2621,11 +2770,12 @@ export default function ChatPage() {
 
  const handleRespondToOffer = async (messageId, action) => {
  if (offerActionPendingRef.current[messageId]) return;
+ const convId = activeConvIdRef.current;
  offerActionPendingRef.current[messageId] = true;
  setOfferActionPending((prev) => ({ ...prev, [messageId]: true }));
  try {
  const res = await API.patch(`/chat/messages/${messageId}/offer`, { action });
- if (res.data?.success) {
+ if (res.data?.success && String(activeConvIdRef.current || '') === String(convId)) {
  setMessages((prev) =>
  prev.map((m) => (m._id === messageId ? res.data.message : m))
  );
@@ -2638,7 +2788,7 @@ export default function ChatPage() {
  }
  }
  } catch (err) {
- if (err.response?.status === 409) markOfferSettled(messageId, err.response?.data?.status);
+ if (err.response?.status === 409) markOfferSettled(messageId, err.response?.data?.status, convId);
  showToast(err.response?.data?.message || 'Failed to process offer response.', 'error');
  } finally {
  delete offerActionPendingRef.current[messageId];
@@ -2654,28 +2804,32 @@ export default function ChatPage() {
  const handleCounterOfferSubmit = async (e) => {
  e.preventDefault();
  if (!counterAmount || Number(counterAmount) <= 0 || !counterMessageId) return;
+ const convId = activeConvIdRef.current;
+ const targetMsgId = counterMessageId;
 
  setCounterSubmitting(true);
  try {
- const res = await API.patch(`/chat/messages/${counterMessageId}/offer`, {
+ const res = await API.patch(`/chat/messages/${targetMsgId}/offer`, {
  action: 'counter',
  counterAmount: Number(counterAmount),
  });
 
  if (res.data?.success) {
+ if (String(activeConvIdRef.current || '') === String(convId)) {
  setMessages((prev) => {
- const updated = prev.map((m) => (m._id === counterMessageId ? res.data.message : m));
+ const updated = prev.map((m) => (m._id === targetMsgId ? res.data.message : m));
  const appended = res.data.counterMessage || res.data.systemMessage;
  if (appended && !updated.some((m) => m._id === appended._id)) {
  return [...updated, appended];
  }
  return updated;
  });
+ }
  const latestMsg = res.data.counterMessage || res.data.systemMessage;
- if (latestMsg) {
+ if (latestMsg && convId) {
  setConversations((prev) =>
  prev.map((c) =>
- c._id === activeConvId
+ String(c._id) === String(convId)
  ? { ...c, lastMessage: latestMsg, lastMessageAt: latestMsg.createdAt || new Date().toISOString() }
  : c
  )
@@ -2688,7 +2842,7 @@ export default function ChatPage() {
  }
  } catch (err) {
  if (err.response?.status === 409) {
- markOfferSettled(counterMessageId, err.response?.data?.status);
+ markOfferSettled(targetMsgId, err.response?.data?.status, convId);
  setCounterModalOpen(false);
  }
  showToast(err.response?.data?.message || 'Failed to send counter offer.', 'error');
@@ -2697,23 +2851,34 @@ export default function ChatPage() {
  }
  };
 
- // Mark Listing as Sold (Seller live deal completion)
- const handleMarkListingSold = async (listingId) => {
+ // Mark Listing as Sold (goods -> /mark-sold with buyer attribution) or Completed (services -> /status)
+ const handleMarkListingSold = async (listingId, listingMode = 'second-hand') => {
  if (!listingId) return;
+ const isService = listingMode === 'service';
+ const nextStatus = isService ? 'completed' : 'sold';
  try {
- const res = await API.patch(`/listings/${listingId}/status`, { status: 'sold' });
+ const res = isService
+ ? await API.patch(`/listings/${listingId}/status`, { status: 'completed' })
+ : await API.post(`/listings/${listingId}/mark-sold`, {
+ ...(otherUserId ? { soldToUserId: otherUserId } : {}),
+ });
  if (res.data?.success) {
  setConversations((prev) =>
  prev.map((c) =>
  c.listing && String(c.listing._id || c.listing) === String(listingId)
- ? { ...c, listing: { ...c.listing, status: 'sold' } }
+ ? { ...c, listing: { ...c.listing, status: nextStatus } }
  : c
  )
  );
- showToast('Listing marked as sold. Completed deals counter updated.', 'success');
+ showToast(
+ isService
+ ? 'Service marked as completed.'
+ : 'Listing marked as sold. Completed deals counter updated.',
+ 'success'
+ );
  }
- } catch {
- showToast('Failed to update listing status.', 'error');
+ } catch (err) {
+ showToast(err.response?.data?.message || 'Failed to update listing status.', 'error');
  }
  };
 
@@ -2894,20 +3059,27 @@ export default function ChatPage() {
  };
 
  const listingPrice = Number(activeConversation?.listing?.price) || 0;
+ const activeListingStatus = activeConversation?.listing?.status || 'active';
+ const isActiveListingUnavailable = Boolean(activeListingId) && activeListingStatus === 'inactive';
+ const isActiveListingSold =
+ Boolean(activeListingId) && (activeListingStatus === 'sold' || activeListingStatus === 'completed');
+ const isDeclined = activeConversation?.status === 'declined';
  const canMakeOffer =
  Boolean(activeListingId) &&
  !isListingSeller &&
  !isOtherUserBlocked &&
+ !isDeclined &&
  activeConversation?.listing?.acceptsOffers !== false &&
- activeConversation?.listing?.status !== 'sold' &&
- activeConversation?.listing?.status !== 'completed';
+ activeListingStatus === 'active';
 
  // One inbox row for one product chat (used in the main list and in a person's grouped view)
  const renderConversationRow = (conv, { inPersonView = false } = {}) => {
  const partner = getOtherParticipant(conv);
  const partnerId = (partner?._id || partner?.id)?.toString();
  const partnerOnline = Boolean(
- (partnerId && presenceMap[partnerId]?.isOnline) || conv.partnerPresence?.isOnline
+ partnerId && presenceMap[partnerId] !== undefined
+ ? presenceMap[partnerId]?.isOnline
+ : conv.partnerPresence?.isOnline
  );
  const isSelected = conv._id === activeConvId;
  const hasUnread = (conv.unreadCount || 0) > 0 || Boolean(conv.isMarkedUnread);
@@ -3067,7 +3239,9 @@ export default function ChatPage() {
  const latest = convs[0];
  const partner = getOtherParticipant(latest);
  const partnerOnline = Boolean(
- (partnerId && presenceMap[partnerId]?.isOnline) || latest.partnerPresence?.isOnline
+ partnerId && presenceMap[partnerId] !== undefined
+ ? presenceMap[partnerId]?.isOnline
+ : latest.partnerPresence?.isOnline
  );
  const unreadTotal = convs.reduce((sum, cv) => sum + (cv.unreadCount || 0), 0);
  const anyMarkedUnread = convs.some((cv) => cv.isMarkedUnread);
@@ -3639,11 +3813,31 @@ export default function ChatPage() {
  )}
  </div>
  <div className="min-w-0">
- <p className="text-[11px] font-bold text-slate-900 truncate group-hover:underline">
+ <div className="flex items-center gap-1.5 min-w-0">
+ <p
+ className={`text-[11px] font-bold truncate group-hover:underline ${
+ isActiveListingUnavailable || isActiveListingSold ? 'text-slate-500' : 'text-slate-900'
+ }`}
+ >
  {activeConversation.listing?.title || 'Listing'}
  </p>
- <p className="text-[10px] font-extrabold text-emerald-800">
- {formatPrice(
+ {isActiveListingUnavailable && (
+ <span className="text-[9px] font-bold text-amber-800 bg-amber-100 px-1.5 py-0.5 rounded-full border border-amber-200 shrink-0">
+ Unavailable
+ </span>
+ )}
+ {isActiveListingSold && (
+ <span className="text-[9px] font-bold text-rose-700 bg-rose-50 px-1.5 py-0.5 rounded-full border border-rose-200 shrink-0">
+ {activeListingStatus === 'completed' ? 'Completed' : 'Sold'}
+ </span>
+ )}
+ </div>
+ <p className="text-[10px] font-extrabold text-emerald-800 truncate">
+ {isActiveListingUnavailable
+ ? isListingSeller
+ ? 'Expired or paused — tap to open and renew'
+ : 'This listing is currently unavailable'
+ : formatPrice(
  activeConversation.listing?.price,
  activeConversation.listing?.priceType
  )}
@@ -3719,7 +3913,7 @@ export default function ChatPage() {
  />
  {inChatSearchQuery.trim() && (
  <span className="text-[11px] font-bold text-slate-500 tabular-nums shrink-0">
- {inChatMatches.length > 0 ? `${inChatMatchIdx + 1}/${inChatMatches.length}` : '0'}
+ {inChatMatches.length > 0 ? `${Math.min(inChatMatchIdx, inChatMatches.length - 1) + 1}/${inChatMatches.length}` : '0'}
  </span>
  )}
  <button
@@ -3796,7 +3990,7 @@ export default function ChatPage() {
  Tap a quick starter below or write your own message.
  </p>
  </div>
- {!isOtherUserBlocked && !isSenderLimitReached && !(isPending && amIReceiver) && (
+ {!isOtherUserBlocked && !isSenderLimitReached && !isDeclined && !(isPending && amIReceiver) && (
  <div className="flex flex-wrap items-center justify-center gap-1.5 max-w-sm">
  {getQuickStarters({
  isListingSeller,
@@ -3864,8 +4058,12 @@ export default function ChatPage() {
  const isSwipingThis = swipingMsgId === msg._id;
 
  const setMsgRef = (el) => {
- if (el && msg._id) {
- messageRefsMap.current.set(String(msg._id), el);
+ if (!msg._id) return;
+ const key = String(msg._id);
+ if (el) {
+ messageRefsMap.current.set(key, el);
+ } else {
+ messageRefsMap.current.delete(key);
  }
  };
 
@@ -4234,19 +4432,32 @@ export default function ChatPage() {
  </div>
 
  {isListingSeller ? (
- activeConversation?.listing?.status === 'sold' ? (
+ isActiveListingSold ? (
  <div className="flex items-center gap-1.5 px-3 py-1.5 rounded-xl bg-emerald-50 border border-emerald-200 text-[11px] font-bold text-emerald-800">
  <CheckCircle className="w-3.5 h-3.5 text-emerald-600 shrink-0" />
- <span>Listing Marked as Sold</span>
+ <span>
+ {activeConversation?.listing?.mode === 'service'
+ ? 'Service Marked as Completed'
+ : 'Listing Marked as Sold'}
+ </span>
  </div>
  ) : (
  <button
  type="button"
- onClick={() => handleMarkListingSold(activeConversation?.listing?._id)}
+ onClick={() =>
+ handleMarkListingSold(
+ activeConversation?.listing?._id,
+ activeConversation?.listing?.mode
+ )
+ }
  className="w-full py-2 px-3 rounded-xl bg-emerald-600 hover:bg-emerald-700 text-white text-xs font-bold transition flex items-center justify-center gap-1.5 cursor-pointer"
  >
  <CheckCircle className="w-3.5 h-3.5" />
- <span>Mark Listing as Sold</span>
+ <span>
+ {activeConversation?.listing?.mode === 'service'
+ ? 'Mark Service as Completed'
+ : 'Mark Listing as Sold'}
+ </span>
  </button>
  )
  ) : (
@@ -4423,7 +4634,7 @@ export default function ChatPage() {
  <div className="flex items-center gap-2 mt-2">
  {otherUserId && (
  <Link
- to={`/usr/${otherUserId}?review=1`}
+ to={`/usr/${otherUserId}?review=1${activeListingId ? `&listingId=${encodeURIComponent(activeListingId)}` : ''}`}
  className="flex-1 inline-flex items-center justify-center gap-1 py-1.5 rounded-xl bg-slate-900 hover:bg-slate-800 text-white font-bold transition"
  >
  <Star className="w-3.5 h-3.5" />
@@ -4625,6 +4836,15 @@ export default function ChatPage() {
  >
  Unblock
  </button>
+ </div>
+ ) : isDeclined ? (
+ <div className="p-4 bg-slate-50 border-t border-slate-200 text-center space-y-1 shrink-0">
+ <p className="text-xs font-bold text-slate-800">
+ Message request declined
+ </p>
+ <p className="text-[11px] text-slate-500">
+ This conversation is closed and no longer accepts new messages.
+ </p>
  </div>
  ) : isSenderLimitReached ? (
  <div className="p-4 bg-amber-50/80 border-t border-amber-200 text-center space-y-1 shrink-0">
@@ -5197,6 +5417,8 @@ export default function ChatPage() {
  ? 'Detecting GPS location...'
  : locationStatus === 'gps'
  ? 'GPS Active (Vetted spots nearby)'
+ : locationStatus === 'manual' && manualLocationInput.trim()
+ ? `Showing spots near ${manualLocationInput.trim()}`
  : locationStatus === 'denied'
  ? `GPS blocked - using ${activeConversation?.listing?.location?.city || user?.location?.city || 'Nigeria'}`
  : `Using city: ${activeConversation?.listing?.location?.city || user?.location?.city || 'Nigeria'}`}
@@ -5563,7 +5785,7 @@ export default function ChatPage() {
  <div className="truncate">
  <span className="font-bold block truncate">{activeConversation?.listing?.title || 'Item'}</span>
  <span className="text-[11px] text-brand-700">
- Asking Price: {formatPrice(activeConversation?.listing?.price)} • {activeConversation?.listing?.location?.city || 'Nigeria'}
+ Asking Price: {formatPrice(activeConversation?.listing?.price, activeConversation?.listing?.priceType)} • {activeConversation?.listing?.location?.city || 'Nigeria'}
  </span>
  </div>
  <span className="px-2.5 py-1 rounded-full bg-white text-brand-700 font-bold text-[10px] border border-brand-200 shrink-0 ml-2">

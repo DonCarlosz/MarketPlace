@@ -1,4 +1,5 @@
 import { attachBulkBatchCounts } from '../services/bulkBatchService.js';
+import { invalidateSellerStatsCache, invalidateListingsCache } from './listingController.js';
 import User from '../models/User.js';
 import Listing from '../models/Listing.js';
 import Review from '../models/Review.js';
@@ -81,6 +82,7 @@ export const getUserListings = async (req, res, next) => {
       status: 'active',
     })
       .sort({ createdAt: -1 })
+      .limit(100)
       .populate('seller', 'name avatar location isVerified')
       .lean();
     await attachBulkBatchCounts(listings);
@@ -163,7 +165,7 @@ export const submitReview = async (req, res, next) => {
     // One review per buyer, seller and listing (a repeat submission updates it)
     const duplicateFilter = { seller: sellerId, buyer: buyerId, listing: reviewListingId };
 
-    const existingReview = await Review.findOne(duplicateFilter);
+    let existingReview = await Review.findOne(duplicateFilter);
 
     const validRatingType = ['positive', 'neutral', 'negative'].includes(ratingType)
       ? ratingType
@@ -175,18 +177,20 @@ export const submitReview = async (req, res, next) => {
     const parsedPunct = Math.max(1, Math.min(5, Number(punctuality) || 3));
     const calculatedAverage = Math.round((parsedAccuracy + parsedComm + parsedPunct) / 3);
 
-    if (isNaN(parsedStars) || parsedStars < 1) {
+    if (!Number.isFinite(parsedStars) || parsedStars < 1) {
       parsedStars = calculatedAverage;
     }
 
     if (validRatingType === 'negative') {
-      parsedStars = Math.min(2, Math.min(parsedStars, calculatedAverage));
+      parsedStars = Math.max(1, Math.min(2, Math.min(parsedStars, calculatedAverage)));
     } else if (validRatingType === 'neutral') {
       parsedStars = Math.min(3, Math.max(2, parsedStars));
     } else if (validRatingType === 'positive') {
-      parsedStars = Math.max(4, parsedStars);
+      parsedStars = Math.min(5, Math.max(4, parsedStars));
     }
 
+    const cleanComment = comment.trim().slice(0, 1000);
+    let wasUpdate = Boolean(existingReview);
     let review;
     if (existingReview) {
       existingReview.ratingType = validRatingType;
@@ -194,20 +198,40 @@ export const submitReview = async (req, res, next) => {
       existingReview.itemAccuracy = parsedAccuracy;
       existingReview.communication = parsedComm;
       existingReview.punctuality = parsedPunct;
-      existingReview.comment = comment.trim().slice(0, 1000);
+      existingReview.comment = cleanComment;
       review = await existingReview.save();
     } else {
-      review = await Review.create({
-        seller: sellerId,
-        buyer: buyerId,
-        listing: reviewListingId,
-        ratingType: validRatingType,
-        stars: parsedStars,
-        itemAccuracy: parsedAccuracy,
-        communication: parsedComm,
-        punctuality: parsedPunct,
-        comment: comment.trim().slice(0, 1000),
-      });
+      try {
+        review = await Review.create({
+          seller: sellerId,
+          buyer: buyerId,
+          listing: reviewListingId,
+          ratingType: validRatingType,
+          stars: parsedStars,
+          itemAccuracy: parsedAccuracy,
+          communication: parsedComm,
+          punctuality: parsedPunct,
+          comment: cleanComment,
+        });
+      } catch (createErr) {
+        if (createErr?.code === 11000) {
+          existingReview = await Review.findOne(duplicateFilter);
+          if (existingReview) {
+            wasUpdate = true;
+            existingReview.ratingType = validRatingType;
+            existingReview.stars = parsedStars;
+            existingReview.itemAccuracy = parsedAccuracy;
+            existingReview.communication = parsedComm;
+            existingReview.punctuality = parsedPunct;
+            existingReview.comment = cleanComment;
+            review = await existingReview.save();
+          } else {
+            throw createErr;
+          }
+        } else {
+          throw createErr;
+        }
+      }
     }
 
     const populatedReview = await Review.findById(review._id)
@@ -227,11 +251,14 @@ export const submitReview = async (req, res, next) => {
       'detailedRatings.punctuality': stats.detailedRatings.punctuality,
     });
 
-    res.status(existingReview ? 200 : 201).json({
+    invalidateSellerStatsCache(sellerId);
+    invalidateListingsCache(reviewListingId);
+
+    res.status(wasUpdate ? 200 : 201).json({
       success: true,
-      updated: Boolean(existingReview),
+      updated: wasUpdate,
       review: populatedReview,
-      message: existingReview
+      message: wasUpdate
         ? 'Your previous feedback has been updated.'
         : 'Feedback submitted successfully.',
     });

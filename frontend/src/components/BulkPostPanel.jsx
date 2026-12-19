@@ -101,7 +101,19 @@ const placeOf = (l) => ({
 const samePlace = (a, b) =>
   ['city', 'neighborhood', 'state', 'lga'].every((k) => String(a?.[k] || '').trim() === String(b?.[k] || '').trim());
 
-export default function BulkPostPanel({ user, showToast, navigate, step, setStep, maxStep, setMaxStep, editBatchId = null, focusId = null }) {
+export default function BulkPostPanel({
+  user,
+  showToast,
+  navigate,
+  step,
+  setStep,
+  maxStep,
+  setMaxStep,
+  finished: controlledFinished,
+  setFinished: setControlledFinished,
+  editBatchId = null,
+  focusId = null,
+}) {
   const isEdit = Boolean(editBatchId);
   const [mode, setMode] = useState('new');
   const [items, setItems] = useState([]);
@@ -113,7 +125,9 @@ export default function BulkPostPanel({ user, showToast, navigate, step, setStep
   const [working, setWorking] = useState(false);
   const [termsAgreed, setTermsAgreed] = useState(isEdit);
   const [notice, setNotice] = useState('');
-  const [finished, setFinished] = useState(false);
+  const [localFinished, setLocalFinished] = useState(false);
+  const finished = typeof controlledFinished === 'boolean' ? controlledFinished : localFinished;
+  const setFinished = setControlledFinished || setLocalFinished;
   const batchIdRef = useRef(editBatchId || newBatchId());
 
   const defaultCity = user?.location?.city && user.location.city !== 'All Locations' ? user.location.city : '';
@@ -169,6 +183,7 @@ export default function BulkPostPanel({ user, showToast, navigate, step, setStep
             description: l.description || '',
             price: l.price !== undefined && l.price !== null ? String(l.price) : '',
             images: (l.images || []).map((img) => img.url),
+            itemSpecifics: l.itemSpecifics || {},
             place: lp,
             mode: l.mode,
           };
@@ -217,6 +232,25 @@ export default function BulkPostPanel({ user, showToast, navigate, step, setStep
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [loadingBatch]);
 
+  const handleModeChange = (nextMode) => {
+    setMode(nextMode);
+    const validCats = CATEGORIES_BY_MODE[nextMode] || [];
+    setItems((prev) =>
+      prev.map((it) => {
+        if (!it.category) return it;
+        const normalized = normalizeCategory(nextMode, it.category);
+        return { ...it, category: validCats.includes(normalized) ? normalized : '' };
+      })
+    );
+  };
+
+  // Delete newly uploaded (unpublished) photos from storage when removed from the draft batch
+  const cleanupOrphanUploadUrls = (urls = []) => {
+    const clean = [...new Set((urls || []).filter((u) => typeof u === 'string' && u.trim()))];
+    if (clean.length === 0) return;
+    API.delete('/upload', { data: { urls: clean } }).catch(() => {});
+  };
+
   const newPhotoCount = uploads.items.length;
   const addPhotos = (fileList) => {
     const room = MAX_PHOTOS - newPhotoCount;
@@ -224,6 +258,23 @@ export default function BulkPostPanel({ user, showToast, navigate, step, setStep
     if (files.length > room) setNotice(`Up to ${MAX_PHOTOS} photos at a time. Added the first ${Math.max(0, room)}.`);
     else setNotice('');
     if (room > 0) uploads.addFiles(files.slice(0, room));
+  };
+
+  const removeUploadedPhoto = (photoId) => {
+    const uploadItem = uploads.items.find((u) => u.id === photoId);
+    const orphanUrl = !uploadItem?.existing ? uploadItem?.image?.url : null;
+    uploads.remove(photoId);
+    const nextItems = items
+      .map((it) => ({ ...it, photoIds: it.photoIds.filter((pid) => pid !== photoId) }))
+      .filter((it) => it.photoIds.length > 0);
+    setItems(nextItems);
+    setSelected((prev) => prev.filter((id) => nextItems.some((it) => it.id === id)));
+    if (orphanUrl) {
+      const stillUsed = nextItems.some((it) =>
+        it.photoIds.some((pid) => photoById.get(pid)?.image?.url === orphanUrl)
+      );
+      if (!stillUsed) cleanupOrphanUploadUrls([orphanUrl]);
+    }
   };
 
   // Every uploaded photo becomes its own item unless the seller combines it (1 photo = 1 item)
@@ -240,13 +291,34 @@ export default function BulkPostPanel({ user, showToast, navigate, step, setStep
     setSelected([]);
   };
 
+  // Block leaving Step 1 via the stepper while photos are still uploading
+  useEffect(() => {
+    if (uploads.busy && step > 1) {
+      setStep(1);
+      setNotice('Please wait for your photos to finish uploading.');
+    }
+  }, [uploads.busy, step, setStep]);
+
+  // Reset stepper reachability when every photo is removed in create mode
+  useEffect(() => {
+    if (isEdit || loadingBatch || finished) return;
+    if (uploads.items.length === 0 && items.length === 0) {
+      if (maxStep > 1) setMaxStep(1);
+      if (step > 1) setStep(1);
+    }
+  }, [isEdit, loadingBatch, finished, uploads.items.length, items.length, maxStep, step, setMaxStep, setStep]);
+
   // Whichever way the seller moves forward (buttons or the stepper), new photos land as items
   useEffect(() => {
     if (step >= 2 && !loadingBatch) syncItems();
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [step, loadingBatch]);
+  }, [step, loadingBatch, uploadedDone]);
 
   const goToStep = (n) => {
+    if (n > 1 && uploads.busy) {
+      setNotice('Please wait for your photos to finish uploading.');
+      return;
+    }
     setStep(n);
     setMaxStep(Math.max(maxStep, n));
     setNotice('');
@@ -273,28 +345,63 @@ export default function BulkPostPanel({ user, showToast, navigate, step, setStep
 
   const combineSelected = () => {
     if (selected.length < 2) return;
-    setItems((prev) => {
-      const owner = prev.find((it) => it.id === selected[0]);
-      if (!owner) return prev;
-      const others = selected.slice(1).map((id) => prev.find((it) => it.id === id)).filter(Boolean);
-      const moving = others.flatMap((it) => it.photoIds);
-      const room = MAX_PER_ITEM - owner.photoIds.length;
-      if (moving.length > room) {
-        setNotice(`An item can have up to ${MAX_PER_ITEM} photos.`);
-        return prev;
-      }
-      const removed = others.filter((it) => it.listingId).map((it) => it.listingId);
-      if (removed.length) setRemovedListingIds((r) => [...new Set([...r, ...removed])]);
-      const otherIds = new Set(others.map((it) => it.id));
-      return prev
+    const owner = items.find((it) => it.id === selected[0]);
+    if (!owner) return;
+    const others = selected.slice(1).map((id) => items.find((it) => it.id === id)).filter(Boolean);
+    const moving = others.flatMap((it) => it.photoIds);
+    const room = MAX_PER_ITEM - owner.photoIds.length;
+    if (moving.length > room) {
+      setNotice(`An item can have up to ${MAX_PER_ITEM} photos.`);
+      return;
+    }
+    const removed = others.filter((it) => it.listingId).map((it) => it.listingId);
+    if (removed.length) setRemovedListingIds((r) => [...new Set([...r, ...removed])]);
+    const otherIds = new Set(others.map((it) => it.id));
+    setItems((prev) =>
+      prev
         .filter((it) => !otherIds.has(it.id))
-        .map((it) => (it.id === owner.id ? { ...it, photoIds: [...it.photoIds, ...moving] } : it));
-    });
+        .map((it) => (it.id === owner.id ? { ...it, photoIds: [...it.photoIds, ...moving] } : it))
+    );
+    setNotice('');
     setSelected([]);
   };
 
+  const removeItemsByIds = (idsToRemove = []) => {
+    const idSet = new Set(idsToRemove);
+    if (idSet.size === 0) return;
+    const targets = items.filter((x) => idSet.has(x.id));
+    if (targets.length === 0) return;
+
+    const remaining = items.filter((x) => !idSet.has(x.id));
+    const remainingUrls = new Set(
+      remaining.flatMap((it) => it.photoIds.map((pid) => photoById.get(pid)?.image?.url).filter(Boolean))
+    );
+
+    const listingIds = targets.filter((t) => t.listingId).map((t) => t.listingId);
+    if (listingIds.length > 0) {
+      setRemovedListingIds((r) => [...new Set([...r, ...listingIds])]);
+    }
+
+    const orphanUrls = [];
+    targets.forEach((t) => {
+      t.photoIds.forEach((pid) => {
+        const meta = photoById.get(pid);
+        if (!meta?.existing) {
+          if (meta?.image?.url && !remainingUrls.has(meta.image.url)) {
+            orphanUrls.push(meta.image.url);
+          }
+          uploads.remove(pid);
+        }
+      });
+    });
+
+    setItems(remaining);
+    setSelected((prev) => prev.filter((id) => !idSet.has(id)));
+    if (orphanUrls.length > 0) cleanupOrphanUploadUrls(orphanUrls);
+  };
+
   const removeSelected = () => {
-    selected.forEach((id) => removeItem(id));
+    removeItemsByIds(selected);
     setSelected([]);
   };
 
@@ -311,19 +418,30 @@ export default function BulkPostPanel({ user, showToast, navigate, step, setStep
     });
 
   const removeItem = (id) => {
-    const it = items.find((x) => x.id === id);
-    if (!it) return;
-    if (it.listingId) setRemovedListingIds((r) => [...new Set([...r, it.listingId])]);
-    it.photoIds.forEach((pid) => {
-      if (!photoById.get(pid)?.existing) uploads.remove(pid);
-    });
-    setItems((prev) => prev.filter((x) => x.id !== id));
+    removeItemsByIds([id]);
   };
 
-  const removePhotoFromItem = (itemId, photoId) =>
-    setItems((prev) =>
-      prev.map((it) => (it.id === itemId && it.photoIds.length > 1 ? { ...it, photoIds: it.photoIds.filter((p) => p !== photoId) } : it))
+  const removePhotoFromItem = (itemId, photoId) => {
+    const target = items.find((it) => it.id === itemId);
+    if (!target || target.photoIds.length <= 1) return;
+    const meta = photoById.get(photoId);
+    const nextItems = items.map((it) =>
+      it.id === itemId && it.photoIds.length > 1
+        ? { ...it, photoIds: it.photoIds.filter((p) => p !== photoId) }
+        : it
     );
+    if (!meta?.existing) {
+      const url = meta?.image?.url;
+      uploads.remove(photoId);
+      if (url) {
+        const stillUsed = nextItems.some((it) =>
+          it.photoIds.some((pid) => photoById.get(pid)?.image?.url === url)
+        );
+        if (!stillUsed) cleanupOrphanUploadUrls([url]);
+      }
+    }
+    setItems(nextItems);
+  };
 
   const setCover = (itemId, photoId) =>
     setItems((prev) =>
@@ -425,6 +543,7 @@ export default function BulkPostPanel({ user, showToast, navigate, step, setStep
       o.description !== it.description.trim() ||
       String(o.price) !== String(it.price).trim() ||
       o.images.join('|') !== now.images.map((i) => i.url).join('|') ||
+      JSON.stringify(o.itemSpecifics || {}) !== JSON.stringify(now.itemSpecifics || {}) ||
       !samePlace(o.place, effectivePlace(it))
     );
   };
@@ -514,6 +633,7 @@ export default function BulkPostPanel({ user, showToast, navigate, step, setStep
             description: saved.description,
             price: String(saved.price),
             images: (saved.images || []).map((img) => img.url),
+            itemSpecifics: saved.itemSpecifics || {},
             place: placeOf(saved),
             mode: saved.mode,
           },
@@ -528,26 +648,32 @@ export default function BulkPostPanel({ user, showToast, navigate, step, setStep
     }
     // Removals go last, after photos have moved to the items that keep them
     let removedOk = 0;
-    if (isEdit && !stopReason) {
-      for (const id of removedListingIds) {
-        try {
-          await API.delete(`/listings/${id}`);
-          removedOk += 1;
-        } catch {
-          // Keep it in the list so the next save retries
+    const failedRemovals = [];
+    if (isEdit && removedListingIds.length > 0) {
+      if (stopReason) {
+        failedRemovals.push(...removedListingIds);
+      } else {
+        for (const id of removedListingIds) {
+          try {
+            await API.delete(`/listings/${id}`);
+            removedOk += 1;
+          } catch {
+            // Keep failed deletions in state so the next save retries them
+            failedRemovals.push(id);
+          }
         }
+        setRemovedListingIds(failedRemovals);
       }
-      if (removedOk) setRemovedListingIds([]);
     }
     setWorking(false);
     if (okCount || removedOk) clearRouteCaches();
 
-    const failedNow = targets.length - okCount;
+    const failedNow = targets.length - okCount + failedRemovals.length;
     if (isEdit) {
       if (failedNow === 0) {
         showToast('Batch saved.', 'success');
         setItems((prev) => prev.map((it) => (it.status === 'done' ? { ...it, status: 'idle' } : it)));
-      } else showToast(`${okCount} saved. ${failedNow} need attention.`, 'error');
+      } else showToast(`${okCount + removedOk} saved. ${failedNow} need attention.`, 'error');
     } else if (failedNow === 0 && okCount > 0) {
       setFinished(true);
       showToast(`${okCount} listing${okCount === 1 ? ' is' : 's are'} live.`, 'success');
@@ -637,34 +763,61 @@ export default function BulkPostPanel({ user, showToast, navigate, step, setStep
                   {isEdit ? 'Applies to every item' : 'Bulk post is for physical goods'}
                 </span>
               </div>
-              <ModeCards modes={['second-hand', 'new']} value={mode} onChange={setMode} />
+              <ModeCards modes={['second-hand', 'new']} value={mode} onChange={handleModeChange} />
             </div>
 
             <div className={sectionCls}>
               <div className="flex items-start justify-between gap-3">
                 <div className="min-w-0 flex-1">
                   <label className={labelCls}>
-                    {isEdit ? 'Add photos for new items' : `Photos (${uploads.items.length}/${MAX_PHOTOS})`}
+                    {isEdit
+                      ? `Batch Photos (${liveItems.reduce((sum, it) => sum + it.photoIds.filter((pid) => photoById.get(pid)?.existing).length, 0)} saved${uploads.items.length ? ` + ${uploads.items.length} new` : ''})`
+                      : `Photos (${uploads.items.length}/${MAX_PHOTOS})`}
                   </label>
                   <p className="text-[11px] text-slate-500 mt-0.5">
-                    Each photo becomes its own listing. You can combine photos of the same item in the next step.
+                    {isEdit
+                      ? 'Your existing batch photos stay intact. Add new photos here to include more items, then group or review details.'
+                      : 'Each photo becomes its own listing. You can combine photos of the same item in the next step.'}
                   </p>
                 </div>
-                {uploadedDone.length > 0 && (
+                {(uploadedDone.length > 0 || (isEdit && liveItems.length > 0)) && (
                   <span className="inline-flex items-center shrink-0 whitespace-nowrap text-xs font-bold text-emerald-700 bg-emerald-50 px-2.5 py-0.5 rounded-full border border-emerald-200">
-                    {uploadedDone.length} added
+                    {isEdit
+                      ? `${liveItems.length} ${liveItems.length === 1 ? 'item' : 'items'}${uploadedDone.length ? ` · +${uploadedDone.length}` : ''}`
+                      : `${uploadedDone.length} added`}
                   </span>
                 )}
               </div>
 
               <div className="grid grid-cols-3 sm:grid-cols-4 md:grid-cols-6 gap-3">
+                {isEdit &&
+                  liveItems.flatMap((it) =>
+                    it.photoIds
+                      .filter((pid) => photoById.get(pid)?.existing)
+                      .map((pid) => {
+                        const ex = photoById.get(pid);
+                        if (!ex) return null;
+                        return (
+                          <div
+                            key={pid}
+                            className="relative aspect-square rounded-2xl overflow-hidden border-2 border-slate-200 bg-slate-100"
+                            title={it.title || 'Existing batch photo'}
+                          >
+                            <img src={ex.previewUrl || resolveMediaUrl(ex.image?.url)} alt="" className="w-full h-full object-cover" />
+                            <span className="absolute bottom-1 left-1 bg-slate-900/75 text-white text-[9px] font-bold px-1.5 py-0.5 rounded">
+                              Saved
+                            </span>
+                          </div>
+                        );
+                      })
+                  )}
                 {uploads.items.map((it) =>
                   it.status === 'done' ? (
                     <div key={it.id} className="relative aspect-square rounded-2xl overflow-hidden border-2 border-slate-200">
-                      <img src={it.previewUrl} alt="" className="w-full h-full object-cover" />
+                      <img src={it.previewUrl || resolveMediaUrl(it.image?.url)} alt="" className="w-full h-full object-cover" />
                       <button
                         type="button"
-                        onClick={() => uploads.remove(it.id)}
+                        onClick={() => removeUploadedPhoto(it.id)}
                         title="Remove photo"
                         className="absolute top-1.5 right-1.5 p-1 bg-slate-900/80 hover:bg-rose-600 text-white rounded-full transition cursor-pointer"
                       >
@@ -672,7 +825,7 @@ export default function BulkPostPanel({ user, showToast, navigate, step, setStep
                       </button>
                     </div>
                   ) : (
-                    <UploadTile key={it.id} item={it} onRetry={uploads.retry} onRemove={uploads.remove} />
+                    <UploadTile key={it.id} item={it} onRetry={uploads.retry} onRemove={removeUploadedPhoto} />
                   )
                 )}
                 {uploads.items.length < MAX_PHOTOS && (

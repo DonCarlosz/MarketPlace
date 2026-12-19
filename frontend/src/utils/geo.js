@@ -21,7 +21,7 @@ export const NIGERIAN_CITIES = {
   lekki: { city: 'Lekki', state: 'Lagos', coordinates: [3.5852, 6.4698] },
   yaba: { city: 'Yaba', state: 'Lagos', coordinates: [3.3784, 6.5095] },
   surulere: { city: 'Surulere', state: 'Lagos', coordinates: [3.3581, 6.4969] },
-  victoria_island: { city: 'Victoria Island', state: 'Lagos', coordinates: [3.4246, 6.4281] },
+  'victoria island': { city: 'Victoria Island', state: 'Lagos', coordinates: [3.4246, 6.4281] },
 
   // Abuja (FCT)
   abuja: { city: 'Abuja', state: 'FCT', coordinates: [7.4951, 9.0579] },
@@ -92,12 +92,31 @@ export const NIGERIAN_CITY_LIST = [
   'Akure',
 ];
 
-export const resolveCityCoordinates = (cityName) => {
-  if (!cityName || typeof cityName !== 'string') return [3.3792, 6.5244];
-  const normalized = cityName.trim().toLowerCase().replace(/[^a-z0-9 ]/g, '');
+const SORTED_CITY_ENTRIES = Object.entries(NIGERIAN_CITIES).sort(
+  ([a], [b]) => b.length - a.length
+);
 
-  for (const [key, data] of Object.entries(NIGERIAN_CITIES)) {
-    if (normalized.includes(key) || key.includes(normalized)) {
+const normalizeCityText = (cityName) => {
+  if (!cityName || typeof cityName !== 'string') return '';
+  return cityName
+    .toLowerCase()
+    .replace(/[_-]+/g, ' ')
+    .replace(/[^a-z0-9 ]/g, ' ')
+    .replace(/\s+/g, ' ')
+    .trim();
+};
+
+export const resolveCityCoordinates = (cityName) => {
+  const normalized = normalizeCityText(cityName);
+  if (normalized.length < 3) return [3.3792, 6.5244];
+
+  if (Object.hasOwn(NIGERIAN_CITIES, normalized)) {
+    return NIGERIAN_CITIES[normalized].coordinates;
+  }
+
+  const padded = ` ${normalized} `;
+  for (const [key, data] of SORTED_CITY_ENTRIES) {
+    if (padded.includes(` ${key} `)) {
       return data.coordinates;
     }
   }
@@ -106,26 +125,34 @@ export const resolveCityCoordinates = (cityName) => {
 };
 
 export const calculateDistanceKm = (lon1, lat1, lon2, lat2) => {
+  if (lon1 == null || lat1 == null || lon2 == null || lat2 == null) {
+    return null;
+  }
+  const nLon1 = Number(lon1);
+  const nLat1 = Number(lat1);
+  const nLon2 = Number(lon2);
+  const nLat2 = Number(lat2);
   if (
-    lon1 === undefined ||
-    lat1 === undefined ||
-    lon2 === undefined ||
-    lat2 === undefined ||
-    (lon1 === 0 && lat1 === 0) ||
-    (lon2 === 0 && lat2 === 0)
+    !Number.isFinite(nLon1) ||
+    !Number.isFinite(nLat1) ||
+    !Number.isFinite(nLon2) ||
+    !Number.isFinite(nLat2) ||
+    (nLon1 === 0 && nLat1 === 0) ||
+    (nLon2 === 0 && nLat2 === 0)
   ) {
     return null;
   }
 
   const R = 6371;
-  const dLat = ((lat2 - lat1) * Math.PI) / 180;
-  const dLon = ((lon2 - lon1) * Math.PI) / 180;
-  const a =
+  const dLat = ((nLat2 - nLat1) * Math.PI) / 180;
+  const dLon = ((nLon2 - nLon1) * Math.PI) / 180;
+  const rawA =
     Math.sin(dLat / 2) * Math.sin(dLat / 2) +
-    Math.cos((lat1 * Math.PI) / 180) *
-      Math.cos((lat2 * Math.PI) / 180) *
+    Math.cos((nLat1 * Math.PI) / 180) *
+      Math.cos((nLat2 * Math.PI) / 180) *
       Math.sin(dLon / 2) *
       Math.sin(dLon / 2);
+  const a = Math.min(1, Math.max(0, rawA));
   const c = 2 * Math.atan2(Math.sqrt(a), Math.sqrt(1 - a));
   return Math.round(R * c);
 };
@@ -144,8 +171,8 @@ export const clampRadiusKm = (value) => {
 };
 
 const exactCity = (name) => {
-  const key = String(name || '').trim().toLowerCase().replace(/[^a-z0-9 ]/g, '');
-  return key && NIGERIAN_CITIES[key] ? NIGERIAN_CITIES[key].coordinates : null;
+  const key = normalizeCityText(name);
+  return key && Object.hasOwn(NIGERIAN_CITIES, key) ? NIGERIAN_CITIES[key].coordinates : null;
 };
 
 /**

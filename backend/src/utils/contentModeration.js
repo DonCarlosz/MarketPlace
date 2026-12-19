@@ -151,37 +151,63 @@ const isNegated = (text, matchIndex) => {
   return NEGATION_RE.test(clause);
 };
 
+const clampContextToSentence = (text, matchIndex, matchLength) => {
+  const rawStart = Math.max(0, matchIndex - CONTEXT_WINDOW);
+  const rawEnd = Math.min(text.length, matchIndex + matchLength + CONTEXT_WINDOW);
+  const before = text.slice(rawStart, matchIndex);
+  const after = text.slice(matchIndex + matchLength, rawEnd);
+
+  const prevStop = Math.max(
+    before.lastIndexOf('.'),
+    before.lastIndexOf('!'),
+    before.lastIndexOf('?'),
+    before.lastIndexOf('\n'),
+    before.lastIndexOf(';')
+  );
+  const nextStopCandidates = ['.', '!', '?', '\n', ';']
+    .map((ch) => after.indexOf(ch))
+    .filter((i) => i !== -1);
+  const nextStop = nextStopCandidates.length ? Math.min(...nextStopCandidates) : after.length;
+
+  const left = prevStop >= 0 ? before.slice(prevStop + 1) : before;
+  const right = after.slice(0, nextStop);
+  return `${left}${text.slice(matchIndex, matchIndex + matchLength)}${right}`;
+};
+
 /**
  * Check one or more text fields for prohibited content.
  * @returns {{ allowed: true } | { allowed: false, category: string, label: string, message: string, match: string }}
  */
 export const moderateListingText = (...fields) => {
-  const text = normalizeModerationText(fields.filter((f) => typeof f === 'string' && f.trim()).join(' . '));
-  if (!text) return { allowed: true };
+  const segments = fields
+    .flat(2)
+    .filter((f) => typeof f === 'string' && f.trim())
+    .map((f) => normalizeModerationText(f))
+    .filter(Boolean);
+  if (segments.length === 0) return { allowed: true };
 
-  for (const rule of RULES) {
-    rule.pattern.lastIndex = 0;
-    let m;
-    while ((m = rule.pattern.exec(text)) !== null) {
-      if (m[0].length === 0) {
-        rule.pattern.lastIndex += 1;
-        continue;
+  for (const text of segments) {
+    for (const rule of RULES) {
+      rule.pattern.lastIndex = 0;
+      let m;
+      while ((m = rule.pattern.exec(text)) !== null) {
+        if (m[0].length === 0) {
+          rule.pattern.lastIndex += 1;
+          continue;
+        }
+        const windowText = clampContextToSentence(text, m.index, m[0].length);
+        if (rule.unless && rule.unless.test(windowText)) continue;
+        if (isNegated(text, m.index)) continue;
+
+        const meta = MODERATION_CATEGORIES[rule.category];
+        return {
+          allowed: false,
+          category: rule.category,
+          label: meta.label,
+          message: meta.message,
+          match: m[0],
+        };
       }
-      const windowText = text.slice(
-        Math.max(0, m.index - CONTEXT_WINDOW),
-        m.index + m[0].length + CONTEXT_WINDOW
-      );
-      if (rule.unless && rule.unless.test(windowText)) continue;
-      if (isNegated(text, m.index)) continue;
-
-      const meta = MODERATION_CATEGORIES[rule.category];
-      return {
-        allowed: false,
-        category: rule.category,
-        label: meta.label,
-        message: meta.message,
-        match: m[0],
-      };
     }
   }
 

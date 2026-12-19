@@ -8,7 +8,37 @@ export const FOLLOW_UP_AFTER_MS = 60 * 60 * 1000;
 
 const DAY_MS = 24 * 60 * 60 * 1000;
 const str = (v, max) => (typeof v === 'string' ? v.trim().slice(0, max) : '');
-const num = (v) => (Number.isFinite(Number(v)) && v !== null && v !== '' ? Number(v) : undefined);
+const num = (v) => {
+  if (v === null || v === undefined || typeof v === 'boolean' || Array.isArray(v)) return undefined;
+  if (typeof v === 'string' && !v.trim()) return undefined;
+  const n = Number(v);
+  return Number.isFinite(n) ? n : undefined;
+};
+
+const ALLOWED_MAP_HOSTS = new Set([
+  'maps.google.com',
+  'www.google.com',
+  'google.com',
+  'maps.app.goo.gl',
+  'goo.gl',
+  'maps.apple.com',
+  'www.openstreetmap.org',
+  'openstreetmap.org',
+  'osm.org',
+]);
+
+const sanitizeMapUrl = (raw) => {
+  const candidate = str(raw, 500);
+  if (!candidate) return '';
+  try {
+    const parsed = new URL(candidate);
+    if (parsed.protocol !== 'https:') return '';
+    if (!ALLOWED_MAP_HOSTS.has(parsed.hostname.toLowerCase())) return '';
+    return parsed.toString();
+  } catch {
+    return '';
+  }
+};
 
 // Legacy proposals (before G16) have no status and behave as "proposed"
 export const meetupStatusOf = (meetup) =>
@@ -28,14 +58,13 @@ export const parseScheduledFor = (value, now = new Date()) => {
 export const sanitizeMeetupInput = (meetup = {}, now = new Date()) => {
   const lat = num(meetup.lat);
   const lng = num(meetup.lng);
-  const mapUrl = str(meetup.mapUrl, 500);
   return {
     spotName: str(meetup.spotName, 120),
     spotType: str(meetup.spotType, 60),
     address: str(meetup.address, 200),
     spaceTag: str(meetup.spaceTag, 80),
     plainDescription: str(meetup.plainDescription, 300),
-    mapUrl: /^https:\/\//i.test(mapUrl) ? mapUrl : '',
+    mapUrl: sanitizeMapUrl(meetup.mapUrl),
     distance: str(meetup.distance, 40),
     ...(lat !== undefined && Math.abs(lat) <= 90 ? { lat } : {}),
     ...(lng !== undefined && Math.abs(lng) <= 180 ? { lng } : {}),

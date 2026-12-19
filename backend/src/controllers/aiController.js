@@ -59,6 +59,16 @@ export const chatWithAssistantController = async (req, res, next) => {
   }
 };
 
+const ALLOWED_AI_IMAGE_MIMES = new Set([
+  'image/jpeg',
+  'image/jpg',
+  'image/png',
+  'image/webp',
+  'image/gif',
+  'image/heic',
+  'image/heif',
+]);
+
 /**
  * @route   POST /api/ai/draft-listing
  * @desc    Listing Wizard Co-Pilot: Auto-draft titles, descriptions, categories, and price corridors
@@ -66,28 +76,40 @@ export const chatWithAssistantController = async (req, res, next) => {
  */
 export const draftListingController = async (req, res, next) => {
   try {
-    const { prompt, category, mode, imageBase64, mimeType } = req.body;
+    const { prompt, category, mode, imageBase64, mimeType } = req.body || {};
 
-    if (!prompt && !imageBase64) {
+    const cleanPrompt = typeof prompt === 'string' ? prompt.trim().slice(0, 1500) : '';
+    const cleanImage = typeof imageBase64 === 'string' ? imageBase64.trim() : '';
+
+    if (!cleanPrompt && !cleanImage) {
       return res.status(400).json({
         success: false,
-        message: 'Please provide either item notes/description or an image to analyze.',
+        message: 'Please provide either text notes/description or an image to analyze.',
       });
     }
 
-    if (typeof imageBase64 === 'string' && imageBase64.length > 4 * 1024 * 1024) {
+    if (cleanImage.length > 4 * 1024 * 1024) {
       return res.status(400).json({
         success: false,
         message: 'Image payload is too large for AI analysis. Please use a smaller image.',
       });
     }
 
+    const normalizedMime = typeof mimeType === 'string' ? mimeType.split(';')[0].trim().toLowerCase() : '';
+    const safeMime = ALLOWED_AI_IMAGE_MIMES.has(normalizedMime) ? normalizedMime : null;
+    if (cleanImage && !safeMime) {
+      return res.status(400).json({
+        success: false,
+        message: 'Unsupported image format for AI analysis. Please use JPG, PNG, WebP, or HEIC.',
+      });
+    }
+
     const draft = await draftListingCoPilot({
-      prompt: typeof prompt === 'string' ? prompt.trim().slice(0, 1500) : '',
+      prompt: cleanPrompt,
       category: typeof category === 'string' ? category.trim().slice(0, 80) : '',
       mode: ['second-hand', 'new', 'service'].includes(mode) ? mode : 'second-hand',
-      imageBase64: typeof imageBase64 === 'string' ? imageBase64 : null,
-      mimeType: typeof mimeType === 'string' && mimeType.startsWith('image/') ? mimeType : null,
+      imageBase64: cleanImage || null,
+      mimeType: cleanImage ? safeMime : null,
     });
 
     res.json({

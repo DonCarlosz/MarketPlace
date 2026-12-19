@@ -1,7 +1,12 @@
-import React, { useState, useEffect } from 'react';
+import React, { useState, useEffect, useRef } from 'react';
 import { useParams, useNavigate, Link, useSearchParams } from 'react-router-dom';
 import API, { resolveMediaUrl, optimizeImageUrl } from '../services/api';
-import { listingDetailCache } from '../utils/routeCache';
+import {
+ listingDetailCache,
+ marketListingsCache,
+ landingRouteCache,
+ profileRouteCache,
+} from '../utils/routeCache';
 import { useAuth } from '../context/AuthContext';
 import { useFavorites } from '../context/FavoritesContext';
 import { useToast } from '../context/ToastContext';
@@ -65,6 +70,7 @@ export default function ListingDetailPage() {
  // Other active items from the same Bulk post (the seller's "drop")
  const [batchItems, setBatchItems] = useState(() => cachedItem?.batchItems || []);
  const [loading, setLoading] = useState(() => !cachedItem);
+ const [unavailableReason, setUnavailableReason] = useState(null); // 'unavailable' | 'not-found' | null
 
  const sellerId = (listing?.seller?._id || listing?.seller?.id || listing?.seller)?.toString();
  const isOwnListing = Boolean(currentUserId && sellerId && currentUserId === sellerId);
@@ -84,6 +90,7 @@ export default function ListingDetailPage() {
  const [reportModalOpen, setReportModalOpen] = useState(false);
  const [reportReason, setReportReason] = useState('spam');
  const [reportDetails, setReportDetails] = useState('');
+ const [reportSubmitting, setReportSubmitting] = useState(false);
  const [reportSuccess, setReportSuccess] = useState(false);
  const [actionLoading, setActionLoading] = useState(false);
  const [shareFeedback, setShareFeedback] = useState(false);
@@ -95,6 +102,18 @@ export default function ListingDetailPage() {
  const [safetyLang] = useSafetyLang();
  const sc = safetyCopy(safetyLang);
  const [searchParams, setSearchParams] = useSearchParams();
+
+ const offerRedirectTimerRef = useRef(null);
+ const reportTimerRef = useRef(null);
+ const shareTimerRef = useRef(null);
+
+ useEffect(() => {
+ return () => {
+ if (offerRedirectTimerRef.current) clearTimeout(offerRedirectTimerRef.current);
+ if (reportTimerRef.current) clearTimeout(reportTimerRef.current);
+ if (shareTimerRef.current) clearTimeout(shareTimerRef.current);
+ };
+ }, []);
 
  // Deep link from chat "Report an issue": /listing/:id?report=1 opens the report sheet once
  useEffect(() => {
@@ -125,6 +144,9 @@ export default function ListingDetailPage() {
  if (res.data?.success) {
  setListing((prev) => (prev ? { ...prev, status: nextStatus } : prev));
  listingDetailCache.delete(listing._id);
+ marketListingsCache.clear();
+ landingRouteCache.clear();
+ profileRouteCache.clear();
  }
  } catch (err) {
  showToast(err.response?.data?.message || 'Could not update listing status.', 'error');
@@ -166,7 +188,8 @@ export default function ListingDetailPage() {
  await navigator.clipboard.writeText(text);
  setShareFeedback(true);
  showToast('Link copied.', 'success');
- setTimeout(() => setShareFeedback(false), 2000);
+ if (shareTimerRef.current) clearTimeout(shareTimerRef.current);
+ shareTimerRef.current = setTimeout(() => setShareFeedback(false), 2000);
  setShareSheetOpen(false);
  } catch {
  showToast('Could not copy the link.', 'error');
@@ -194,6 +217,10 @@ export default function ListingDetailPage() {
  }, [listing]);
 
  useEffect(() => {
+ setSelectedImageIndex(0);
+ setLightboxOpen(false);
+ setUnavailableReason(null);
+
  const cached = id ? listingDetailCache.get(id) : null;
  const isFreshHit = id ? listingDetailCache.isFresh(id, 45000) : false;
 
@@ -207,6 +234,7 @@ export default function ListingDetailPage() {
  return undefined;
  }
  } else {
+ setListing(null);
  setBatchItems([]);
  setLoading(true);
  }
@@ -222,6 +250,7 @@ export default function ListingDetailPage() {
  setListing(fetchedListing);
  setSellerStats(fetchedStats);
  setBatchItems(fetchedBatch);
+ setUnavailableReason(null);
 
  // Use backend-bundled relatedListings (single round-trip! Eliminates 3s sequential waterfall)
  let related = Array.isArray(res.data.relatedListings) ? res.data.relatedListings : null;
@@ -251,7 +280,16 @@ export default function ListingDetailPage() {
  }
  }
  } catch (err) {
- if (!cancelled) console.error('Error loading listing detail:', err);
+ if (!cancelled) {
+ const status = err?.response?.status;
+ const code = err?.response?.data?.code;
+ if (status === 404) {
+ listingDetailCache.delete(id);
+ setListing(null);
+ setUnavailableReason(code === 'listing_unavailable' ? 'unavailable' : 'not-found');
+ }
+ console.error('Error loading listing detail:', err);
+ }
  } finally {
  if (!cancelled) setLoading(false);
  }
@@ -341,7 +379,8 @@ export default function ListingDetailPage() {
  });
 
  setOfferSuccess(true);
- setTimeout(() => {
+ if (offerRedirectTimerRef.current) clearTimeout(offerRedirectTimerRef.current);
+ offerRedirectTimerRef.current = setTimeout(() => {
  setOfferModalOpen(false);
  setOfferSuccess(false);
  navigate(`/messages?conversationId=${conversationId}`);
@@ -356,11 +395,13 @@ export default function ListingDetailPage() {
 
  const handleReportSubmit = async (e) => {
  e.preventDefault();
+ if (reportSubmitting) return;
  if (!user) {
  openAuthModal('login');
  return;
  }
 
+ setReportSubmitting(true);
  try {
  await API.post('/reports', {
  targetType: 'listing',
@@ -369,13 +410,16 @@ export default function ListingDetailPage() {
  details: reportDetails,
  });
  setReportSuccess(true);
- setTimeout(() => {
+ if (reportTimerRef.current) clearTimeout(reportTimerRef.current);
+ reportTimerRef.current = setTimeout(() => {
  setReportModalOpen(false);
  setReportSuccess(false);
  setReportDetails('');
  }, 2000);
- } catch {
- showToast('Failed to submit report.', 'error');
+ } catch (err) {
+ showToast(err.response?.data?.message || 'Failed to submit report.', 'error');
+ } finally {
+ setReportSubmitting(false);
  }
  };
 
@@ -388,10 +432,17 @@ export default function ListingDetailPage() {
  }
 
  if (!listing) {
+ const isUnavailable = unavailableReason === 'unavailable';
  return (
- <div className="min-h-screen bg-slate-50 flex flex-col items-center justify-center p-4">
- <h2 className="text-xl font-bold text-slate-800">Listing Not Found</h2>
- <p className="text-sm text-slate-500 mt-1 mb-4">This listing may have been sold or removed.</p>
+ <div className="min-h-screen bg-slate-50 flex flex-col items-center justify-center p-4 text-center">
+ <h2 className="text-xl font-bold text-slate-800">
+ {isUnavailable ? 'Listing Unavailable' : 'Listing Not Found'}
+ </h2>
+ <p className="text-sm text-slate-500 mt-1 mb-4 max-w-sm">
+ {isUnavailable
+ ? 'This listing has expired or is currently paused by the seller and is no longer visible on the marketplace.'
+ : 'This listing may have been sold or removed.'}
+ </p>
  <Link to="/market" className="px-5 py-2.5 bg-brand-600 text-white text-xs font-bold rounded-xl ">
  Back to Browse Market
  </Link>
@@ -914,7 +965,9 @@ export default function ListingDetailPage() {
 
  <dl className="grid grid-cols-2 sm:grid-cols-3 gap-x-4 gap-y-3 text-xs border-t border-slate-100 pt-3">
  <div>
- <dt className="text-slate-400 font-medium">Condition</dt>
+ <dt className="text-slate-400 font-medium">
+ {listing.mode === 'service' ? 'Listing Type' : 'Condition'}
+ </dt>
  <dd className="font-bold text-slate-800 capitalize mt-0.5">
  {listing.mode === 'service'
  ? 'Professional Service'
@@ -930,15 +983,23 @@ export default function ListingDetailPage() {
  </div>
 
  <div>
- <dt className="text-slate-400 font-medium">Fulfillment</dt>
+ <dt className="text-slate-400 font-medium">
+ {listing.mode === 'service' ? 'Service Format' : 'Fulfillment'}
+ </dt>
  <dd className="font-bold text-emerald-700 mt-0.5">
- {listing.allowsDelivery ? 'Meetup & Local Delivery' : 'Direct Meetup'}
+ {listing.mode === 'service'
+ ? listing.serviceType || 'Local Service'
+ : listing.allowsDelivery
+ ? 'Meetup & Local Delivery'
+ : 'Direct Meetup'}
  </dd>
  </div>
 
  <div>
  <dt className="text-slate-400 font-medium">Payment Model</dt>
- <dd className="font-bold text-slate-800 mt-0.5">Inspect Before Paying</dd>
+ <dd className="font-bold text-slate-800 mt-0.5">
+ {listing.mode === 'service' ? 'Pay After Inspection / Milestones' : 'Inspect Before Paying'}
+ </dd>
  </div>
 
  <div>
@@ -1006,24 +1067,28 @@ export default function ListingDetailPage() {
  {/* Description Body */}
  <div className="pt-4 border-t border-slate-100">
  <h4 className="text-xs font-bold text-slate-400 uppercase tracking-wider mb-2">
- Seller Description
+ {listing.mode === 'service' ? 'Service Description' : 'Seller Description'}
  </h4>
  <p className="text-xs sm:text-sm text-slate-700 whitespace-pre-line leading-relaxed">
  {listing.description}
  </p>
  </div>
 
- {/* Preferred Meetup Guidance */}
+ {/* Preferred Meetup Guidance / Service Area Note */}
+ {(listing.mode !== 'service' || Boolean(listing.preferredMeetup)) && (
  <div className="pt-4 border-t border-slate-100 space-y-1">
  <h4 className="text-xs font-bold text-emerald-800 flex items-center gap-1.5">
  <MapPin className="w-4 h-4 text-emerald-600 shrink-0" />
- <span>Seller's Preferred Meetup Spot</span>
+ <span>
+ {listing.mode === 'service' ? 'Service Area / Location Note' : "Seller's Preferred Meetup Spot"}
+ </span>
  </h4>
  <p className="text-xs text-slate-600 leading-relaxed">
  {listing.preferredMeetup ||
  'Public meetup location (busy shopping plaza, supermarket parking, mall entrance, or bank security post).'}
  </p>
  </div>
+ )}
  </section>
  </div>
 
@@ -1223,6 +1288,9 @@ export default function ListingDetailPage() {
  onSold={() => {
  setListing((prev) => (prev ? { ...prev, status: 'sold' } : prev));
  listingDetailCache.delete(listing._id);
+ marketListingsCache.clear();
+ landingRouteCache.clear();
+ profileRouteCache.clear();
  }}
  />
 
@@ -1307,9 +1375,10 @@ export default function ListingDetailPage() {
  </button>
  <button
  type="submit"
- className="px-4 py-2 bg-rose-600 hover:bg-rose-700 text-white text-xs font-semibold rounded-xl cursor-pointer"
+ disabled={reportSubmitting}
+ className="px-4 py-2 bg-rose-600 hover:bg-rose-700 disabled:opacity-50 text-white text-xs font-semibold rounded-xl cursor-pointer"
  >
- Submit Report
+ {reportSubmitting ? 'Submitting...' : 'Submit Report'}
  </button>
  </div>
  </form>

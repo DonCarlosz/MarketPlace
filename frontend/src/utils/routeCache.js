@@ -90,6 +90,7 @@ const createPersistedCache = (namespace, maxEntries = 30, { snapshotEntries = 0,
   const store = new Map();
   const timestamps = new Map();
   const listeners = new Set();
+  let generation = 0;
 
   // Synchronous first paint from the localStorage snapshot (stale: revalidated in background)
   if (snapshotEntries > 0) {
@@ -114,8 +115,10 @@ const createPersistedCache = (namespace, maxEntries = 30, { snapshotEntries = 0,
 
   // Hydrate asynchronously from IndexedDB once on startup without blocking initial paint
   if (typeof indexedDB !== 'undefined') {
+    const initGeneration = generation;
     idbGet(`${IDB_PREFIX}${namespace}`)
       .then((record) => {
+        if (generation !== initGeneration) return;
         if (!record || !Array.isArray(record.entries)) return;
         if (record.savedAt && Date.now() - record.savedAt > CACHE_TTL_MS) {
           idbDel(`${IDB_PREFIX}${namespace}`).catch(() => {});
@@ -171,11 +174,17 @@ const createPersistedCache = (namespace, maxEntries = 30, { snapshotEntries = 0,
       timestamps.delete(key);
       if (store.delete(key)) {
         scheduleIdbWrite(namespace, store);
+        if (snapshotEntries > 0) scheduleSnapshotWrite(namespace, store, snapshotEntries, trimSnapshot);
       }
     },
     clear() {
+      generation += 1;
       store.clear();
       timestamps.clear();
+      if (persistTimers.has(namespace)) {
+        clearTimeout(persistTimers.get(namespace));
+        persistTimers.delete(namespace);
+      }
       if (snapshotEntries > 0) {
         clearTimeout(snapshotTimers.get(namespace));
         snapshotTimers.delete(namespace);

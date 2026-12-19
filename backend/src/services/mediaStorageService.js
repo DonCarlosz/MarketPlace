@@ -2,6 +2,7 @@ import { v2 as cloudinary } from 'cloudinary';
 import Media from '../models/Media.js';
 import MediaAsset from '../models/MediaAsset.js';
 import { evictCachedMedia } from '../routes/mediaRoutes.js';
+import { evictOgImageCache } from '../routes/seoRoutes.js';
 
 let configuredSignature = null;
 
@@ -237,6 +238,7 @@ export async function deleteMediaAsset(url, { ownerId } = {}) {
       const res = await Media.deleteOne({ filename, uploadedBy: ownerId });
       if (res.deletedCount > 0) {
         evictCachedMedia(filename);
+        evictOgImageCache(filename);
         await MediaAsset.deleteOne({ provider: 'mongodb', publicId: filename }).catch(() => {});
         return true;
       }
@@ -270,6 +272,68 @@ export async function deleteMediaAsset(url, { ownerId } = {}) {
 }
 
 /**
+ * Verify that a voice note URL belongs to oBuy's own media storage (local /api/media/voice-...
+ * on our API host, or our Cloudinary cloud's obuy/voice/ folder). Prevents attackers from
+ * embedding arbitrary third-party tracking/SSRF URLs into WhatsApp-style auto-downloaded voice notes.
+ */
+export function isTrustedVoiceUrl(rawUrl) {
+  if (typeof rawUrl !== 'string') return false;
+  const trimmed = rawUrl.trim();
+  if (!trimmed || trimmed.length > 1000) return false;
+
+  // Relative local media path served by our backend
+  if (/^\/api\/media\/voice-[a-zA-Z0-9._-]+$/.test(trimmed) && !trimmed.includes('..')) {
+    return true;
+  }
+
+  let parsed;
+  try {
+    parsed = new URL(trimmed);
+  } catch {
+    return false;
+  }
+
+  if (parsed.protocol !== 'https:' && parsed.protocol !== 'http:') return false;
+  if (parsed.username || parsed.password) return false;
+
+  const host = parsed.hostname.toLowerCase();
+
+  // Absolute URL pointing to our own API /api/media/voice-...
+  const selfHosts = new Set(['marketplace-5wy3.onrender.com', 'localhost', '127.0.0.1']);
+  for (const candidate of [process.env.PUBLIC_API_URL, process.env.API_PUBLIC_URL, process.env.CLIENT_URL]) {
+    if (!candidate) continue;
+    try {
+      selfHosts.add(new URL(candidate).hostname.toLowerCase());
+    } catch {
+      // ignore invalid env value
+    }
+  }
+  if (process.env.RENDER_EXTERNAL_HOSTNAME) {
+    selfHosts.add(String(process.env.RENDER_EXTERNAL_HOSTNAME).trim().toLowerCase());
+  }
+
+  if (
+    selfHosts.has(host) &&
+    /^\/api\/media\/voice-[a-zA-Z0-9._-]+$/.test(parsed.pathname) &&
+    !parsed.pathname.includes('..')
+  ) {
+    return true;
+  }
+
+  // Cloudinary voice asset in our configured cloud under obuy/voice/
+  if (parsed.protocol === 'https:' && host === 'res.cloudinary.com') {
+    const cloudAsset = parseCloudinaryUrl(trimmed);
+    if (!cloudAsset || cloudAsset.resourceType !== 'video') return false;
+    if (!cloudAsset.publicId.startsWith('obuy/voice/')) return false;
+    const configuredCloud = (process.env.CLOUDINARY_CLOUD_NAME || '').trim().toLowerCase();
+    if (configuredCloud && cloudAsset.cloudName !== configuredCloud) return false;
+    return true;
+  }
+
+  return false;
+}
+
+/**
  * Delete an array of media URLs owned by ownerId in parallel (non-blocking orphan cleanup).
  */
 export async function deleteMediaAssets(urls = [], { ownerId } = {}) {
@@ -279,4 +343,4 @@ export async function deleteMediaAssets(urls = [], { ownerId } = {}) {
   await Promise.allSettled(uniqueUrls.map((u) => deleteMediaAsset(u, { ownerId })));
 }
 
-export const __test__ = { parseCloudinaryUrl };
+export const __test__ = { parseCloudinaryUrl, isTrustedVoiceUrl };

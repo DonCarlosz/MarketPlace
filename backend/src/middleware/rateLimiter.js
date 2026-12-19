@@ -1,8 +1,18 @@
 import rateLimit from 'express-rate-limit';
 import { verifyAccessToken } from '../utils/token.js';
 
+// Collapse IPv6 clients to their /64 prefix so rotating interface IDs cannot bypass rate limits.
+const normalizeClientIp = (rawIp) => {
+  const ip = String(rawIp || 'unknown').replace(/^::ffff:/i, '');
+  if (ip.includes(':')) {
+    const parts = ip.split(':').slice(0, 4).join(':');
+    return `${parts}::/64`;
+  }
+  return ip;
+};
+
 // Key by authenticated user when possible so many people behind one carrier NAT / campus IP
-// do not share a single bucket. Anonymous traffic falls back to the client IP.
+// do not share a single bucket. Anonymous traffic falls back to the normalized client IP.
 export const userOrIpKey = (req) => {
   if (req.user?._id) return `u:${req.user._id}`;
   const header = req.headers?.authorization;
@@ -14,7 +24,7 @@ export const userOrIpKey = (req) => {
       /* expired or invalid: fall back to IP */
     }
   }
-  return `ip:${req.ip}`;
+  return `ip:${normalizeClientIp(req.ip)}`;
 };
 
 // Global API rate limiter: 250 requests per 15 minutes
@@ -109,7 +119,7 @@ export const aiLimiter = rateLimit({
   },
 });
 
-// Upload limiter to prevent bandwidth/memory abuse: 30 uploads per 15 minutes
+// Upload limiter to prevent bandwidth/memory abuse: 80 uploads per 15 minutes
 // Photos are now uploaded one per request (G19: per-photo progress and retry), so a 20-photo
 // bulk post plus a few retries must fit in one window. Files are compressed in the browser first.
 export const uploadLimiter = rateLimit({
@@ -134,5 +144,28 @@ export const createListingLimiter = rateLimit({
   message: {
     success: false,
     message: 'Hourly listing creation limit reached. Please wait before creating more listings.',
+  },
+});
+
+// Generous crawler-friendly limiter for public OG previews, Sharp OG thumbnails, and sitemap.xml
+export const seoLimiter = rateLimit({
+  windowMs: 60 * 1000,
+  max: 120,
+  keyGenerator: (req) => `seo:${normalizeClientIp(req.ip)}`,
+  standardHeaders: true,
+  legacyHeaders: false,
+  message: 'Too many preview requests. Please retry shortly.',
+});
+
+// Dedicated limiter for /api/notifications/test to prevent outbound Web Push abuse
+export const pushTestLimiter = rateLimit({
+  windowMs: 15 * 60 * 1000,
+  max: 10,
+  keyGenerator: userOrIpKey,
+  standardHeaders: true,
+  legacyHeaders: false,
+  message: {
+    success: false,
+    message: 'Too many test push requests. Please wait a few minutes.',
   },
 });

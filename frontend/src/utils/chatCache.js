@@ -12,8 +12,8 @@ const VERSION = 2;
 const MAX_CONVERSATIONS = 150;
 const MAX_THREADS = 40;
 const MAX_MESSAGES_PER_THREAD = 250;
-const MAX_USERS_ON_DISK = 3;
-const MAX_RECORD_CHARS = 3_000_000;
+const MAX_USERS_ON_DISK = 2;
+const MAX_RECORD_CHARS = 1_000_000;
 
 // In-memory mirror, so reads stay fast and still work if localStorage writes fail.
 const memory = new Map();
@@ -133,12 +133,22 @@ function persist(userId) {
     touchUsersIndex(uid);
     return;
   }
-  // Quota exceeded or storage unavailable: evict the oldest message threads and retry smaller.
+  // Quota exceeded or storage unavailable: retry progressively smaller snapshots on a clone
+  // so live in-memory threads are never wiped when localStorage is full.
   try {
-    shrinkThreads(record, Math.max(1, Math.floor(Object.keys(record.threads).length / 2)));
-    shrinkThreads(record, 1);
-    safeSet(PREFIX + uid, JSON.stringify(record));
-    touchUsersIndex(uid);
+    const totalThreads = Object.keys(record.threads).length;
+    const targets = [Math.max(4, Math.floor(totalThreads / 2)), 4, 1].filter(
+      (n, idx, arr) => n < totalThreads && arr.indexOf(n) === idx
+    );
+    if (targets.length === 0 && totalThreads > 0) targets.push(0);
+    for (const keep of targets) {
+      const candidate = { ...record, threads: { ...record.threads } };
+      shrinkThreads(candidate, keep);
+      if (safeSet(PREFIX + uid, JSON.stringify(candidate))) {
+        touchUsersIndex(uid);
+        return;
+      }
+    }
   } catch {
     // Keep the in-memory copy only
   }
@@ -398,20 +408,23 @@ export function upsertLiveMessage(list, incoming) {
   if (!incoming) return base;
   const id = idOf(incoming._id);
   const temp = incoming.clientTempId ? String(incoming.clientTempId) : '';
-  let replaced = false;
-  const next = base.map((m) => {
+  let inserted = false;
+  const next = [];
+  for (const m of base) {
     const mid = idOf(m._id);
     const mtemp = m.clientTempId ? String(m.clientTempId) : '';
-    const matches = (id && mid === id) || (temp && (mid === temp || mtemp === temp)) || (temp && mid === temp);
+    const matches = (id && mid === id) || (temp && (mid === temp || mtemp === temp));
     if (matches) {
-      replaced = true;
-      return incoming;
+      if (!inserted) {
+        next.push(incoming);
+        inserted = true;
+      }
+      continue;
     }
-    return m;
-  });
-  if (replaced) return next;
-  if (id && next.some((m) => idOf(m._id) === id)) return next;
-  return [...next, incoming];
+    next.push(m);
+  }
+  if (!inserted) next.push(incoming);
+  return next;
 }
 
 /** Apply a partial update (edit, delete, reaction, receipt) to one message in a list. */

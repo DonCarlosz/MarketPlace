@@ -66,7 +66,7 @@ const setBoundedCache = (key, payload) => {
 let lastMarketScrollY = 0;
 
 export default function HomePage() {
- const { user, openAuthModal } = useAuth();
+ const { user, loading: authLoading, openAuthModal } = useAuth();
  const { showToast } = useToast();
  const [searchParams, setSearchParams] = useSearchParams();
  const {
@@ -121,55 +121,88 @@ export default function HomePage() {
  const v = searchParams.get(`spec_${k}`);
  if (v) urlSpecs[k] = v.slice(0, 60);
  });
- let consumed = false;
+
+ const hasDistanceParam = Boolean(urlRadius && urlNear.length === 2 && urlNear.every(Number.isFinite));
+ const hasFilterParams = Boolean(
+ (urlMode && ['second-hand', 'new', 'service'].includes(urlMode)) ||
+ urlCategory ||
+ urlSearch !== null ||
+ urlState !== null ||
+ urlLga !== null ||
+ urlMin !== null ||
+ urlMax !== null ||
+ urlCondition ||
+ Object.keys(urlSpecs).length > 0 ||
+ hasDistanceParam
+ );
+ const hasValidSavedParam = Boolean(urlSaved && /^[a-f0-9]{24}$/i.test(urlSaved));
+
+ if (!hasFilterParams && !hasValidSavedParam) return;
+
  const targetMode = urlMode && ['second-hand', 'new', 'service'].includes(urlMode) ? urlMode : mode;
 
+ if (hasFilterParams) {
  if (urlMode && ['second-hand', 'new', 'service'].includes(urlMode)) {
  setMode(urlMode);
- if (!urlCategory) setSelectedCategory('All');
- consumed = true;
  }
- if (urlCategory) {
- setSelectedCategory(isPhysicalMode(targetMode) ? categoryLabel(targetMode, urlCategory) : urlCategory);
- consumed = true;
- }
- if (urlSearch !== null) {
- setSearchQuery(urlSearch);
- consumed = true;
- }
+ setSelectedCategory(
+ urlCategory
+ ? isPhysicalMode(targetMode)
+ ? categoryLabel(targetMode, urlCategory)
+ : urlCategory
+ : 'All'
+ );
+ setSearchQuery(urlSearch !== null ? urlSearch : '');
+
  if (urlState !== null || urlLga !== null) {
  const st = normalizeStateName(urlState || '') || '';
  setStateFilter(st);
  setLgaFilter(parseLgaFilter(st || null, urlLga || '').join(','));
- consumed = true;
+ } else {
+ setStateFilter('');
+ setLgaFilter('');
  }
+
  if (urlMin !== null || urlMax !== null) {
  setPriceFilter({ min: urlMin || '', max: urlMax || '' });
- consumed = true;
+ } else {
+ setPriceFilter({ min: '', max: '' });
  }
- if (urlCondition) {
- setConditionFilter(['brand-new', 'like-new', 'good', 'fair', 'for-parts'].includes(urlCondition) ? urlCondition : 'all');
- consumed = true;
- }
- if (Object.keys(urlSpecs).length) {
+
+ setConditionFilter(
+ targetMode === 'second-hand' &&
+ urlCondition &&
+ ['like-new', 'good', 'fair', 'for-parts'].includes(urlCondition)
+ ? urlCondition
+ : 'all'
+ );
  setSpecFilters(targetMode === 'service' ? {} : urlSpecs);
- consumed = true;
- }
+
  // Saved search with a distance: ?radius=15&near=<lng>,<lat>&nearLabel=Ikeja
- if (urlRadius && urlNear.length === 2 && urlNear.every(Number.isFinite)) {
+ if (hasDistanceParam) {
  setDistanceAnchor({ type: 'point', coordinates: urlNear, label: urlNearLabel || 'Saved location' });
  setRadiusKm(urlRadius);
- consumed = true;
+ } else {
+ setDistanceAnchor(null);
+ setRadiusKm('all');
  }
- if (urlSaved && /^[a-f0-9]{24}$/i.test(urlSaved)) {
- if (user) API.post(`/saved-searches/${urlSaved}/seen`).catch(() => {});
- consumed = true;
  }
- if (consumed) {
+
+ // Wait for auth hydration before firing /saved-searches/:id/seen so signed-in deep links never drop the ack
+ if (hasValidSavedParam && authLoading && !user) {
+ if (hasFilterParams) {
+ setSearchParams({ saved: urlSaved }, { replace: true });
+ }
+ return;
+ }
+
+ if (hasValidSavedParam && user) {
+ API.post(`/saved-searches/${urlSaved}/seen`).catch(() => {});
+ }
+
  setSearchParams({}, { replace: true });
- }
  // eslint-disable-next-line react-hooks/exhaustive-deps
- }, [searchParams, setMode, setSelectedCategory, setSearchQuery, setSearchParams]);
+ }, [searchParams, user, authLoading, setMode, setSelectedCategory, setSearchQuery, setRadiusKm, setDistanceAnchor, setSearchParams]);
 
  // Spec filters belong to one category: drop them when the category or mode changes
  const specScopeRef = useRef(`${mode}|${selectedCategory}`);
@@ -186,7 +219,14 @@ export default function HomePage() {
  }, [mode, selectedCategory]);
 
  const specFilterKeys = mode === 'service' ? [] : getFilterKeysForCategory(mode, selectedCategory);
- const hideConditionFilter = mode !== 'service' && categoryHidesCondition(mode, selectedCategory);
+ const hideConditionFilter = mode !== 'second-hand' || categoryHidesCondition(mode, selectedCategory);
+
+ // Clear any active used-condition filter when switching to Brand-New, Services, or conditionless categories
+ useEffect(() => {
+ if (hideConditionFilter && conditionFilter !== 'all') {
+ setConditionFilter('all');
+ }
+ }, [hideConditionFilter, conditionFilter]);
 
  const handleStateFilterChange = (value) => {
  setStateFilter(normalizeStateName(value || '') || '');
@@ -365,7 +405,7 @@ export default function HomePage() {
 
  if (effectiveAnchor) {
  freshListings = freshListings.filter(
- (item) => item.distanceKm === null || item.distanceKm <= Number(radiusKm)
+ (item) => item.distanceKm == null || item.distanceKm <= Number(radiusKm)
  );
  }
  }
@@ -414,6 +454,25 @@ export default function HomePage() {
  }
  };
 
+ const fetchListingsRef = useRef(fetchListings);
+ fetchListingsRef.current = fetchListings;
+
+ const listingsRef = useRef(listings);
+ listingsRef.current = listings;
+
+ const feedStateRef = useRef({
+ cacheKey: initialKey,
+ totalCount,
+ totalPages,
+ currentPage,
+ });
+ feedStateRef.current = {
+ cacheKey: getCacheKey(),
+ totalCount,
+ totalPages,
+ currentPage,
+ };
+
  const handleLoadMore = () => {
  if (loadingMore || loading || currentPage >= totalPages) return;
  fetchListings(true, currentPage + 1, true);
@@ -431,13 +490,14 @@ export default function HomePage() {
  setLoading(false);
  }
  });
- const onOnline = () => fetchListings(true, 1, false);
+ const onOnline = () => fetchListingsRef.current(true, 1, false);
  window.addEventListener('obuy:online', onOnline);
  return () => {
  unsub();
  window.removeEventListener('obuy:online', onOnline);
  };
- }, [mode, selectedCategory, searchQuery, sortBy, anchorKey, stateFilter, lgaFilter, specKey]);
+ // eslint-disable-next-line react-hooks/exhaustive-deps
+ }, [mode, selectedCategory, searchQuery, sortBy, anchorKey, conditionFilter, priceFilter, stateFilter, lgaFilter, specKey, user]);
 
  // Real-time background sync via Socket.io
  const liveInsertBlockedRef = useRef(false);
@@ -445,7 +505,7 @@ export default function HomePage() {
  socketRef.current = getSocket();
 
  const handleListingCreated = (newListing) => {
- if (!newListing) return;
+ if (!newListing?._id) return;
  if (user) {
  const currentUserId = (user._id || user.id)?.toString();
  const sellerId = (newListing.seller?._id || newListing.seller?.id || newListing.seller)?.toString();
@@ -455,46 +515,63 @@ export default function HomePage() {
  // A live insert would ignore the active filters, so only do it on the unfiltered feed
  if (liveInsertBlockedRef.current) return;
 
- setListings((prev) => {
- if (prev.some((item) => item._id === newListing._id)) return prev;
- const updated = [newListing, ...prev];
- setTotalCount((t) => t + 1);
- setBoundedCache(getCacheKey(), { items: updated, total: updated.length, totalPages, currentPage });
- return updated;
- });
+ const current = listingsRef.current;
+ if (current.some((item) => item._id === newListing._id)) return;
+ const { cacheKey, totalCount: curTotal, totalPages: curTotalPages, currentPage: curPage } = feedStateRef.current;
+ const updated = [newListing, ...current];
+ const nextTotal = Math.max(curTotal + 1, updated.length);
+ listingsRef.current = updated;
+ feedStateRef.current = { cacheKey, totalCount: nextTotal, totalPages: curTotalPages, currentPage: curPage };
+ setListings(updated);
+ setTotalCount(nextTotal);
+ setBoundedCache(cacheKey, { items: updated, total: nextTotal, totalPages: curTotalPages, currentPage: curPage });
  };
 
  const handleListingUpdated = (editedListing) => {
  if (!editedListing?._id) return;
- setListings((prev) => {
- if (!prev.some((item) => item._id === editedListing._id)) return prev;
- const updated = prev.map((item) =>
+ const current = listingsRef.current;
+ if (!current.some((item) => item._id === editedListing._id)) return;
+ const { cacheKey, totalCount: curTotal, totalPages: curTotalPages, currentPage: curPage } = feedStateRef.current;
+ const updated = current.map((item) =>
  item._id === editedListing._id ? { ...item, ...editedListing } : item
  );
- setBoundedCache(getCacheKey(), { items: updated, total: totalCount || updated.length, totalPages, currentPage });
- return updated;
- });
+ const nextTotal = Math.max(curTotal, updated.length);
+ listingsRef.current = updated;
+ setListings(updated);
+ setBoundedCache(cacheKey, { items: updated, total: nextTotal, totalPages: curTotalPages, currentPage: curPage });
  };
 
  const handleListingStatusChanged = ({ id, status }) => {
- setListings((prev) => {
- let updated;
- if (status === 'sold' || status === 'completed' || status === 'inactive') {
- updated = prev.filter((item) => item._id !== id);
- } else {
- updated = prev.map((item) => (item._id === id ? { ...item, status } : item));
- }
- setBoundedCache(getCacheKey(), { items: updated, total: updated.length, totalPages, currentPage });
- return updated;
- });
+ if (!id) return;
+ const current = listingsRef.current;
+ if (!current.some((item) => item._id === id)) return;
+ const { cacheKey, totalCount: curTotal, totalPages: curTotalPages, currentPage: curPage } = feedStateRef.current;
+ const isRemoved = status === 'sold' || status === 'completed' || status === 'inactive';
+ const updated = isRemoved
+ ? current.filter((item) => item._id !== id)
+ : current.map((item) => (item._id === id ? { ...item, status } : item));
+ const nextTotal = isRemoved
+ ? Math.max(updated.length, curTotal - 1)
+ : Math.max(curTotal, updated.length);
+ listingsRef.current = updated;
+ feedStateRef.current = { cacheKey, totalCount: nextTotal, totalPages: curTotalPages, currentPage: curPage };
+ setListings(updated);
+ if (isRemoved) setTotalCount(nextTotal);
+ setBoundedCache(cacheKey, { items: updated, total: nextTotal, totalPages: curTotalPages, currentPage: curPage });
  };
 
  const handleListingDeleted = ({ id }) => {
- setListings((prev) => {
- const updated = prev.filter((item) => item._id !== id);
- setBoundedCache(getCacheKey(), { items: updated, total: updated.length, totalPages, currentPage });
- return updated;
- });
+ if (!id) return;
+ const current = listingsRef.current;
+ if (!current.some((item) => item._id === id)) return;
+ const { cacheKey, totalCount: curTotal, totalPages: curTotalPages, currentPage: curPage } = feedStateRef.current;
+ const updated = current.filter((item) => item._id !== id);
+ const nextTotal = Math.max(updated.length, curTotal - 1);
+ listingsRef.current = updated;
+ feedStateRef.current = { cacheKey, totalCount: nextTotal, totalPages: curTotalPages, currentPage: curPage };
+ setListings(updated);
+ setTotalCount(nextTotal);
+ setBoundedCache(cacheKey, { items: updated, total: nextTotal, totalPages: curTotalPages, currentPage: curPage });
  };
 
  socketRef.current.on('listing_created', handleListingCreated);
@@ -624,12 +701,14 @@ export default function HomePage() {
  })
  : listings;
 
+ const activeConditionFilter = !hideConditionFilter && conditionFilter !== 'all' ? conditionFilter : 'all';
+
  const hasActiveFilters =
  (selectedCategory && selectedCategory !== 'All') ||
  searchQuery ||
  priceFilter.min ||
  priceFilter.max ||
- conditionFilter !== 'all' ||
+ activeConditionFilter !== 'all' ||
  Boolean(effectiveAnchor) ||
  Boolean(stateFilter) ||
  Boolean(lgaFilter) ||
@@ -646,7 +725,7 @@ export default function HomePage() {
  lgaFilter ||
  priceFilter.min ||
  priceFilter.max ||
- conditionFilter !== 'all' ||
+ activeConditionFilter !== 'all' ||
  Object.keys(specFilters).length
  );
  const currentSearchSignature = JSON.stringify([
@@ -657,7 +736,7 @@ export default function HomePage() {
  lgaFilter,
  priceFilter.min,
  priceFilter.max,
- conditionFilter,
+ activeConditionFilter,
  specKey,
  anchorKey,
  ]);
@@ -680,7 +759,7 @@ export default function HomePage() {
  lga: lgaFilter,
  minPrice: priceFilter.min,
  maxPrice: priceFilter.max,
- condition: conditionFilter !== 'all' ? conditionFilter : '',
+ condition: activeConditionFilter !== 'all' ? activeConditionFilter : '',
  specs: mode === 'service' ? {} : specFilters,
  ...(effectiveAnchor
  ? {
@@ -787,10 +866,7 @@ export default function HomePage() {
  {searchQuery && (
  <button
  type="button"
- onClick={() => {
- setSearchQuery('');
- fetchListings(false, 1, false);
- }}
+ onClick={() => setSearchQuery('')}
  aria-label="Clear search"
  className="p-1.5 text-slate-400 hover:text-slate-700 cursor-pointer shrink-0"
  >
@@ -1041,9 +1117,9 @@ export default function HomePage() {
  </button>
  </span>
  )}
- {conditionFilter !== 'all' && (
+ {activeConditionFilter !== 'all' && (
  <span className="inline-flex items-center gap-1 bg-slate-100 text-slate-700 px-2.5 py-1 rounded-full border border-slate-200 font-medium capitalize">
- {conditionFilter.replace('-', ' ')}
+ {activeConditionFilter.replace('-', ' ')}
  <button
  type="button"
  onClick={() => setConditionFilter('all')}

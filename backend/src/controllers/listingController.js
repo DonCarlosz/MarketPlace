@@ -79,6 +79,7 @@ const MAX_CACHE_ENTRIES = 120;
 const listingsHotCache = new Map();
 const detailHotCache = new Map();
 const sellerStatsHotCache = new Map();
+const sellerHasActiveCache = new Map();
 
 const getHotCache = (store, key) => {
   const hit = store.get(key);
@@ -100,13 +101,22 @@ const setHotCache = (store, key, data, ttlMs) => {
 
 // Favorite toggles only touch one listing's detail entry; the public feed cache stays warm
 export const invalidateListingDetail = (listingId) => {
-  if (listingId) detailHotCache.delete(String(listingId));
+  if (listingId) detailHotCache.delete(String(listingId).toLowerCase());
+};
+
+export const invalidateSellerStatsCache = (sellerId = null) => {
+  if (sellerId) {
+    sellerStatsHotCache.delete(String(sellerId));
+  } else {
+    sellerStatsHotCache.clear();
+  }
 };
 
 export const invalidateListingsCache = (listingId = null) => {
   listingsHotCache.clear();
+  sellerHasActiveCache.clear();
   if (listingId) {
-    detailHotCache.delete(String(listingId));
+    detailHotCache.delete(String(listingId).toLowerCase());
   } else {
     detailHotCache.clear();
   }
@@ -217,7 +227,9 @@ export const buildListingFilters = (params = {}) => {
 
   if (
     typeof condition === 'string' &&
-    ['brand-new', 'like-new', 'good', 'fair', 'for-parts'].includes(condition)
+    ['brand-new', 'like-new', 'good', 'fair', 'for-parts'].includes(condition) &&
+    query.mode !== 'service' &&
+    (query.mode !== 'new' || condition === 'brand-new')
   ) {
     query.condition = condition;
     keyParts.condition = condition;
@@ -329,12 +341,32 @@ export const getListings = async (req, res, next) => {
     const sortOption = buildFeedSort(sort);
 
     // Clamp pagination bounds to prevent unbounded DB dump DoS
-    const safePage = Math.max(1, parseInt(page, 10) || 1);
+    const safePage = Math.max(1, Math.min(200, parseInt(page, 10) || 1));
     const safeLimit = Math.max(1, Math.min(50, parseInt(limit, 10) || 20));
     const skip = (safePage - 1) * safeLimit;
 
-    // Public cache key: depends only on the query itself and the resolved coordinates,
-    // never on who is asking, so the feed cache is not fragmented per user.
+    // Check if an authenticated viewer has any active listings of their own.
+    // Buyers & guests share the public hot cache; sellers with active items query with
+    // `seller: { $ne: viewerId }` directly so pagination never shows an empty/shifted Page 1.
+    let excludeSellerInQuery = false;
+    if (viewerId) {
+      const cachedFlag = getHotCache(sellerHasActiveCache, viewerId);
+      if (cachedFlag !== null) {
+        excludeSellerInQuery = cachedFlag;
+      } else {
+        const hasOwn = Boolean(
+          await Listing.exists({ seller: viewerId, status: 'active' }).catch(() => false)
+        );
+        setHotCache(sellerHasActiveCache, viewerId, hasOwn, LISTINGS_CACHE_TTL_MS);
+        excludeSellerInQuery = hasOwn;
+      }
+    }
+
+    if (excludeSellerInQuery) {
+      query.seller = { $ne: new mongoose.Types.ObjectId(viewerId) };
+    }
+
+    // Public cache key: shared for guests and buyers without active listings
     const coordsKey = userCoords ? userCoords.map((c) => Number(c).toFixed(3)).join(',') : '';
     const queryKey = JSON.stringify({
       mode: query.mode || '',
@@ -343,21 +375,25 @@ export const getListings = async (req, res, next) => {
       coords: coordsKey,
       radiusKm: userCoords && radius ? radius : null,
       sort,
+      ...(excludeSellerInQuery ? { ex: viewerId } : {}),
     });
     const hotCacheKey = `${queryKey}|${safePage}|${safeLimit}`;
 
     const finalize = (payload) => {
-      const visible = viewerId
-        ? payload.listings.filter((l) => String(l.seller?._id || l.seller) !== viewerId)
-        : payload.listings;
+      const visible =
+        viewerId && !excludeSellerInQuery
+          ? payload.listings.filter((l) => String(l.seller?._id || l.seller) !== viewerId)
+          : payload.listings;
       if (!req.user) {
         res.set('Cache-Control', 'public, max-age=15, stale-while-revalidate=60');
       }
       return res.json({ ...payload, count: visible.length, listings: visible });
     };
 
-    const cachedPayload = getHotCache(listingsHotCache, hotCacheKey);
-    if (cachedPayload) return finalize(cachedPayload);
+    if (!excludeSellerInQuery) {
+      const cachedPayload = getHotCache(listingsHotCache, hotCacheKey);
+      if (cachedPayload) return finalize(cachedPayload);
+    }
 
     const { listingQuery, textMode } = await buildSearchQuery(query, searchTerm);
     const findQuery = Listing.find(listingQuery, LISTING_CARD_PROJECTION)
@@ -370,14 +406,14 @@ export const getListings = async (req, res, next) => {
     // Exact totals are computed at most once per query per minute and capped, instead of a
     // full countDocuments on every page. hasMore comes from the limit + 1 probe.
     const countCacheKey = `count|${queryKey}`;
-    const cachedTotal = getHotCache(listingsHotCache, countCacheKey);
+    const cachedTotal = excludeSellerInQuery ? null : getHotCache(listingsHotCache, countCacheKey);
     const [pageDocs, countedTotal] = await Promise.all([
       findQuery,
       cachedTotal !== null && cachedTotal !== undefined
         ? Promise.resolve(cachedTotal)
         : Listing.countDocuments(listingQuery, { limit: MAX_COUNTED_RESULTS }).catch(() => null),
     ]);
-    if (countedTotal !== null && cachedTotal == null) {
+    if (!excludeSellerInQuery && countedTotal !== null && cachedTotal == null) {
       setHotCache(listingsHotCache, countCacheKey, countedTotal, 60 * 1000);
     }
     const hasMore = pageDocs.length > safeLimit;
@@ -405,14 +441,16 @@ export const getListings = async (req, res, next) => {
       success: true,
       count: listingsWithDistance.length,
       total,
-      totalPages: hasMore ? safePage + 1 : safePage,
+      totalPages: Math.max(1, Math.ceil(total / safeLimit)),
       currentPage: safePage,
       hasMore,
       searchMode: searchTerm ? (textMode ? 'text' : 'partial') : 'none',
       listings: listingsWithDistance,
     };
 
-    setHotCache(listingsHotCache, hotCacheKey, responsePayload, LISTINGS_CACHE_TTL_MS);
+    if (!excludeSellerInQuery) {
+      setHotCache(listingsHotCache, hotCacheKey, responsePayload, LISTINGS_CACHE_TTL_MS);
+    }
 
     finalize(responsePayload);
   } catch (error) {
@@ -439,6 +477,7 @@ export const recordUniqueView = async (listingId, viewerKey) => {
 export const getListingById = async (req, res, next) => {
   try {
     const listingIdStr = String(req.params.id || '');
+    const cacheKey = listingIdStr.toLowerCase();
     const viewerId = req.user?._id?.toString();
 
     // Non-blocking unique view tracker helper (never delays HTTP response)
@@ -456,7 +495,8 @@ export const getListingById = async (req, res, next) => {
     };
 
     // Fast path: serve hot cached detail + stats + related listings (<2ms!)
-    const cachedDetail = getHotCache(detailHotCache, listingIdStr);
+    // Inactive/expired listings are never stored in detailHotCache.
+    const cachedDetail = getHotCache(detailHotCache, cacheKey);
     if (cachedDetail) {
       const cachedSellerId = (cachedDetail.listing?.seller?._id || cachedDetail.listing?.seller)?.toString();
       trackViewAsync(cachedDetail.listing._id, cachedSellerId);
@@ -481,6 +521,17 @@ export const getListingById = async (req, res, next) => {
     }
 
     const sellerId = (listing.seller?._id || listing.seller)?.toString() || null;
+    const isOwnerOrAdmin = Boolean(viewerId && (viewerId === sellerId || req.user?.role === 'admin'));
+
+    // Expired or paused listings are hidden from buyers and public links; only the owner/admin can open & renew them
+    if (listing.status === 'inactive' && !isOwnerOrAdmin) {
+      return res.status(404).json({
+        success: false,
+        code: 'listing_unavailable',
+        message: 'This listing is no longer available.',
+      });
+    }
+
     trackViewAsync(listing._id, sellerId);
 
     // Run watching count, related listings, and (if not hot-cached) seller metrics in parallel with resilient fallbacks
@@ -589,10 +640,13 @@ export const getListingById = async (req, res, next) => {
       sellerStats: computedSellerStats,
     };
 
-    setHotCache(detailHotCache, listingIdStr, detailPayload, DETAIL_CACHE_TTL_MS);
-
-    if (!req.user) {
-      res.set('Cache-Control', 'public, max-age=15, stale-while-revalidate=60');
+    if (listing.status !== 'inactive') {
+      setHotCache(detailHotCache, cacheKey, detailPayload, DETAIL_CACHE_TTL_MS);
+      if (!req.user) {
+        res.set('Cache-Control', 'public, max-age=15, stale-while-revalidate=60');
+      }
+    } else {
+      res.set('Cache-Control', 'private, no-store');
     }
 
     res.json(detailPayload);
@@ -631,7 +685,21 @@ export const createListing = async (req, res, next) => {
     } = req.body;
     const batchId = parseBulkBatchId(bulkBatchId);
 
-    if (!title || !description || price === undefined || !category || !city) {
+    if (
+      typeof title !== 'string' ||
+      !title.trim() ||
+      typeof description !== 'string' ||
+      !description.trim() ||
+      typeof category !== 'string' ||
+      !category.trim() ||
+      typeof city !== 'string' ||
+      !city.trim() ||
+      price === undefined ||
+      price === null ||
+      price === '' ||
+      typeof price === 'boolean' ||
+      Array.isArray(price)
+    ) {
       return res.status(400).json({
         success: false,
         message: 'Title, description, price, category, and city are required',
@@ -652,8 +720,8 @@ export const createListing = async (req, res, next) => {
     // Goods categories are stored canonically; service categories are stored exactly as sent
     const finalCategory =
       normalizedMode === 'service'
-        ? String(category).trim().slice(0, 80)
-        : normalizeCategory(normalizedMode, String(category).slice(0, 80));
+        ? category.trim().slice(0, 80)
+        : normalizeCategory(normalizedMode, category.slice(0, 80));
     const finalCondition =
       normalizedMode === 'service' || categoryHidesCondition(normalizedMode, finalCategory)
         ? 'not-applicable'
@@ -698,15 +766,26 @@ export const createListing = async (req, res, next) => {
     // Clean itemSpecifics string map (safe keys, short values, canonical select options)
     const cleanSpecifics = sanitizeItemSpecifics(itemSpecifics);
 
+    const parsedMinOffer =
+      minimumOfferPrice !== undefined &&
+      minimumOfferPrice !== null &&
+      minimumOfferPrice !== '' &&
+      typeof minimumOfferPrice !== 'boolean' &&
+      !Array.isArray(minimumOfferPrice)
+        ? Number(minimumOfferPrice)
+        : 0;
+
     const listing = await Listing.create({
       seller: req.user._id,
       mode: normalizedMode,
-      title: String(title).trim().slice(0, 100),
-      description: String(description).trim().slice(0, 2000),
+      title: title.trim().slice(0, 100),
+      description: description.trim().slice(0, 2000),
       price: numericPrice,
       priceType: ['fixed', 'negotiable', 'starting-at', 'hourly', 'free'].includes(priceType)
         ? priceType
-        : 'fixed',
+        : normalizedMode === 'service'
+          ? 'starting-at'
+          : 'fixed',
       category: finalCategory,
       ...(finalCondition ? { condition: finalCondition } : {}),
       serviceType: typeof serviceType === 'string' ? serviceType.trim().slice(0, 80) : '',
@@ -716,14 +795,23 @@ export const createListing = async (req, res, next) => {
       imageHashes,
       imageHashBands: computeBandsForHashes(imageHashes),
       itemSpecifics: cleanSpecifics,
-      flawDescription: typeof flawDescription === 'string' ? flawDescription.trim().slice(0, 500) : '',
+      flawDescription:
+        normalizedMode === 'service'
+          ? ''
+          : typeof flawDescription === 'string'
+            ? flawDescription.trim().slice(0, 500)
+            : '',
       acceptsOffers: acceptsOffers !== undefined ? Boolean(acceptsOffers) : true,
-      minimumOfferPrice:
-        minimumOfferPrice && Number(minimumOfferPrice) > 0 ? Number(minimumOfferPrice) : 0,
-      allowsDelivery: allowsDelivery !== undefined ? Boolean(allowsDelivery) : false,
+      minimumOfferPrice: Number.isFinite(parsedMinOffer) && parsedMinOffer > 0 ? parsedMinOffer : 0,
+      allowsDelivery:
+        normalizedMode === 'service'
+          ? false
+          : allowsDelivery !== undefined
+            ? Boolean(allowsDelivery)
+            : false,
       location: {
         type: 'Point',
-        city: String(city).trim().slice(0, 80),
+        city: city.trim().slice(0, 80),
         neighborhood: typeof neighborhood === 'string' ? neighborhood.trim().slice(0, 80) : '',
         coordinates: place.coordinates,
       },
@@ -735,16 +823,18 @@ export const createListing = async (req, res, next) => {
       preferredMeetup:
         typeof preferredMeetup === 'string' && preferredMeetup.trim()
           ? preferredMeetup.trim().slice(0, 300)
-          : 'Open public meetup place (shopping plaza, supermarket parking, bank security zone)',
+          : normalizedMode === 'service'
+            ? ''
+            : 'Open public meetup place (shopping plaza, supermarket parking, bank security zone)',
     });
 
-    const populatedListing = await Listing.findById(listing._id).populate(
-      'seller',
-      'name avatar location isVerified createdAt'
-    );
+    const populatedListing = await Listing.findById(listing._id)
+      .select('-soldTo')
+      .populate('seller', 'name avatar location isVerified createdAt');
 
     const io = req.app.get('io');
     invalidateListingsCache();
+    invalidateSellerStatsCache(req.user._id);
 
     if (io) {
       io.emit('listing_created', populatedListing);
@@ -773,7 +863,7 @@ export const createListing = async (req, res, next) => {
 // @route   PUT /api/listings/:id
 export const updateListing = async (req, res, next) => {
   try {
-    let listing = await Listing.findById(req.params.id);
+    let listing = await Listing.findById(req.params.id).select('+imageHashes');
 
     if (!listing) {
       return res.status(404).json({
@@ -823,7 +913,15 @@ export const updateListing = async (req, res, next) => {
     if (typeof description === 'string' && description.trim()) {
       allowedUpdates.description = description.trim().slice(0, 2000);
     }
-    if (price !== undefined && Number.isFinite(Number(price)) && Number(price) >= 0) {
+    if (
+      price !== undefined &&
+      price !== null &&
+      price !== '' &&
+      typeof price !== 'boolean' &&
+      !Array.isArray(price) &&
+      Number.isFinite(Number(price)) &&
+      Number(price) >= 0
+    ) {
       allowedUpdates.price = Number(price);
     }
     if (['fixed', 'negotiable', 'starting-at', 'hourly', 'free'].includes(priceType)) {
@@ -851,24 +949,52 @@ export const updateListing = async (req, res, next) => {
     } else if ((allowedUpdates.condition || listing.condition) === 'not-applicable') {
       allowedUpdates.condition = nextMode === 'new' ? 'brand-new' : 'good';
     }
-    if (typeof flawDescription === 'string') {
+    if (nextMode === 'service') {
+      allowedUpdates.flawDescription = '';
+    } else if (typeof flawDescription === 'string') {
       allowedUpdates.flawDescription = flawDescription.trim().slice(0, 500);
     }
     if (acceptsOffers !== undefined) allowedUpdates.acceptsOffers = Boolean(acceptsOffers);
-    if (minimumOfferPrice !== undefined && Number.isFinite(Number(minimumOfferPrice)) && Number(minimumOfferPrice) >= 0) {
+    if (
+      minimumOfferPrice !== undefined &&
+      minimumOfferPrice !== null &&
+      minimumOfferPrice !== '' &&
+      typeof minimumOfferPrice !== 'boolean' &&
+      !Array.isArray(minimumOfferPrice) &&
+      Number.isFinite(Number(minimumOfferPrice)) &&
+      Number(minimumOfferPrice) >= 0
+    ) {
       allowedUpdates.minimumOfferPrice = Number(minimumOfferPrice);
     }
-    if (allowsDelivery !== undefined) allowedUpdates.allowsDelivery = Boolean(allowsDelivery);
+    if (allowsDelivery !== undefined) {
+      allowedUpdates.allowsDelivery = nextMode === 'service' ? false : Boolean(allowsDelivery);
+    }
     if (typeof preferredMeetup === 'string') {
       allowedUpdates.preferredMeetup = preferredMeetup.trim().slice(0, 300);
     }
-    if (typeof city === 'string' && city.trim()) {
+    const locationTouched =
+      (typeof city === 'string' && city.trim()) ||
+      typeof neighborhood === 'string' ||
+      typeof state === 'string' ||
+      typeof lga === 'string' ||
+      Array.isArray(coordinates);
+    if (locationTouched) {
+      const effectiveCity =
+        typeof city === 'string' && city.trim()
+          ? city.trim().slice(0, 80)
+          : listing.location?.city || '';
       const nextNeighborhood =
         typeof neighborhood === 'string' ? neighborhood.trim().slice(0, 80) : listing.location?.neighborhood || '';
-      const place = resolveListingPlace({ city, neighborhood: nextNeighborhood, state, lga, coordinates });
+      const place = resolveListingPlace({
+        city: effectiveCity,
+        neighborhood: nextNeighborhood,
+        state: typeof state === 'string' ? state : listing.state,
+        lga: typeof lga === 'string' ? lga : listing.lga,
+        coordinates,
+      });
       allowedUpdates.location = {
         type: 'Point',
-        city: city.trim().slice(0, 80),
+        city: effectiveCity,
         neighborhood: nextNeighborhood,
         coordinates: place.coordinates,
       };
@@ -904,40 +1030,48 @@ export const updateListing = async (req, res, next) => {
       }
     }
 
-    // G5: re-fingerprint photos only when the photo set actually changed
+    // G5: re-fingerprint photos when photos changed OR when switching from service -> physical goods
     let updateWarnings = [];
     const effectiveMode = allowedUpdates.mode || listing.mode;
+    const switchedServiceToGoods = listing.mode === 'service' && isPhysicalMode(effectiveMode);
+    let photosChanged = false;
     if (Array.isArray(images)) {
       const nextUrls = (allowedUpdates.images || []).map((img) => img.url);
-      const photosChanged =
+      photosChanged =
         nextUrls.length !== previousImageUrls.length || nextUrls.some((u, i) => u !== previousImageUrls[i]);
-      if (photosChanged) {
-        const imageHashes = await hashListingImages(allowedUpdates.images || []);
-        const duplicateCheck = await checkImageDuplicates({
-          sellerId: listing.seller,
-          hashes: imageHashes,
-          mode: effectiveMode,
-          excludeListingId: listing._id,
-          excludeBatchId: listing.bulkBatchId || null,
-        });
-        if (duplicateCheck.duplicateOfOwn && listing.status === 'active') {
-          return res.status(400).json({
-            success: false,
-            code: 'duplicate_listing_photo',
-            message: DUPLICATE_LISTING_MESSAGE,
-          });
-        }
-        if (duplicateCheck.reusedFromOthers) updateWarnings = [REUSED_PHOTO_WARNING.code];
+    }
+    if (photosChanged || (switchedServiceToGoods && listing.status === 'active')) {
+      let imageHashes = Array.isArray(listing.imageHashes) ? listing.imageHashes : [];
+      if (photosChanged || imageHashes.length === 0) {
+        const targetImgs = Array.isArray(images) ? allowedUpdates.images || [] : listing.images || [];
+        imageHashes = await hashListingImages(targetImgs);
         allowedUpdates.imageHashes = imageHashes;
         allowedUpdates.imageHashBands = computeBandsForHashes(imageHashes);
       }
+      const duplicateCheck = await checkImageDuplicates({
+        sellerId: listing.seller,
+        hashes: imageHashes,
+        mode: effectiveMode,
+        excludeListingId: listing._id,
+        excludeBatchId: listing.bulkBatchId || null,
+      });
+      if (duplicateCheck.duplicateOfOwn && listing.status === 'active') {
+        return res.status(400).json({
+          success: false,
+          code: 'duplicate_listing_photo',
+          message: DUPLICATE_LISTING_MESSAGE,
+        });
+      }
+      if (duplicateCheck.reusedFromOthers) updateWarnings = [REUSED_PHOTO_WARNING.code];
     }
 
     listing = await Listing.findByIdAndUpdate(
       req.params.id,
       { $set: allowedUpdates },
       { new: true, runValidators: true }
-    ).populate('seller', 'name avatar location isVerified createdAt');
+    )
+      .select('-soldTo')
+      .populate('seller', 'name avatar location isVerified createdAt');
 
     // Orphan cleanup: purge any photos removed during edit from Cloudinary / MongoDB Media
     if (Array.isArray(images)) {
@@ -962,7 +1096,7 @@ export const updateListing = async (req, res, next) => {
     }
 
     const io = req.app.get('io');
-    if (io) {
+    if (io && listing.status === 'active') {
       io.emit('listing_updated', listing);
     }
 
@@ -1018,11 +1152,15 @@ export const deleteListing = async (req, res, next) => {
 
     await listing.deleteOne();
 
+    // Remove dangling favorite references so users' favorites arrays stay clean
+    User.updateMany({ favorites: listing._id }, { $pull: { favorites: listing._id } }).catch(() => {});
+
     if (orphanImageUrls.length > 0) {
       deleteMediaAssets(orphanImageUrls, { ownerId: listing.seller }).catch(() => {});
     }
 
     invalidateListingsCache(listing.bulkBatchId ? null : req.params.id);
+    invalidateSellerStatsCache(listing.seller);
 
     const io = req.app.get('io');
     if (io) {
@@ -1087,7 +1225,7 @@ export const updateListingStatus = async (req, res, next) => {
       });
     }
 
-    const listing = await Listing.findById(req.params.id);
+    const listing = await Listing.findById(req.params.id).select('+imageHashes');
 
     if (!listing) {
       return res.status(404).json({ success: false, message: 'Listing not found' });
@@ -1097,15 +1235,45 @@ export const updateListingStatus = async (req, res, next) => {
       return res.status(403).json({ success: false, message: 'Unauthorized' });
     }
 
-    // G5: new accounts keep the active-listing cap when re-activating a listing
-    if (status === 'active' && listing.status !== 'active' && listing.seller.toString() === req.user._id.toString()) {
-      const postingCap = await checkNewAccountPostingCap(req.user, { countRecent: false });
-      if (!postingCap.allowed) {
-        return res.status(429).json({
-          success: false,
-          code: 'new_account_posting_limit',
-          message: postingCap.message,
+    if (status === 'sold' && !isPhysicalMode(listing.mode)) {
+      return res.status(400).json({
+        success: false,
+        code: 'service_not_sellable',
+        message: 'Services are not sold out. Mark a job as completed or pause the service instead.',
+      });
+    }
+
+    // G5: new accounts keep the active-listing cap and duplicate-photo check when re-activating a listing
+    if (status === 'active' && listing.status !== 'active') {
+      if (listing.seller.toString() === req.user._id.toString()) {
+        const postingCap = await checkNewAccountPostingCap(req.user, { countRecent: false });
+        if (!postingCap.allowed) {
+          return res.status(429).json({
+            success: false,
+            code: 'new_account_posting_limit',
+            message: postingCap.message,
+          });
+        }
+      }
+      if (isPhysicalMode(listing.mode)) {
+        const hashes =
+          Array.isArray(listing.imageHashes) && listing.imageHashes.length
+            ? listing.imageHashes
+            : await hashListingImages(listing.images || []);
+        const duplicateCheck = await checkImageDuplicates({
+          sellerId: listing.seller,
+          hashes,
+          mode: listing.mode,
+          excludeListingId: listing._id,
+          excludeBatchId: listing.bulkBatchId || null,
         });
+        if (duplicateCheck.duplicateOfOwn) {
+          return res.status(400).json({
+            success: false,
+            code: 'duplicate_listing_photo',
+            message: DUPLICATE_LISTING_MESSAGE,
+          });
+        }
       }
     }
 
@@ -1128,6 +1296,7 @@ export const updateListingStatus = async (req, res, next) => {
     await listing.save();
 
     invalidateListingsCache(listing.bulkBatchId ? null : listing._id);
+    invalidateSellerStatsCache(listing.seller);
 
     const io = req.app.get('io');
     if (io) {
@@ -1145,13 +1314,15 @@ export const updateListingStatus = async (req, res, next) => {
 };
 
 // Load a listing the current user owns. Responds and returns null when not allowed.
-const loadOwnedListing = async (req, res) => {
+const loadOwnedListing = async (req, res, { includeHashes = false } = {}) => {
   const id = String(req.params.id || '');
   if (!mongoose.Types.ObjectId.isValid(id)) {
     res.status(400).json({ success: false, message: 'Invalid listing.' });
     return null;
   }
-  const listing = await Listing.findById(id);
+  const query = Listing.findById(id);
+  if (includeHashes) query.select('+imageHashes');
+  const listing = await query;
   if (!listing) {
     res.status(404).json({ success: false, message: 'Listing not found' });
     return null;
@@ -1230,7 +1401,7 @@ const emitStatus = (req, listing) => {
 // @route   POST /api/listings/:id/renew
 export const renewListing = async (req, res, next) => {
   try {
-    const listing = await loadOwnedListing(req, res);
+    const listing = await loadOwnedListing(req, res, { includeHashes: true });
     if (!listing) return;
     if (!isPhysicalMode(listing.mode)) {
       return res.status(400).json({ success: false, code: 'service_never_expires', message: SERVICE_LIFECYCLE_MESSAGE });
@@ -1244,6 +1415,24 @@ export const renewListing = async (req, res, next) => {
       if (!postingCap.allowed) {
         return res.status(429).json({ success: false, code: 'new_account_posting_limit', message: postingCap.message });
       }
+      const hashes =
+        Array.isArray(listing.imageHashes) && listing.imageHashes.length
+          ? listing.imageHashes
+          : await hashListingImages(listing.images || []);
+      const duplicateCheck = await checkImageDuplicates({
+        sellerId: listing.seller,
+        hashes,
+        mode: listing.mode,
+        excludeListingId: listing._id,
+        excludeBatchId: listing.bulkBatchId || null,
+      });
+      if (duplicateCheck.duplicateOfOwn) {
+        return res.status(400).json({
+          success: false,
+          code: 'duplicate_listing_photo',
+          message: DUPLICATE_LISTING_MESSAGE,
+        });
+      }
     }
     const now = new Date();
     listing.status = 'active';
@@ -1253,6 +1442,7 @@ export const renewListing = async (req, res, next) => {
     listing.stillAvailablePromptedAt = null;
     await listing.save();
     invalidateListingsCache(listing.bulkBatchId ? null : listing._id);
+    invalidateSellerStatsCache(listing.seller);
     if (wasExpired) emitStatus(req, listing);
     res.json({ success: true, message: `Renewed for ${LISTING_LIFETIME_DAYS} days.`, listing });
   } catch (error) {
@@ -1349,6 +1539,7 @@ export const markListingSold = async (req, res, next) => {
       const chatted = await Conversation.exists({
         listing: listing._id,
         participants: { $all: [req.user._id, rawBuyer] },
+        status: { $ne: 'declined' },
       });
       if (!chatted) {
         return res.status(400).json({ success: false, message: 'Pick someone who chatted with you about this item.' });
@@ -1357,25 +1548,37 @@ export const markListingSold = async (req, res, next) => {
     }
 
     const now = new Date();
-    listing.status = 'sold';
-    listing.soldAt = now;
-    listing.soldTo = buyerId;
-    listing.stillAvailablePromptedAt = null;
-    await listing.save();
-    invalidateListingsCache(listing.bulkBatchId ? null : listing._id);
-    emitStatus(req, listing);
+    const updated = await Listing.findOneAndUpdate(
+      { _id: listing._id, status: { $ne: 'sold' } },
+      {
+        $set: {
+          status: 'sold',
+          soldAt: now,
+          soldTo: buyerId,
+          stillAvailablePromptedAt: null,
+        },
+      },
+      { new: true }
+    );
+    if (!updated) {
+      return res.status(400).json({ success: false, message: 'This listing is already marked as sold.' });
+    }
+
+    invalidateListingsCache(updated.bulkBatchId ? null : updated._id);
+    invalidateSellerStatsCache(updated.seller);
+    emitStatus(req, updated);
 
     if (buyerId) {
       const sellerName = req.user?.name || 'The seller';
       sendPushToUser(buyerId, {
         title: 'How did the deal go?',
-        body: `${sellerName} marked "${listing.title}" as sold to you. Leave a quick review to help other buyers.`,
-        url: `/usr/${req.user._id}?review=1`,
-        tag: `review-${listing._id}`,
+        body: `${sellerName} marked "${updated.title}" as sold to you. Leave a quick review to help other buyers.`,
+        url: `/usr/${req.user._id}?review=1&listingId=${updated._id}`,
+        tag: `review-${updated._id}`,
       }).catch(() => {});
     }
 
-    res.json({ success: true, message: 'Marked as sold.', listing });
+    res.json({ success: true, message: 'Marked as sold.', listing: updated });
   } catch (error) {
     next(error);
   }
@@ -1387,8 +1590,8 @@ export const toggleFavorite = async (req, res, next) => {
   try {
     const listingId = String(req.params.id || '');
     const userId = req.user._id;
-    const listingExists = await Listing.exists({ _id: listingId });
-    if (!listingExists) {
+    const listingDoc = await Listing.findById(listingId).select('status').lean();
+    if (!listingDoc) {
       return res.status(404).json({ success: false, message: 'Listing not found' });
     }
 
@@ -1397,6 +1600,15 @@ export const toggleFavorite = async (req, res, next) => {
     let desired = typeof req.body?.favorite === 'boolean' ? req.body.favorite : null;
     if (desired === null) {
       desired = !(await User.exists({ _id: userId, favorites: listingId }));
+    }
+
+    // Block saving expired/inactive/sold listings while still allowing users to remove them from saved
+    if (desired && listingDoc.status !== 'active') {
+      return res.status(400).json({
+        success: false,
+        code: 'listing_unavailable',
+        message: 'This listing is no longer available to save.',
+      });
     }
 
     // Atomic conditional update: only one request can ever flip the state

@@ -17,17 +17,33 @@ export function startBackgroundJobs({ io = null } = {}) {
   if (started || process.env.DISABLE_BACKGROUND_JOBS === 'true') return;
   started = true;
 
-  const runLifecycle = () =>
+  let lifecycleRunning = false;
+  let flushRunning = false;
+
+  const runLifecycle = () => {
+    if (lifecycleRunning) return;
+    lifecycleRunning = true;
     runListingLifecycleSweep({ io, onChanged: () => invalidateListingsCache() })
       .then((s) => {
         if (s.expired || s.prompted || s.backfilled) {
           console.log(`[Lifecycle] expired ${s.expired}, asked "still available" on ${s.prompted}, dated ${s.backfilled} older listings`);
         }
       })
-      .catch((err) => console.warn('[Lifecycle] sweep failed:', err?.message || err));
+      .catch((err) => console.warn('[Lifecycle] sweep failed:', err?.message || err))
+      .finally(() => {
+        lifecycleRunning = false;
+      });
+  };
 
-  const runFlush = () =>
-    flushPendingSavedSearchPushes().catch((err) => console.warn('[SavedSearch] flush failed:', err?.message || err));
+  const runFlush = () => {
+    if (flushRunning) return;
+    flushRunning = true;
+    flushPendingSavedSearchPushes()
+      .catch((err) => console.warn('[SavedSearch] flush failed:', err?.message || err))
+      .finally(() => {
+        flushRunning = false;
+      });
+  };
 
   // Older listings get bumpedAt = createdAt so the "Newest" order stays natural (one quick update)
   setTimeout(() => {

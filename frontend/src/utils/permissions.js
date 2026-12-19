@@ -312,11 +312,22 @@ export async function subscribeToWebPush() {
     const publicKey = vapidRes.data?.publicKey;
     if (!publicKey) return { ok: false, reason: 'no-vapid' };
 
+    const expectedKeyBytes = urlBase64ToUint8Array(publicKey);
     let subscription = await registration.pushManager.getSubscription();
+    if (subscription?.options?.applicationServerKey) {
+      const existingBytes = new Uint8Array(subscription.options.applicationServerKey);
+      const mismatch =
+        existingBytes.length !== expectedKeyBytes.length ||
+        existingBytes.some((b, i) => b !== expectedKeyBytes[i]);
+      if (mismatch) {
+        await subscription.unsubscribe().catch(() => {});
+        subscription = null;
+      }
+    }
     if (!subscription) {
       subscription = await registration.pushManager.subscribe({
         userVisibleOnly: true,
-        applicationServerKey: urlBase64ToUint8Array(publicKey),
+        applicationServerKey: expectedKeyBytes,
       });
     }
 

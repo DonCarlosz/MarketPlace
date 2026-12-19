@@ -107,6 +107,7 @@ conversationSchema.pre('validate', function () {
 });
 
 conversationSchema.index({ participants: 1, listing: 1 });
+conversationSchema.index({ listing: 1, status: 1, lastMessageAt: -1 });
 conversationSchema.index({ lastMessageAt: -1 });
 conversationSchema.index({ receiver: 1, status: 1 });
 // Inbox query: conversations for one participant, newest activity first.

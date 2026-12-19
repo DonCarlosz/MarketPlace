@@ -7,6 +7,7 @@ import { formatPrice } from '../utils/format';
 import { landingRouteCache } from '../utils/routeCache';
 import ListingCard from '../components/ListingCard';
 import PullToRefresh from '../components/PullToRefresh';
+import { CATEGORIES_BY_MODE } from '../shared/taxonomy';
 import {
  Store,
  RefreshCw,
@@ -21,6 +22,11 @@ import {
  Pause,
  X,
 } from 'lucide-react';
+
+const SERVICE_CATEGORIES = new Set(CATEGORIES_BY_MODE.service || []);
+const prefersReducedMotion = () =>
+ typeof window !== 'undefined' &&
+ window.matchMedia?.('(prefers-reduced-motion: reduce)').matches;
 
 const CATEGORY_TILES = [
  {
@@ -99,22 +105,33 @@ export default function LandingPage() {
 
  // 1-direction infinite auto-switching Hero banner track
  const [trackIndex, setTrackIndex] = useState(1);
- const [enableTransition, setEnableTransition] = useState(true);
- const [isPlaying, setIsPlaying] = useState(true);
+ const [enableTransition, setEnableTransition] = useState(() => !prefersReducedMotion());
+ const [isPlaying, setIsPlaying] = useState(() => !prefersReducedMotion());
 
  const carouselRef = useRef(null);
 
  const nextSlide = () => {
+ if (prefersReducedMotion()) {
+ setEnableTransition(false);
+ setTrackIndex((prev) => (prev >= 3 ? 1 : prev + 1));
+ return;
+ }
  setEnableTransition(true);
- setTrackIndex((prev) => prev + 1);
+ setTrackIndex((prev) => Math.min(4, prev + 1));
  };
 
  const prevSlide = () => {
+ if (prefersReducedMotion()) {
+ setEnableTransition(false);
+ setTrackIndex((prev) => (prev <= 1 ? 3 : prev - 1));
+ return;
+ }
  setEnableTransition(true);
- setTrackIndex((prev) => prev - 1);
+ setTrackIndex((prev) => Math.max(0, prev - 1));
  };
 
- const handleTransitionEnd = () => {
+ const handleTransitionEnd = (e) => {
+ if (e.target !== e.currentTarget) return;
  if (trackIndex >= 4) {
  setEnableTransition(false);
  setTrackIndex(1);
@@ -126,23 +143,33 @@ export default function LandingPage() {
 
  // Re-enable transition smoothly on next frame after track reset
  useEffect(() => {
- if (!enableTransition) {
- const raf = requestAnimationFrame(() => {
- requestAnimationFrame(() => {
+ if (!enableTransition && !prefersReducedMotion()) {
+ let raf2 = null;
+ const raf1 = requestAnimationFrame(() => {
+ raf2 = requestAnimationFrame(() => {
  setEnableTransition(true);
  });
  });
- return () => cancelAnimationFrame(raf);
+ return () => {
+ cancelAnimationFrame(raf1);
+ if (raf2 !== null) cancelAnimationFrame(raf2);
+ };
  }
+ return undefined;
  }, [enableTransition]);
 
  // Continuous forward auto-switch every 5.5 seconds (pauses when tab is hidden)
  useEffect(() => {
- if (!isPlaying) return;
+ if (!isPlaying) return undefined;
  const interval = setInterval(() => {
  if (!document.hidden) {
+ if (prefersReducedMotion()) {
+ setEnableTransition(false);
+ setTrackIndex((prev) => (prev >= 3 ? 1 : prev + 1));
+ } else {
  setEnableTransition(true);
- setTrackIndex((prev) => prev + 1);
+ setTrackIndex((prev) => Math.min(4, prev + 1));
+ }
  }
  }, 5500);
  return () => clearInterval(interval);
@@ -200,11 +227,13 @@ export default function LandingPage() {
 
  const handleSearchSubmit = (e) => {
  e.preventDefault();
- if (localSearch.trim()) {
  setSearchQuery(localSearch.trim());
- }
- if (selectedSearchCat && selectedSearchCat !== 'All') {
- setSelectedCategory(selectedSearchCat);
+ const nextCat = selectedSearchCat || 'All';
+ if (nextCat !== 'All') {
+ setMode(SERVICE_CATEGORIES.has(nextCat) ? 'service' : 'second-hand');
+ setSelectedCategory(nextCat);
+ } else {
+ setSelectedCategory('All');
  }
  navigate('/market');
  };
@@ -525,19 +554,14 @@ export default function LandingPage() {
  {/* Category Dropdown */}
  <select
  value={selectedSearchCat}
- onChange={(e) => {
- setSelectedSearchCat(e.target.value);
- if (e.target.value !== 'All') {
- setSelectedCategory(e.target.value);
- }
- }}
+ onChange={(e) => setSelectedSearchCat(e.target.value)}
  className="hidden md:block bg-slate-100 hover:bg-slate-200 text-slate-700 text-xs font-semibold rounded-full px-3 py-1.5 border border-slate-200 focus:outline-none cursor-pointer"
  >
  <option value="All">All Categories</option>
  <option value="Electronics">Electronics</option>
  <option value="Vehicles">Vehicles</option>
- <option value="Fashion & Apparel">Fashion</option>
- <option value="Furniture">Home & Furniture</option>
+ <option value="Fashion & Clothing">Fashion</option>
+ <option value="Furniture & Home">Home & Furniture</option>
  <option value="Barbers & Hair">Barbers & Hair</option>
  <option value="Home Repair & Handyman">Handwork</option>
  <option value="Tutors & Lessons">Tutors</option>

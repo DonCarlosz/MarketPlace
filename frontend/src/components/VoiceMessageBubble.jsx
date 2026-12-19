@@ -1,4 +1,4 @@
-import React, { useState, useRef, useEffect, useMemo } from 'react';
+import React, { useState, useRef, useEffect, useLayoutEffect, useMemo } from 'react';
 import { Play, Pause, Mic, Loader2 } from 'lucide-react';
 import { resolveMediaUrl } from '../services/api';
 import { setAudioSessionType, AUDIO_SESSION_PLAYBACK } from '../utils/audioSession';
@@ -66,6 +66,8 @@ export default function VoiceMessageBubble({
   const pendingSrcRef = useRef('');
   const wantsPlayRef = useRef(false);
   const retainedRef = useRef('');
+  const appliedSrcRef = useRef('');
+  const restoreTimeRef = useRef(0);
 
   const retainLocal = (blobUrl) => {
     if (retainedRef.current === blobUrl) return;
@@ -79,22 +81,57 @@ export default function VoiceMessageBubble({
   const srcRef = useRef(src);
   srcRef.current = src;
 
+  const syncAudioSrc = (audio, nextSrc) => {
+    if (!audio) return;
+    const normalized = nextSrc || '';
+    if (appliedSrcRef.current === normalized) return;
+    appliedSrcRef.current = normalized;
+    if (normalized) {
+      audio.src = normalized;
+    } else {
+      audio.removeAttribute('src');
+      audio.load();
+    }
+  };
+
   // When a deferred local source is waiting and playback stops, swap to the local blob URL
-  const applyPendingSrc = () => {
+  // while preserving paused seek position so resuming continues from the exact timestamp.
+  const applyPendingSrc = (preservePosition = false) => {
     if (pendingSrcRef.current) {
       const next = pendingSrcRef.current;
       pendingSrcRef.current = '';
+      const audio = audioRef.current;
+      restoreTimeRef.current =
+        preservePosition && audio && Number.isFinite(audio.currentTime) && audio.currentTime > 0
+          ? audio.currentTime
+          : 0;
+      srcRef.current = next;
       setSrc(next);
     }
   };
 
+  // Reset visual/playback state ONLY when switching to a different voice note (rawUrl changes)
   useEffect(() => {
     wantsPlayRef.current = false;
     pendingSrcRef.current = '';
+    restoreTimeRef.current = 0;
     setWaitingToPlay(false);
+    setLoadError(false);
+    setPlaying(false);
+    setCurrentTime(0);
+    setDuration(Number(voice?.duration) || 0);
+    playedNotifiedRef.current = false;
+
+    const audio = audioRef.current;
+    if (audio && !audio.paused) {
+      audio.pause();
+      if (activeVoiceAudio === audio) activeVoiceAudio = null;
+    }
+
     if (isLocalBlob || !rawUrl) {
       setCachedUrl('');
       setDownloadStatus('ready');
+      srcRef.current = remoteSrc;
       setSrc(remoteSrc);
       return undefined;
     }
@@ -102,13 +139,16 @@ export default function VoiceMessageBubble({
       if (!objectUrl) return;
       retainLocal(objectUrl);
       setCachedUrl(objectUrl);
-      const audio = audioRef.current;
-      const busy = audio && (!audio.paused || wantsPlayRef.current);
+      const el = audioRef.current;
+      const busy = el && (!el.paused || wantsPlayRef.current);
       if (busy && srcRef.current !== objectUrl) {
         // Already playing (or about to play) the remote URL: switch after playback stops
         pendingSrcRef.current = objectUrl;
-      } else {
+      } else if (srcRef.current !== objectUrl) {
         pendingSrcRef.current = '';
+        restoreTimeRef.current =
+          el && Number.isFinite(el.currentTime) && el.currentTime > 0 ? el.currentTime : 0;
+        srcRef.current = objectUrl;
         setSrc(objectUrl);
       }
     };
@@ -119,6 +159,7 @@ export default function VoiceMessageBubble({
       applyReady(initial);
     } else {
       setCachedUrl('');
+      srcRef.current = remoteSrc;
       setSrc(remoteSrc);
       setDownloadStatus(getVoiceNoteState(rawUrl).status);
     }
@@ -146,19 +187,16 @@ export default function VoiceMessageBubble({
     };
   }, [rawUrl]);
 
+  // Apply src changes to <audio> without resetting already-started playback when togglePlay set it imperatively
+  useLayoutEffect(() => {
+    setLoadError(false);
+    syncAudioSrc(audioRef.current, src);
+  }, [src]);
+
   const waveformBars = useMemo(
     () => normalizeWaveformBars(voice?.waveform, `${rawUrl}-${voice?.duration || 0}`, 28),
     [voice?.waveform, rawUrl, voice?.duration]
   );
-
-  // Reset playback visual state ONLY when the audio source URL actually changes
-  useEffect(() => {
-    setLoadError(false);
-    setPlaying(false);
-    setCurrentTime(0);
-    setDuration(Number(voice?.duration) || 0);
-    playedNotifiedRef.current = false;
-  }, [src]);
 
   // Sync updated metadata duration without disturbing active playback
   useEffect(() => {
@@ -179,7 +217,7 @@ export default function VoiceMessageBubble({
     }
   }, [playbackRate]);
 
-  // Bind HTML5 <audio> listeners strictly to [src] so re-renders NEVER pause playback
+  // Bind HTML5 <audio> listeners once for component lifetime so blob URL upgrades never pause playback
   useEffect(() => {
     const audio = audioRef.current;
     if (!audio) return undefined;
@@ -187,6 +225,20 @@ export default function VoiceMessageBubble({
     const syncDuration = () => {
       if (Number.isFinite(audio.duration) && audio.duration > 0) {
         setDuration(audio.duration);
+      }
+      if (restoreTimeRef.current > 0) {
+        const target = restoreTimeRef.current;
+        restoreTimeRef.current = 0;
+        const clamped =
+          Number.isFinite(audio.duration) && audio.duration > 0
+            ? Math.min(target, Math.max(0, audio.duration - 0.05))
+            : target;
+        try {
+          audio.currentTime = clamped;
+          setCurrentTime(clamped);
+        } catch {
+          // Non-blocking
+        }
       }
     };
     const onTimeUpdate = () => {
@@ -196,16 +248,17 @@ export default function VoiceMessageBubble({
     };
     const onEnded = () => {
       if (activeVoiceAudio === audio) activeVoiceAudio = null;
+      restoreTimeRef.current = 0;
       setPlaying(false);
       setBuffering(false);
       setCurrentTime(0);
-      applyPendingSrc();
+      applyPendingSrc(false);
     };
     const onPause = () => {
       if (activeVoiceAudio === audio) activeVoiceAudio = null;
       setPlaying(false);
       setBuffering(false);
-      applyPendingSrc();
+      applyPendingSrc(true);
     };
     const onWaiting = () => setBuffering(true);
     const onPlaying = () => {
@@ -265,7 +318,7 @@ export default function VoiceMessageBubble({
       audio.removeEventListener('waiting', onWaiting);
       audio.removeEventListener('error', onError);
     };
-  }, [src]);
+  }, []);
 
   // Keep audio.play() synchronous inside the user tap gesture (mandatory for iOS Safari / PWA)
   const togglePlay = () => {
@@ -303,7 +356,8 @@ export default function VoiceMessageBubble({
           if (srcRef.current !== objectUrl) {
             srcRef.current = objectUrl;
             pendingSrcRef.current = '';
-            el.src = objectUrl;
+            restoreTimeRef.current = 0;
+            syncAudioSrc(el, objectUrl);
             setSrc(objectUrl);
           }
           try {
@@ -420,7 +474,6 @@ export default function VoiceMessageBubble({
     >
       <audio
         ref={audioRef}
-        src={src}
         preload="auto"
         playsInline
         className="hidden"

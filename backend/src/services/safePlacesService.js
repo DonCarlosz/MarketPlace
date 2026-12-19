@@ -1,4 +1,5 @@
 import Listing from '../models/Listing.js';
+import { resolveCityCoordinatesStrict } from '../utils/geo.js';
 import {
   getAiClient,
   generateWithFallback,
@@ -399,8 +400,12 @@ async function fetchOverpassNearbyPlaces(lat, lng, radiusMeters = 3000) {
     const controller = new AbortController();
     const timeout = setTimeout(() => controller.abort(), 6000);
 
-    const res = await fetch(url, { signal: controller.signal });
-    clearTimeout(timeout);
+    let res;
+    try {
+      res = await fetch(url, { signal: controller.signal });
+    } finally {
+      clearTimeout(timeout);
+    }
 
     if (!res.ok) return [];
     const data = await res.json();
@@ -434,19 +439,52 @@ async function fetchOverpassNearbyPlaces(lat, lng, radiusMeters = 3000) {
  * Calculate distance between two coordinate pairs in km
  */
 function getDistanceKm(lat1, lon1, lat2, lon2) {
-  if (!lat1 || !lon1 || !lat2 || !lon2) return null;
+  if (lat1 == null || lon1 == null || lat2 == null || lon2 == null) return null;
+  const nLat1 = Number(lat1);
+  const nLon1 = Number(lon1);
+  const nLat2 = Number(lat2);
+  const nLon2 = Number(lon2);
+  if (
+    !Number.isFinite(nLat1) ||
+    !Number.isFinite(nLon1) ||
+    !Number.isFinite(nLat2) ||
+    !Number.isFinite(nLon2) ||
+    (nLat1 === 0 && nLon1 === 0) ||
+    (nLat2 === 0 && nLon2 === 0)
+  ) {
+    return null;
+  }
   const R = 6371;
-  const dLat = ((lat2 - lat1) * Math.PI) / 180;
-  const dLon = ((lon2 - lon1) * Math.PI) / 180;
-  const a =
+  const dLat = ((nLat2 - nLat1) * Math.PI) / 180;
+  const dLon = ((nLon2 - nLon1) * Math.PI) / 180;
+  const rawA =
     Math.sin(dLat / 2) * Math.sin(dLat / 2) +
-    Math.cos((lat1 * Math.PI) / 180) *
-      Math.cos((lat2 * Math.PI) / 180) *
+    Math.cos((nLat1 * Math.PI) / 180) *
+      Math.cos((nLat2 * Math.PI) / 180) *
       Math.sin(dLon / 2) *
       Math.sin(dLon / 2);
+  const a = Math.min(1, Math.max(0, rawA));
   const c = 2 * Math.atan2(Math.sqrt(a), Math.sqrt(1 - a));
   return Number((R * c).toFixed(1));
 }
+
+const SORTED_HUB_KEYS = Object.keys(NIGERIAN_SAFE_HUBS).sort((a, b) => b.length - a.length);
+
+function matchSafeHubKey(city) {
+  const normalized = String(city || '')
+    .toLowerCase()
+    .replace(/[_-]+/g, ' ')
+    .replace(/[^a-z0-9 ]/g, ' ')
+    .replace(/\s+/g, ' ')
+    .trim();
+  if (normalized.length < 3) return null;
+  if (Object.hasOwn(NIGERIAN_SAFE_HUBS, normalized)) return normalized;
+  const padded = ` ${normalized} `;
+  return SORTED_HUB_KEYS.find((k) => padded.includes(` ${k} `)) || null;
+}
+
+const formatDistanceLabel = (dist) =>
+  dist !== null && dist !== undefined ? `${dist} km away` : 'Nearby in your city';
 
 /**
  * Smart Geo-AI Safe Meetup Spot Generator
@@ -492,17 +530,17 @@ export async function getSmartSafeMeetupSpots({
     candidatePlaces = await fetchOverpassNearbyPlaces(lat, lng, 3500);
   }
 
-  // Identify matching regional hubs for this specific city
-  const normalizedCity = (city || '').toLowerCase().trim();
-  const matchedKey = Object.keys(NIGERIAN_SAFE_HUBS).find(
-    (k) => normalizedCity.includes(k) || k.includes(normalizedCity)
-  );
+  // Identify matching regional hubs for this specific city using exact/word-boundary matching
+  const matchedKey = matchSafeHubKey(city);
 
   let regionalHubs = matchedKey ? NIGERIAN_SAFE_HUBS[matchedKey] : [];
 
-  // If no predefined hubs and Overpass returned no places, build city-specific verified hubs (NEVER default to Lagos)
+  // If no predefined hubs and Overpass returned no places, build city-specific verified hubs (NEVER default to another city's coordinates)
   if (regionalHubs.length === 0 && candidatePlaces.length === 0) {
-    const cityName = city || 'Nigeria';
+    const cityName = (city || '').trim() || 'Nigeria';
+    const strictCoords = resolveCityCoordinatesStrict(cityName);
+    const fallbackLat = Number.isFinite(Number(lat)) && Number(lat) !== 0 ? Number(lat) : strictCoords ? strictCoords[1] : null;
+    const fallbackLng = Number.isFinite(Number(lng)) && Number(lng) !== 0 ? Number(lng) : strictCoords ? strictCoords[0] : null;
     regionalHubs = [
       {
         name: `${cityName} Main Commercial Bank Plaza & ATM Forecourt`,
@@ -510,8 +548,8 @@ export async function getSmartSafeMeetupSpots({
         locationType: 'bank_security_zone',
         spaceTag: '24/7 Security & CCTV',
         plainDescription: `Meet outside the main commercial bank ATM gallery in ${cityName}. Paved forecourt, CCTV surveillance, and high public activity.`,
-        lat: lat || 6.7032,
-        lng: lng || 6.3265,
+        lat: fallbackLat,
+        lng: fallbackLng,
       },
       {
         name: `${cityName} Central Market Main Gate Plaza`,
@@ -519,8 +557,8 @@ export async function getSmartSafeMeetupSpots({
         locationType: 'commercial_plaza',
         spaceTag: 'Open Space & Vehicle Accessible',
         plainDescription: `Meet on the open paved plaza directly facing the central market in ${cityName}. High visibility with room for vehicle loading and daylight inspection.`,
-        lat: lat || 6.7045,
-        lng: lng || 6.3278,
+        lat: fallbackLat,
+        lng: fallbackLng,
       },
       {
         name: `TotalEnergies Mega Station Forecourt (${cityName})`,
@@ -528,8 +566,8 @@ export async function getSmartSafeMeetupSpots({
         locationType: 'fuel_station_forecourt',
         spaceTag: 'Open Space & Vehicle Accessible',
         plainDescription: `Meet on the open illuminated forecourt near the convenience mart in ${cityName}. Excellent parking space for vehicle loading and bulky item inspection.`,
-        lat: lat || 6.699,
-        lng: lng || 6.329,
+        lat: fallbackLat,
+        lng: fallbackLng,
       },
       {
         name: `NNPC Mega Station Open Concourse (${cityName})`,
@@ -537,8 +575,8 @@ export async function getSmartSafeMeetupSpots({
         locationType: 'fuel_station_forecourt',
         spaceTag: 'Open Space & CCTV Monitored',
         plainDescription: `Meet in the open customer parking area in ${cityName}. Active commercial zone with round-the-clock lighting and security attendance.`,
-        lat: lat || 6.708,
-        lng: lng || 6.321,
+        lat: fallbackLat,
+        lng: fallbackLng,
       },
     ];
   }
@@ -625,8 +663,8 @@ Return strict JSON array:
             }
             seenIndices.add(idx);
             const candidate = combinedCandidates[idx];
-            const spotLat = Number(candidate.lat) || lat;
-            const spotLng = Number(candidate.lng) || lng;
+            const spotLat = Number.isFinite(Number(candidate.lat)) ? Number(candidate.lat) : (lat || null);
+            const spotLng = Number.isFinite(Number(candidate.lng)) ? Number(candidate.lng) : (lng || null);
             const dist =
               lat && lng && spotLat && spotLng ? getDistanceKm(lat, lng, spotLat, spotLng) : null;
             const safeAddress = candidate.address || `${candidate.name}, ${city}`;
@@ -646,7 +684,7 @@ Return strict JSON array:
                   candidate.plainDescription ||
                   `Meet in daylight at ${candidate.name} in ${city} with public visibility and security nearby.`
               ),
-              distance: dist ? `${dist} km away` : 'Nearby in your city',
+              distance: formatDistanceLabel(dist),
               distanceKm: dist,
               mapUrl: `https://www.google.com/maps/search/?api=1&query=${searchQuery}`,
               lat: spotLat,
@@ -664,21 +702,39 @@ Return strict JSON array:
     }
   }
 
-  // Fallback: format regional hubs with distance and map URLs
-  return regionalHubs.map((hub) => {
-    const dist = lat && lng && hub.lat && hub.lng ? getDistanceKm(lat, lng, hub.lat, hub.lng) : null;
-    const searchQuery = encodeURIComponent(`${hub.name} ${hub.address}`);
+  // Fallback: format combined candidates (Overpass venues + regional hubs) so Overpass results are never discarded
+  const fallbackSource = regionalHubs.length > 0 ? regionalHubs : combinedCandidates.slice(0, 6);
+  const amenityTypeMap = {
+    bank: 'bank_security_zone',
+    fuel: 'fuel_station_forecourt',
+    mall: 'mall_entrance',
+    supermarket: 'supermarket_plaza',
+    department_store: 'commercial_plaza',
+    police: 'bank_security_zone',
+  };
+
+  return fallbackSource.map((hub) => {
+    const hubLat = Number.isFinite(Number(hub.lat)) ? Number(hub.lat) : null;
+    const hubLng = Number.isFinite(Number(hub.lng)) ? Number(hub.lng) : null;
+    const dist = lat && lng && hubLat && hubLng ? getDistanceKm(lat, lng, hubLat, hubLng) : null;
+    const safeAddress = hub.address || `${hub.name}, ${city}`;
+    const searchQuery = encodeURIComponent(`${hub.name} ${safeAddress}`);
+    const locType = hub.locationType || amenityTypeMap[hub.amenity] || 'commercial_plaza';
     return {
       name: hub.name,
-      address: hub.address,
-      locationType: hub.locationType,
-      spaceTag: hub.spaceTag,
-      plainDescription: hub.plainDescription,
-      distance: dist ? `${dist} km away` : 'Nearby in your city',
+      address: safeAddress,
+      locationType: locType,
+      spaceTag:
+        hub.spaceTag ||
+        (locType === 'bank_security_zone' ? '24/7 Security & CCTV' : 'Open Space & Vehicle Accessible'),
+      plainDescription:
+        hub.plainDescription ||
+        `Meet in daylight at ${hub.name} in ${city || 'your area'} with public visibility and security nearby.`,
+      distance: formatDistanceLabel(dist),
       distanceKm: dist,
       mapUrl: `https://www.google.com/maps/search/?api=1&query=${searchQuery}`,
-      lat: hub.lat,
-      lng: hub.lng,
+      lat: hubLat,
+      lng: hubLng,
     };
   });
 }

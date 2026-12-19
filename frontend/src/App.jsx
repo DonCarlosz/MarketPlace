@@ -148,21 +148,33 @@ function ScrollManager() {
   useEffect(() => {
     if (pathname === '/messages') {
       window.scrollTo(0, 0);
-      return;
+      return undefined;
     }
 
     if (TAB_ROUTES.has(pathname) && routeScrollCache.has(pathname)) {
       const savedY = routeScrollCache.get(pathname) || 0;
-      requestAnimationFrame(() => {
+      const restoreRaf = requestAnimationFrame(() => {
         window.scrollTo({ top: savedY, behavior: 'instant' });
       });
-      return;
+      return () => cancelAnimationFrame(restoreRaf);
     }
 
     if (navType !== 'POP') {
       window.scrollTo(0, 0);
     }
+    return undefined;
   }, [pathname, navType]);
+
+  // Keep canonical link updated across SPA navigations (ListingDetailPage manages /listing/:id)
+  useEffect(() => {
+    if (pathname.startsWith('/listing/')) return;
+    const canonical = document.getElementById('canonical-link');
+    if (canonical) {
+      const origin =
+        (import.meta.env.VITE_SITE_URL || '').replace(/\/+$/, '') || 'https://obuy.vercel.app';
+      canonical.setAttribute('href', `${origin}${pathname || '/'}`);
+    }
+  }, [pathname]);
 
   return null;
 }
@@ -211,18 +223,24 @@ function AppContent() {
   // Gentle bandwidth-aware prefetch of the 2 primary next routes only after initial content settles
   useEffect(() => {
     if (typeof navigator !== 'undefined' && navigator.connection?.saveData) return undefined;
+    let idleHandle = null;
     const preloadPrimaryNext = () => {
-      loadHomePage();
-      loadListingDetailPage();
+      loadHomePage().catch(() => {});
+      loadListingDetailPage().catch(() => {});
     };
     const timer = setTimeout(() => {
       if (typeof window !== 'undefined' && 'requestIdleCallback' in window) {
-        window.requestIdleCallback(preloadPrimaryNext, { timeout: 3000 });
+        idleHandle = window.requestIdleCallback(preloadPrimaryNext, { timeout: 3000 });
       } else {
         preloadPrimaryNext();
       }
     }, 3000);
-    return () => clearTimeout(timer);
+    return () => {
+      clearTimeout(timer);
+      if (idleHandle !== null && typeof window !== 'undefined' && 'cancelIdleCallback' in window) {
+        window.cancelIdleCallback(idleHandle);
+      }
+    };
   }, []);
 
   const routeElement = (

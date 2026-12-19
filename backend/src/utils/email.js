@@ -7,16 +7,31 @@ const __dirname = path.dirname(__filename);
 dotenv.config({ path: path.join(__dirname, '../../.env') });
 
 const BREVO_API_URL = 'https://api.brevo.com/v3/smtp/email';
+const BREVO_TIMEOUT_MS = 10000;
+
+const escapeHtml = (value) =>
+  String(value ?? '')
+    .replace(/&/g, '&amp;')
+    .replace(/</g, '&lt;')
+    .replace(/>/g, '&gt;')
+    .replace(/"/g, '&quot;')
+    .replace(/'/g, '&#39;');
 
 export const sendOtpEmail = async ({ toEmail, toName = 'Member', otp, purpose = 'signup' }) => {
-  const BREVO_API_KEY = process.env.BREVO_API_KEY;
+  const BREVO_API_KEY = (process.env.BREVO_API_KEY || '').trim();
+  if (!BREVO_API_KEY) {
+    throw new Error('Email delivery service is not configured (BREVO_API_KEY missing).');
+  }
   const SENDER_EMAIL = process.env.BREVO_SENDER_EMAIL || 'denrichy111@gmail.com';
   const SENDER_NAME = process.env.BREVO_SENDER_NAME || 'oBuy';
   const isForgotPassword = purpose === 'forgot_password';
 
+  const cleanName = String(toName || 'Member').replace(/[\r\n]+/g, ' ').trim().slice(0, 60) || 'Member';
+  const cleanOtp = String(otp || '').trim();
+
   const subject = isForgotPassword
-    ? `oBuy password reset code: ${otp}`
-    : `Your oBuy verification code: ${otp}`;
+    ? `oBuy password reset code: ${cleanOtp}`
+    : `Your oBuy verification code: ${cleanOtp}`;
 
   const heading = isForgotPassword ? 'Password Reset Code' : 'Email Verification';
   const intro = isForgotPassword
@@ -26,11 +41,11 @@ export const sendOtpEmail = async ({ toEmail, toName = 'Member', otp, purpose = 
   const textContent = `
 oBuy Verification
 
-Hello ${toName},
+Hello ${cleanName},
 
 ${intro}
 
-Verification Code: ${otp}
+Verification Code: ${cleanOtp}
 
 This code expires in 10 minutes. Enter it in the app to complete your verification.
 
@@ -39,20 +54,24 @@ If you did not request this code, you can safely ignore this email.
 oBuy - Safe, direct neighborhood buying & selling
 `.trim();
 
+  const brandIconUrl = escapeHtml(
+    process.env.BRAND_ICON_URL || 'https://marketplace-5wy3.onrender.com/brand-icon.png'
+  );
+
   const htmlContent = `
     <!DOCTYPE html>
     <html lang="en">
     <head>
       <meta charset="UTF-8">
       <meta name="viewport" content="width=device-width, initial-scale=1.0">
-      <title>${subject}</title>
+      <title>${escapeHtml(subject)}</title>
     </head>
     <body style="margin: 0; padding: 24px 0; background-color: #f8fafc; font-family: -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif;">
       <table align="center" border="0" cellpadding="0" cellspacing="0" width="100%" style="max-width: 500px; margin: 0 auto; background-color: #ffffff; border: 1px solid #e2e8f0; border-radius: 16px; overflow: hidden;">
         <tr>
           <td style="padding: 28px 28px 16px 28px; text-align: center; border-bottom: 1px solid #f1f5f9;">
             <img
-              src="${process.env.BRAND_ICON_URL || 'https://marketplace-5wy3.onrender.com/brand-icon.png'}"
+              src="${brandIconUrl}"
               alt="oBuy"
               width="48"
               height="48"
@@ -63,12 +82,12 @@ oBuy - Safe, direct neighborhood buying & selling
         </tr>
         <tr>
           <td style="padding: 28px;">
-            <h2 style="margin: 0 0 8px 0; font-size: 16px; font-weight: 600; color: #1e293b;">${heading}</h2>
-            <p style="margin: 0 0 16px 0; font-size: 14px; color: #334155;">Hello <strong>${toName}</strong>,</p>
-            <p style="margin: 0 0 20px 0; font-size: 14px; line-height: 1.5; color: #475569;">${intro}</p>
+            <h2 style="margin: 0 0 8px 0; font-size: 16px; font-weight: 600; color: #1e293b;">${escapeHtml(heading)}</h2>
+            <p style="margin: 0 0 16px 0; font-size: 14px; color: #334155;">Hello <strong>${escapeHtml(cleanName)}</strong>,</p>
+            <p style="margin: 0 0 20px 0; font-size: 14px; line-height: 1.5; color: #475569;">${escapeHtml(intro)}</p>
 
             <div style="background-color: #f8fafc; border: 1px solid #e2e8f0; border-radius: 12px; padding: 18px; text-align: center; margin: 0 0 20px 0;">
-              <span style="font-family: -apple-system, BlinkMacSystemFont, 'Segoe UI', monospace; font-size: 32px; font-weight: 800; letter-spacing: 8px; color: #ea580c; display: inline-block; padding-left: 8px;">${otp}</span>
+              <span style="font-family: -apple-system, BlinkMacSystemFont, 'Segoe UI', monospace; font-size: 32px; font-weight: 800; letter-spacing: 8px; color: #ea580c; display: inline-block; padding-left: 8px;">${escapeHtml(cleanOtp)}</span>
               <p style="margin: 8px 0 0 0; font-size: 12px; color: #64748b;">Expires in 10 minutes</p>
             </div>
 
@@ -89,7 +108,7 @@ oBuy - Safe, direct neighborhood buying & selling
 
   const payload = {
     sender: { name: SENDER_NAME, email: SENDER_EMAIL },
-    to: [{ email: toEmail, name: toName }],
+    to: [{ email: toEmail, name: cleanName }],
     replyTo: { email: SENDER_EMAIL, name: SENDER_NAME },
     subject,
     textContent,
@@ -98,6 +117,7 @@ oBuy - Safe, direct neighborhood buying & selling
 
   const response = await fetch(BREVO_API_URL, {
     method: 'POST',
+    signal: AbortSignal.timeout(BREVO_TIMEOUT_MS),
     headers: {
       accept: 'application/json',
       'api-key': BREVO_API_KEY,
@@ -109,11 +129,16 @@ oBuy - Safe, direct neighborhood buying & selling
   const data = await response.json().catch(() => ({}));
 
   if (!response.ok) {
-    if (SENDER_EMAIL !== 'denrichy111@gmail.com') {
-      console.warn(`[Brevo Email] Sender ${SENDER_EMAIL} failed, falling back to verified sender denrichy111@gmail.com...`);
+    const isSenderIssue =
+      (response.status === 400 || response.status === 403) &&
+      /sender|domain|not valid|unverified/i.test(String(data?.message || data?.code || ''));
+    if (isSenderIssue && SENDER_EMAIL !== 'denrichy111@gmail.com') {
+      console.warn(`[Brevo Email] Sender ${SENDER_EMAIL} rejected, falling back to verified sender...`);
       payload.sender.email = 'denrichy111@gmail.com';
+      payload.replyTo.email = 'denrichy111@gmail.com';
       const fallbackRes = await fetch(BREVO_API_URL, {
         method: 'POST',
+        signal: AbortSignal.timeout(BREVO_TIMEOUT_MS),
         headers: {
           accept: 'application/json',
           'api-key': BREVO_API_KEY,

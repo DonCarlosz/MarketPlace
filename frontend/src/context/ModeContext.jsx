@@ -5,8 +5,12 @@ const ModeContext = createContext();
 export const ModeProvider = ({ children }) => {
   // Modes: 'second-hand', 'new', 'service'
   const [mode, setMode] = useState(() => {
-    const saved = localStorage.getItem('obuy_mode') || localStorage.getItem('marketplace_mode');
-    return ['second-hand', 'new', 'service'].includes(saved) ? saved : 'second-hand';
+    try {
+      const saved = localStorage.getItem('obuy_mode') || localStorage.getItem('marketplace_mode');
+      return ['second-hand', 'new', 'service'].includes(saved) ? saved : 'second-hand';
+    } catch {
+      return 'second-hand';
+    }
   });
 
   const [searchQuery, setSearchQuery] = useState('');
@@ -22,7 +26,11 @@ export const ModeProvider = ({ children }) => {
   });
 
   useEffect(() => {
-    localStorage.setItem('obuy_mode', mode);
+    try {
+      localStorage.setItem('obuy_mode', mode);
+    } catch {
+      // Ignore private mode / quota errors
+    }
   }, [mode]);
 
   const value = useMemo(

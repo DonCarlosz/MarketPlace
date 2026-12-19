@@ -647,7 +647,7 @@ export const normalizeLgaName = (stateValue, lgaValue) => {
 const lookupArea = (value) => {
   const key = cleanKey(value).replace(/[/']/g, ' ').replace(/\s+/g, ' ').trim();
   if (!key) return null;
-  const hit = AREA_ALIASES[key];
+  const hit = Object.hasOwn(AREA_ALIASES, key) ? AREA_ALIASES[key] : null;
   if (hit) return { state: hit[0], lga: hit[1] };
   return null;
 };

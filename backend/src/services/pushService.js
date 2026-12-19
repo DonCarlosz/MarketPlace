@@ -8,7 +8,7 @@ const webpush = require('web-push');
 let cachedVapid = null;
 let configured = false;
 
-const VAPID_SUBJECT = process.env.VAPID_SUBJECT || 'mailto:support@obuy.ng';
+const getVapidSubject = () => (process.env.VAPID_SUBJECT || 'mailto:support@obuy.ng').trim();
 
 /**
  * Resolves persistent VAPID keys:
@@ -27,11 +27,28 @@ export async function ensureVapidConfigured() {
     let doc = await SystemConfig.findOne({ key: 'web_push_vapid' }).lean();
     if (!doc?.value?.publicKey || !doc?.value?.privateKey) {
       const generated = webpush.generateVAPIDKeys();
-      doc = await SystemConfig.findOneAndUpdate(
-        { key: 'web_push_vapid' },
-        { $setOnInsert: { key: 'web_push_vapid', value: generated } },
-        { upsert: true, new: true }
-      ).lean();
+      if (doc) {
+        // Recover from a partial/corrupted existing doc by updating it in place
+        doc = await SystemConfig.findOneAndUpdate(
+          { key: 'web_push_vapid' },
+          { $set: { value: generated } },
+          { new: true }
+        ).lean();
+      } else {
+        try {
+          doc = await SystemConfig.findOneAndUpdate(
+            { key: 'web_push_vapid' },
+            { $setOnInsert: { key: 'web_push_vapid', value: generated } },
+            { upsert: true, new: true }
+          ).lean();
+        } catch (err) {
+          if (err?.code === 11000) {
+            doc = await SystemConfig.findOne({ key: 'web_push_vapid' }).lean();
+          } else {
+            throw err;
+          }
+        }
+      }
     }
     cachedVapid = {
       publicKey: doc.value.publicKey,
@@ -39,7 +56,7 @@ export async function ensureVapidConfigured() {
     };
   }
 
-  webpush.setVapidDetails(VAPID_SUBJECT, cachedVapid.publicKey, cachedVapid.privateKey);
+  webpush.setVapidDetails(getVapidSubject(), cachedVapid.publicKey, cachedVapid.privateKey);
   configured = true;
   return cachedVapid;
 }
@@ -83,7 +100,7 @@ export async function sendPushToUser(userId, payload) {
               keys: { p256dh: sub.keys.p256dh, auth: sub.keys.auth },
             },
             jsonPayload,
-            { TTL: 60 * 60 * 12 } // 12 hours
+            { TTL: 60 * 60 * 12, timeout: 10000 } // 12 hours TTL, 10s socket timeout
           );
         } catch (err) {
           const status = err?.statusCode;

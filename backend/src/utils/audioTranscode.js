@@ -34,6 +34,8 @@ export const transcodeVoiceToMp3 = async (inputBuffer, inputExt = 'webm') => {
         '-hide_banner',
         '-loglevel',
         'error',
+        '-protocol_whitelist',
+        'file,pipe',
         '-i',
         tempIn,
         '-vn',
@@ -85,7 +87,21 @@ export const detectSilentAudio = async (buffer, ext = 'mp3') => {
     try {
       const result = await execFileAsync(
         ffmpegPath || 'ffmpeg',
-        ['-hide_banner', '-nostats', '-i', tempFile, '-map', '0:a:0', '-af', 'volumedetect', '-f', 'null', '-'],
+        [
+          '-hide_banner',
+          '-nostats',
+          '-protocol_whitelist',
+          'file,pipe',
+          '-i',
+          tempFile,
+          '-map',
+          '0:a:0',
+          '-af',
+          'volumedetect',
+          '-f',
+          'null',
+          '-',
+        ],
         { timeout: 10000, maxBuffer: 4 * 1024 * 1024 }
       );
       stderr = String(result.stderr || '');

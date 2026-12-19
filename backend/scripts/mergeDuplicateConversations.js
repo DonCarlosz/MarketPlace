@@ -105,13 +105,14 @@ const main = async () => {
     const dups = sorted.slice(1);
     const dupIds = dups.map((d) => d._id);
 
-    // Respect each user's "clear chat" on the duplicates before their messages move
-    for (const d of dups) {
-      const cleared = d.clearedAt || {};
+    // Respect each user's "clear chat" on ALL threads (including keeper) before moving messages,
+    // then clear keeper.clearedAt so merged messages from duplicates aren't accidentally hidden.
+    for (const thread of sorted) {
+      const cleared = thread.clearedAt || {};
       for (const [userId, date] of Object.entries(cleared)) {
         if (!date) continue;
         await Message.updateMany(
-          { conversation: d._id, createdAt: { $lte: new Date(date) } },
+          { conversation: thread._id, createdAt: { $lte: new Date(date) } },
           { $addToSet: { deletedFor: new mongoose.Types.ObjectId(userId) } }
         );
       }
@@ -119,7 +120,11 @@ const main = async () => {
 
     await Message.updateMany({ conversation: { $in: dupIds } }, { $set: { conversation: keeper._id } });
 
-    const newest = [...sorted].sort((a, b) => new Date(b.lastMessageAt || 0) - new Date(a.lastMessageAt || 0))[0];
+    const withLastMsg = sorted.filter((c) => Boolean(c.lastMessage));
+    const newestSource = withLastMsg.length ? withLastMsg : sorted;
+    const newest = [...newestSource].sort(
+      (a, b) => new Date(b.lastMessageAt || 0) - new Date(a.lastMessageAt || 0)
+    )[0];
     const bestStatus = sorted.reduce(
       (best, c) => ((STATUS_RANK[c.status] || 0) > (STATUS_RANK[best] || 0) ? c.status : best),
       keeper.status
@@ -137,6 +142,7 @@ const main = async () => {
           status: bestStatus,
           lastMessage: newest.lastMessage || keeper.lastMessage,
           lastMessageAt: newest.lastMessageAt || keeper.lastMessageAt,
+          clearedAt: {},
           pinnedBy: uniqIds(sorted.map((c) => c.pinnedBy || [])),
           markedUnreadBy: uniqIds(sorted.map((c) => c.markedUnreadBy || [])),
           deletedBy: [...hiddenForAll],

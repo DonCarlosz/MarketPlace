@@ -33,13 +33,34 @@ export function PermissionProvider({ children }) {
 
   // Active sheet mode: null | { mode: 'center' } | { mode: 'warm', type, customReason } | { mode: 'recovery', type }
   const [sheetState, setSheetState] = useState(null);
-  const pendingCallbackRef = useRef(null);
-  const pendingResolveRef = useRef(null);
+  // Typed pending request: { type, resolve, onGranted }
+  const pendingReqRef = useRef(null);
+  // Track permissions known to be denied during this session (Safari/iOS/Firefox return 'prompt' on query)
+  const knownDeniedRef = useRef(new Set());
+
+  const settlePending = useCallback((expectedType, result) => {
+    const req = pendingReqRef.current;
+    if (!req) return;
+    if (expectedType && req.type && req.type !== expectedType) return;
+    pendingReqRef.current = null;
+    if (req.resolve) req.resolve(result);
+    if (result === 'granted' && typeof req.onGranted === 'function') {
+      req.onGranted();
+    }
+  }, []);
 
   const refreshAllStates = useCallback(async () => {
-    const next = await queryAllPermissionStates();
-    setStates(next);
-    return next;
+    const queried = await queryAllPermissionStates();
+    const merged = { ...queried };
+    for (const type of knownDeniedRef.current) {
+      if (merged[type] === 'prompt') {
+        merged[type] = 'denied';
+      } else if (merged[type] === 'granted') {
+        knownDeniedRef.current.delete(type);
+      }
+    }
+    setStates(merged);
+    return merged;
   }, []);
 
   // Load initial permission states & keep refreshed whenever user switches back from OS Settings
@@ -63,39 +84,44 @@ export function PermissionProvider({ children }) {
     const type = sheetState.type;
 
     return watchPermissionState(type, async (nextState) => {
-      setStates((prev) => ({ ...prev, [type]: nextState }));
       if (nextState === 'granted') {
+        knownDeniedRef.current.delete(type);
+      }
+      const effectiveState =
+        nextState === 'prompt' && knownDeniedRef.current.has(type) ? 'denied' : nextState;
+      setStates((prev) => ({ ...prev, [type]: effectiveState }));
+      if (effectiveState === 'granted') {
         if (type === 'notifications' && user) {
           subscribeToWebPush().catch(() => {});
         }
         setSheetState(null);
-        const cb = pendingCallbackRef.current;
-        const resolver = pendingResolveRef.current;
-        pendingCallbackRef.current = null;
-        pendingResolveRef.current = null;
-        if (resolver) resolver('granted');
-        if (cb) cb();
+        settlePending(type, 'granted');
       }
     });
-  }, [sheetState, user]);
+  }, [sheetState, user, settlePending]);
 
   const closeSheet = useCallback(() => {
     setSheetState(null);
-    const resolver = pendingResolveRef.current;
-    pendingCallbackRef.current = null;
-    pendingResolveRef.current = null;
-    if (resolver) resolver('dismissed');
-  }, []);
+    settlePending(null, 'dismissed');
+  }, [settlePending]);
 
   const openPermissionsCenter = useCallback(() => {
     refreshAllStates();
     setSheetState({ mode: 'center' });
   }, [refreshAllStates]);
 
-  const openRecoveryGuide = useCallback((type, onGranted = null) => {
-    pendingCallbackRef.current = typeof onGranted === 'function' ? onGranted : null;
-    setSheetState({ mode: 'recovery', type });
-  }, []);
+  const openRecoveryGuide = useCallback(
+    (type, onGranted = null) => {
+      settlePending(null, 'dismissed');
+      pendingReqRef.current = {
+        type,
+        resolve: null,
+        onGranted: typeof onGranted === 'function' ? onGranted : null,
+      };
+      setSheetState({ mode: 'recovery', type });
+    },
+    [settlePending]
+  );
 
   /**
    * 3-Layer Smart Permission Flow:
@@ -105,7 +131,9 @@ export function PermissionProvider({ children }) {
    */
   const ensurePermission = useCallback(
     async (type, { onGranted = null, customReason = '' } = {}) => {
-      const current = await queryPermissionState(type);
+      const queried = await queryPermissionState(type);
+      if (queried === 'granted') knownDeniedRef.current.delete(type);
+      const current = queried === 'prompt' && knownDeniedRef.current.has(type) ? 'denied' : queried;
       setStates((prev) => ({ ...prev, [type]: current }));
 
       if (current === 'granted') {
@@ -120,9 +148,15 @@ export function PermissionProvider({ children }) {
         return 'unsupported';
       }
 
+      // Resolve any previously pending permission prompt so callers never hang forever
+      settlePending(null, 'dismissed');
+
       return new Promise((resolve) => {
-        pendingCallbackRef.current = typeof onGranted === 'function' ? onGranted : null;
-        pendingResolveRef.current = resolve;
+        pendingReqRef.current = {
+          type,
+          resolve,
+          onGranted: typeof onGranted === 'function' ? onGranted : null,
+        };
 
         if (current === 'denied') {
           setSheetState({ mode: 'recovery', type });
@@ -131,7 +165,7 @@ export function PermissionProvider({ children }) {
         }
       });
     },
-    [user]
+    [user, settlePending]
   );
 
   // Triggered when user clicks "Allow" inside Warm Ask sheet or "Turn On" inside App Permissions Center
@@ -139,7 +173,19 @@ export function PermissionProvider({ children }) {
     async (type, returnToCenter = false) => {
       const result = await requestRawPermission(type);
       const updated = await queryPermissionState(type);
-      const finalState = result === 'granted' ? 'granted' : updated;
+      // Preserve explicit 'denied' from getUserMedia/geolocation on browsers where permissions.query returns 'prompt'
+      const finalState =
+        result === 'granted'
+          ? 'granted'
+          : result === 'denied' || updated === 'denied'
+            ? 'denied'
+            : updated;
+
+      if (finalState === 'denied') {
+        knownDeniedRef.current.add(type);
+      } else if (finalState === 'granted') {
+        knownDeniedRef.current.delete(type);
+      }
       setStates((prev) => ({ ...prev, [type]: finalState }));
 
       if (finalState === 'granted') {
@@ -148,13 +194,8 @@ export function PermissionProvider({ children }) {
         }
         if (!returnToCenter) {
           setSheetState(null);
-          const cb = pendingCallbackRef.current;
-          const resolver = pendingResolveRef.current;
-          pendingCallbackRef.current = null;
-          pendingResolveRef.current = null;
-          if (resolver) resolver('granted');
-          if (cb) cb();
         }
+        settlePending(type, 'granted');
         return 'granted';
       }
 
@@ -168,29 +209,33 @@ export function PermissionProvider({ children }) {
       }
       return finalState;
     },
-    [user, closeSheet]
+    [user, closeSheet, settlePending]
   );
 
   const handleRecheckInRecovery = useCallback(
     async (type) => {
-      const next = await queryPermissionState(type);
+      let next = await queryPermissionState(type);
+      // On browsers that don't support permissions.query for mic/camera, invoke a live check on explicit Re-check click
+      if (next === 'prompt' && knownDeniedRef.current.has(type) && (type === 'microphone' || type === 'camera')) {
+        next = await requestRawPermission(type);
+      }
+      if (next === 'granted') {
+        knownDeniedRef.current.delete(type);
+      } else if (next === 'denied') {
+        knownDeniedRef.current.add(type);
+      }
       setStates((prev) => ({ ...prev, [type]: next }));
       if (next === 'granted') {
         if (type === 'notifications' && user) {
           await subscribeToWebPush().catch(() => {});
         }
         setSheetState(null);
-        const cb = pendingCallbackRef.current;
-        const resolver = pendingResolveRef.current;
-        pendingCallbackRef.current = null;
-        pendingResolveRef.current = null;
-        if (resolver) resolver('granted');
-        if (cb) cb();
+        settlePending(type, 'granted');
         return 'granted';
       }
       return next;
     },
-    [user]
+    [user, settlePending]
   );
 
   const value = useMemo(

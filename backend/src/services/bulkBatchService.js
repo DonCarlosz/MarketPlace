@@ -7,18 +7,29 @@ import Listing from '../models/Listing.js';
  */
 export async function attachBulkBatchCounts(listings, { statuses = ['active'] } = {}) {
   if (!Array.isArray(listings) || listings.length === 0) return listings;
-  const groups = new Map();
+  const bySeller = new Map();
   for (const l of listings) {
     if (l?.bulkBatchId) {
-      const sellerId = String(l.seller?._id || l.seller || '');
-      groups.set(`${sellerId}|${l.bulkBatchId}`, { seller: l.seller?._id || l.seller, batch: l.bulkBatchId });
+      const rawSeller = l.seller?._id || l.seller;
+      if (!rawSeller) continue;
+      const sellerKey = String(rawSeller);
+      if (!bySeller.has(sellerKey)) {
+        bySeller.set(sellerKey, { seller: rawSeller, batches: new Set() });
+      }
+      bySeller.get(sellerKey).batches.add(l.bulkBatchId);
     }
   }
-  if (groups.size === 0) return listings;
+  if (bySeller.size === 0) return listings;
+
+  const orClauses = [...bySeller.values()].map(({ seller, batches }) => ({
+    seller,
+    bulkBatchId: { $in: [...batches] },
+  }));
+
   const rows = await Listing.aggregate([
     {
       $match: {
-        bulkBatchId: { $in: [...new Set([...groups.values()].map((g) => g.batch))] },
+        $or: orClauses,
         ...(statuses ? { status: { $in: statuses } } : {}),
       },
     },

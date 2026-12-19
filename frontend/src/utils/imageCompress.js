@@ -79,28 +79,37 @@ export async function compressImage(file, { maxEdge = MAX_EDGE, quality = QUALIT
   } catch {
     return passthrough;
   }
-  const w = bitmap.width || bitmap.naturalWidth;
-  const h = bitmap.height || bitmap.naturalHeight;
-  if (!w || !h) return passthrough;
 
-  const longest = Math.max(w, h);
-  if (originalSize < SKIP_BELOW_BYTES && longest <= maxEdge) {
-    bitmap.close?.();
-    return { ...passthrough, width: w, height: h };
-  }
+  let bitmapClosed = false;
+  const closeBitmap = () => {
+    if (!bitmapClosed) {
+      bitmapClosed = true;
+      bitmap?.close?.();
+    }
+  };
 
-  const scale = Math.min(1, maxEdge / longest);
-  const tw = Math.max(1, Math.round(w * scale));
-  const th = Math.max(1, Math.round(h * scale));
   try {
+    const w = bitmap.width || bitmap.naturalWidth;
+    const h = bitmap.height || bitmap.naturalHeight;
+    if (!w || !h) return passthrough;
+
+    const longest = Math.max(w, h);
+    if (originalSize < SKIP_BELOW_BYTES && longest <= maxEdge) {
+      return { ...passthrough, width: w, height: h };
+    }
+
+    const scale = Math.min(1, maxEdge / longest);
+    const tw = Math.max(1, Math.round(w * scale));
+    const th = Math.max(1, Math.round(h * scale));
     const canvas = document.createElement('canvas');
     canvas.width = tw;
     canvas.height = th;
     const ctx = canvas.getContext('2d');
+    if (!ctx) return passthrough;
     ctx.imageSmoothingEnabled = true;
     ctx.imageSmoothingQuality = 'high';
     ctx.drawImage(bitmap, 0, 0, tw, th);
-    bitmap.close?.();
+    closeBitmap();
 
     const type = canEncodeWebp() ? 'image/webp' : 'image/jpeg';
     const blob = await canvasToBlob(canvas, type, quality);
@@ -111,6 +120,8 @@ export async function compressImage(file, { maxEdge = MAX_EDGE, quality = QUALIT
     return { file: out, originalSize, finalSize: out.size, compressed: true, width: tw, height: th };
   } catch {
     return passthrough;
+  } finally {
+    closeBitmap();
   }
 }
 

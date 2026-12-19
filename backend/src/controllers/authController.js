@@ -4,16 +4,16 @@ import validator from 'validator';
 import User from '../models/User.js';
 import Otp from '../models/Otp.js';
 import { issueSession, rotateRefreshToken, revokeRefreshToken, RefreshError } from '../services/refreshTokenService.js';
+import { verifyRefreshToken } from '../utils/token.js';
 import {
-  evaluateOtpSend,
-  applyOtpSend,
   evaluateOtpAttempt,
-  applyOtpFailure,
   evaluateLogin,
-  applyLoginFailure,
   loadThrottle,
-  saveThrottle,
   clearThrottle,
+  claimOtpSend,
+  rollbackOtpSend,
+  recordOtpAttemptFailure,
+  recordLoginFailure,
   otpSendKey,
   otpAttemptKey,
   loginKey,
@@ -27,10 +27,16 @@ const MAX_OTP_ATTEMPTS = 5;
 
 const RESEND_COOLDOWN_SECONDS = Math.round(OTP_RESEND_COOLDOWN_MS / 1000);
 
-// Returns null (and responds 429 with retryAfter) when this email may not receive another code yet
-const guardOtpSend = async (purpose, email, res) => {
-  const state = await loadThrottle(otpSendKey(purpose, email));
-  const verdict = evaluateOtpSend(state);
+const isValidLngLat = (coordinates) =>
+  Array.isArray(coordinates) &&
+  coordinates.length === 2 &&
+  coordinates.every((c) => typeof c === 'number' && Number.isFinite(c)) &&
+  Math.abs(coordinates[0]) <= 180 &&
+  Math.abs(coordinates[1]) <= 90;
+
+// Atomically claims an OTP send slot before calling Brevo; responds 429 and returns null when throttled.
+const guardAndClaimOtpSend = async (purpose, email, res) => {
+  const verdict = await claimOtpSend(otpSendKey(purpose, email));
   if (!verdict.allowed) {
     res.set('Retry-After', String(verdict.retryAfter));
     res.status(429).json({
@@ -43,11 +49,8 @@ const guardOtpSend = async (purpose, email, res) => {
     });
     return null;
   }
-  return state;
+  return verdict;
 };
-
-const recordOtpSend = (purpose, email, state) =>
-  saveThrottle(otpSendKey(purpose, email), applyOtpSend(state));
 
 // Per-email wrong-code budget that survives resends (a fresh code does not reset it)
 const guardOtpAttempt = async (purpose, email, res) => {
@@ -131,8 +134,8 @@ export const sendSignupOtp = async (req, res, next) => {
       });
     }
 
-    const sendState = await guardOtpSend('signup', cleanEmail, res);
-    if (!sendState) return;
+    const claim = await guardAndClaimOtpSend('signup', cleanEmail, res);
+    if (!claim) return;
 
     // Generate cryptographically secure 6-digit numeric OTP
     const otp = generateSecureOtp();
@@ -153,25 +156,25 @@ export const sendSignupOtp = async (req, res, next) => {
         email: cleanEmail,
         password: hashedPassword,
         location: {
+          type: 'Point',
           city: typeof city === 'string' && city.trim() ? city.trim().slice(0, 80) : 'Local Area',
           neighborhood: typeof neighborhood === 'string' ? neighborhood.trim().slice(0, 80) : '',
-          coordinates:
-            Array.isArray(coordinates) &&
-            coordinates.length === 2 &&
-            coordinates.every((c) => typeof c === 'number' && Number.isFinite(c))
-              ? coordinates
-              : [0, 0],
+          coordinates: isValidLngLat(coordinates) ? coordinates : [0, 0],
         },
       },
     });
 
-    await sendOtpEmail({
-      toEmail: cleanEmail,
-      toName: name.trim().slice(0, 60),
-      otp,
-      purpose: 'signup',
-    });
-    await recordOtpSend('signup', cleanEmail, sendState);
+    try {
+      await sendOtpEmail({
+        toEmail: cleanEmail,
+        toName: name.trim().slice(0, 60),
+        otp,
+        purpose: 'signup',
+      });
+    } catch (mailErr) {
+      await rollbackOtpSend(otpSendKey('signup', cleanEmail), claim.claimedAt);
+      throw mailErr;
+    }
 
     res.json({
       success: true,
@@ -222,10 +225,15 @@ export const verifySignupOtp = async (req, res, next) => {
     }
 
     if (!safeOtpCompare(otpRecord.otp, cleanOtp)) {
-      await saveThrottle(otpAttemptKey(otpRecord.purpose, cleanEmail), applyOtpFailure(attemptState));
-      otpRecord.attempts = (otpRecord.attempts || 0) + 1;
-      await otpRecord.save();
-      const remaining = Math.max(0, MAX_OTP_ATTEMPTS - otpRecord.attempts);
+      const [updatedOtp] = await Promise.all([
+        Otp.findByIdAndUpdate(otpRecord._id, { $inc: { attempts: 1 } }, { new: true }).lean(),
+        recordOtpAttemptFailure(otpAttemptKey(otpRecord.purpose, cleanEmail)),
+      ]);
+      const attemptsNow = updatedOtp?.attempts ?? (otpRecord.attempts || 0) + 1;
+      if (attemptsNow >= MAX_OTP_ATTEMPTS) {
+        await Otp.deleteMany({ email: cleanEmail, purpose: 'signup' });
+      }
+      const remaining = Math.max(0, MAX_OTP_ATTEMPTS - attemptsNow);
       return res.status(400).json({
         success: false,
         message:
@@ -235,13 +243,29 @@ export const verifySignupOtp = async (req, res, next) => {
       });
     }
 
-    const pendingData = otpRecord.pendingUserData;
+    // Atomically consume the OTP so concurrent verifications cannot run twice
+    const consumed = await Otp.findOneAndDelete({ _id: otpRecord._id, attempts: { $lt: MAX_OTP_ATTEMPTS } });
+    if (!consumed) {
+      return res.status(400).json({
+        success: false,
+        message: 'Verification code has expired or was already used. Please request a new code.',
+      });
+    }
+
+    const pendingData = consumed.pendingUserData;
     if (!pendingData) {
       return res.status(400).json({
         success: false,
         message: 'Registration session expired. Please start registration again.',
       });
     }
+
+    const safePendingLocation = {
+      type: 'Point',
+      city: pendingData.location?.city || 'Local Area',
+      neighborhood: pendingData.location?.neighborhood || '',
+      coordinates: isValidLngLat(pendingData.location?.coordinates) ? pendingData.location.coordinates : [0, 0],
+    };
 
     let user = await User.findOne({ email: cleanEmail });
     if (user && user.isVerified) {
@@ -255,13 +279,17 @@ export const verifySignupOtp = async (req, res, next) => {
     if (user && !user.isVerified) {
       user.name = pendingData.name;
       user.password = pendingData.password;
-      user.location = pendingData.location;
+      user.location = safePendingLocation;
       user.isVerified = true;
       user.verifiedEmail = true;
+      // Invalidate any stale sessions that belonged to an old unverified account
+      user.refreshTokens = [];
+      user.tokenVersion = (Number(user.tokenVersion) || 0) + 1;
       await user.save();
     } else {
       user = await User.create({
         ...pendingData,
+        location: safePendingLocation,
         isVerified: true,
         verifiedEmail: true,
       });
@@ -306,14 +334,13 @@ export const sendForgotPasswordOtp = async (req, res, next) => {
     }
 
     // Cooldown applies whether or not the account exists so responses never reveal it
-    const sendState = await guardOtpSend('forgot_password', cleanEmail, res);
-    if (!sendState) return;
+    const claim = await guardAndClaimOtpSend('forgot_password', cleanEmail, res);
+    if (!claim) return;
 
     const user = await User.findOne({ email: cleanEmail });
 
     // Prevent account enumeration: respond consistently even if account does not exist
     if (!user) {
-      await recordOtpSend('forgot_password', cleanEmail, sendState);
       return res.json({
         success: true,
         retryAfter: RESEND_COOLDOWN_SECONDS,
@@ -332,13 +359,17 @@ export const sendForgotPasswordOtp = async (req, res, next) => {
       attempts: 0,
     });
 
-    await sendOtpEmail({
-      toEmail: cleanEmail,
-      toName: user.name,
-      otp,
-      purpose: 'forgot_password',
-    });
-    await recordOtpSend('forgot_password', cleanEmail, sendState);
+    try {
+      await sendOtpEmail({
+        toEmail: cleanEmail,
+        toName: user.name,
+        otp,
+        purpose: 'forgot_password',
+      });
+    } catch (mailErr) {
+      await rollbackOtpSend(otpSendKey('forgot_password', cleanEmail), claim.claimedAt);
+      throw mailErr;
+    }
 
     res.json({
       success: true,
@@ -397,16 +428,30 @@ export const resetPasswordWithOtp = async (req, res, next) => {
     }
 
     if (!safeOtpCompare(otpRecord.otp, cleanOtp)) {
-      await saveThrottle(otpAttemptKey(otpRecord.purpose, cleanEmail), applyOtpFailure(attemptState));
-      otpRecord.attempts = (otpRecord.attempts || 0) + 1;
-      await otpRecord.save();
-      const remaining = Math.max(0, MAX_OTP_ATTEMPTS - otpRecord.attempts);
+      const [updatedOtp] = await Promise.all([
+        Otp.findByIdAndUpdate(otpRecord._id, { $inc: { attempts: 1 } }, { new: true }).lean(),
+        recordOtpAttemptFailure(otpAttemptKey(otpRecord.purpose, cleanEmail)),
+      ]);
+      const attemptsNow = updatedOtp?.attempts ?? (otpRecord.attempts || 0) + 1;
+      if (attemptsNow >= MAX_OTP_ATTEMPTS) {
+        await Otp.deleteMany({ email: cleanEmail, purpose: 'forgot_password' });
+      }
+      const remaining = Math.max(0, MAX_OTP_ATTEMPTS - attemptsNow);
       return res.status(400).json({
         success: false,
         message:
           remaining > 0
             ? `Incorrect verification code. ${remaining} attempt${remaining === 1 ? '' : 's'} remaining.`
             : 'Too many incorrect attempts. Please request a fresh reset code.',
+      });
+    }
+
+    // Atomically consume the reset OTP
+    const consumed = await Otp.findOneAndDelete({ _id: otpRecord._id, attempts: { $lt: MAX_OTP_ATTEMPTS } });
+    if (!consumed) {
+      return res.status(400).json({
+        success: false,
+        message: 'Password reset code has expired. Please request a new code.',
       });
     }
 
@@ -418,13 +463,20 @@ export const resetPasswordWithOtp = async (req, res, next) => {
       });
     }
 
-    // Update password and revoke ALL active refresh tokens across all devices
-    user.password = newPassword;
+    // Hash explicitly before saving so no password pattern can ever bypass hashing
+    const salt = await bcrypt.genSalt(12);
+    user.password = await bcrypt.hash(newPassword, salt);
     user.failedLoginAttempts = 0;
     user.lockUntil = null;
     user.refreshTokens = [];
     user.tokenVersion = (Number(user.tokenVersion) || 0) + 1;
     await user.save();
+
+    // Immediately terminate active Socket.IO sessions for this user across all devices
+    const io = req.app.get('io');
+    if (io) {
+      io.in(`user_${user._id.toString()}`).disconnectSockets(true);
+    }
 
     await Otp.deleteMany({ email: cleanEmail, purpose: 'forgot_password' });
     await clearThrottle(otpAttemptKey('forgot_password', cleanEmail));
@@ -454,14 +506,23 @@ export const resendOtp = async (req, res, next) => {
     const validPurpose = purpose === 'forgot_password' ? 'forgot_password' : 'signup';
     const cleanEmail = email.toLowerCase().trim();
 
-    const sendState = await guardOtpSend(validPurpose, cleanEmail, res);
-    if (!sendState) return;
+    const claim = await guardAndClaimOtpSend(validPurpose, cleanEmail, res);
+    if (!claim) return;
 
     const existingOtp = await Otp.findOne({ email: cleanEmail, purpose: validPurpose }).sort({
       createdAt: -1,
     });
 
     if (!existingOtp) {
+      // Preserve anti-enumeration on forgot_password by returning the same generic 200 response
+      if (validPurpose === 'forgot_password') {
+        return res.json({
+          success: true,
+          retryAfter: RESEND_COOLDOWN_SECONDS,
+          message: `If an account exists for ${cleanEmail}, a 6-digit password reset code has been sent.`,
+        });
+      }
+      await rollbackOtpSend(otpSendKey(validPurpose, cleanEmail), claim.claimedAt);
       return res.status(400).json({
         success: false,
         message: 'No pending verification found. Please start over.',
@@ -476,18 +537,25 @@ export const resendOtp = async (req, res, next) => {
 
     const userName = existingOtp.pendingUserData?.name || 'Member';
 
-    await sendOtpEmail({
-      toEmail: cleanEmail,
-      toName: userName,
-      otp: newOtp,
-      purpose: validPurpose,
-    });
-    await recordOtpSend(validPurpose, cleanEmail, sendState);
+    try {
+      await sendOtpEmail({
+        toEmail: cleanEmail,
+        toName: userName,
+        otp: newOtp,
+        purpose: validPurpose,
+      });
+    } catch (mailErr) {
+      await rollbackOtpSend(otpSendKey(validPurpose, cleanEmail), claim.claimedAt);
+      throw mailErr;
+    }
 
     res.json({
       success: true,
       retryAfter: RESEND_COOLDOWN_SECONDS,
-      message: `A new 6-digit verification code has been sent to ${cleanEmail}.`,
+      message:
+        validPurpose === 'forgot_password'
+          ? `If an account exists for ${cleanEmail}, a 6-digit password reset code has been sent.`
+          : `A new 6-digit verification code has been sent to ${cleanEmail}.`,
     });
   } catch (error) {
     next(error);
@@ -536,7 +604,7 @@ export const login = async (req, res, next) => {
     const isMatch = user ? await user.comparePassword(password) : false;
 
     if (!user || !isMatch) {
-      await saveThrottle(throttleKey, applyLoginFailure(throttleState));
+      await recordLoginFailure(throttleKey);
       return res.status(401).json({
         success: false,
         message: 'Invalid email or password',
@@ -574,15 +642,13 @@ export const refreshToken = async (req, res, next) => {
       });
     }
 
-    // Rotates the refresh token (sliding 30-day window). Legacy plaintext entries are
-    // migrated to their SHA-256 hash here, so signed-in users are never logged out.
-    // Only clients that announce rotate: true receive a rotated token; older bundles keep theirs.
-    const session = await rotateRefreshToken(token, Date.now(), { rotate: req.body?.rotate === true });
+    // Always rotates the refresh token (sliding 30-day window) and enforces reuse revocation.
+    const session = await rotateRefreshToken(token, Date.now());
 
     res.json({
       success: true,
       accessToken: session.accessToken,
-      ...(session.refreshToken ? { refreshToken: session.refreshToken } : {}),
+      refreshToken: session.refreshToken,
     });
   } catch (error) {
     if (error instanceof RefreshError) {
@@ -592,14 +658,25 @@ export const refreshToken = async (req, res, next) => {
   }
 };
 
-// @desc    Logout / revoke refresh token
+// @desc    Logout / revoke refresh token (works even when access token has already expired)
 // @route   POST /api/auth/logout
 export const logout = async (req, res, next) => {
   try {
-    const { token } = req.body;
+    const { token } = req.body || {};
 
-    if (typeof token === 'string' && token && req.user) {
-      await revokeRefreshToken(req.user._id, token);
+    if (typeof token === 'string' && token) {
+      let targetUserId = req.user?._id || null;
+      if (!targetUserId) {
+        try {
+          const decoded = verifyRefreshToken(token);
+          if (decoded?.id) targetUserId = decoded.id;
+        } catch {
+          // Expired/invalid refresh token: nothing to revoke on server
+        }
+      }
+      if (targetUserId) {
+        await revokeRefreshToken(targetUserId, token);
+      }
     }
 
     res.json({
@@ -661,6 +738,9 @@ export const updateProfile = async (req, res, next) => {
     }
 
     if (city !== undefined || neighborhood !== undefined || coordinates !== undefined) {
+      const existingCoords = isValidLngLat(req.user.location?.coordinates)
+        ? req.user.location.coordinates
+        : [0, 0];
       updateFields.location = {
         type: 'Point',
         city: typeof city === 'string' && city.trim() ? city.trim().slice(0, 80) : req.user.location?.city || '',
@@ -668,12 +748,7 @@ export const updateProfile = async (req, res, next) => {
           typeof neighborhood === 'string'
             ? neighborhood.trim().slice(0, 80)
             : req.user.location?.neighborhood || '',
-        coordinates:
-          Array.isArray(coordinates) &&
-          coordinates.length === 2 &&
-          coordinates.every((c) => typeof c === 'number' && Number.isFinite(c))
-            ? coordinates
-            : req.user.location?.coordinates || [0, 0],
+        coordinates: isValidLngLat(coordinates) ? coordinates : existingCoords,
       };
     }
 

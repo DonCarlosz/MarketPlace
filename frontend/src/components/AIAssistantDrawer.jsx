@@ -92,6 +92,14 @@ export default function AIAssistantDrawer() {
   const isDraggingRef = useRef(false);
   const dragStartRef = useRef({ startX: 0, startY: 0, initialLeft: 0, initialTop: 0 });
   const launcherRef = useRef(null);
+  const dragCleanupRef = useRef(null);
+
+  useEffect(() => {
+    return () => {
+      dragCleanupRef.current?.();
+      dragCleanupRef.current = null;
+    };
+  }, []);
 
   const handlePointerDown = (e) => {
     if (e.button && e.button !== 0) return;
@@ -101,6 +109,7 @@ export default function AIAssistantDrawer() {
     const rect = launcherRef.current?.getBoundingClientRect();
     if (!rect) return;
 
+    dragCleanupRef.current?.();
     isDraggingRef.current = false;
     dragStartRef.current = {
       startX: clientX,
@@ -139,11 +148,19 @@ export default function AIAssistantDrawer() {
       }
     };
 
-    const handlePointerUp = () => {
+    const detachDragListeners = () => {
       window.removeEventListener('mousemove', handlePointerMove);
       window.removeEventListener('mouseup', handlePointerUp);
       window.removeEventListener('touchmove', handlePointerMove);
       window.removeEventListener('touchend', handlePointerUp);
+      window.removeEventListener('touchcancel', handlePointerUp);
+      if (dragCleanupRef.current === detachDragListeners) {
+        dragCleanupRef.current = null;
+      }
+    };
+
+    const handlePointerUp = () => {
+      detachDragListeners();
 
       if (isDraggingRef.current) {
         setBtnPos((current) => {
@@ -157,10 +174,12 @@ export default function AIAssistantDrawer() {
       }
     };
 
+    dragCleanupRef.current = detachDragListeners;
     window.addEventListener('mousemove', handlePointerMove, { passive: false });
     window.addEventListener('mouseup', handlePointerUp);
     window.addEventListener('touchmove', handlePointerMove, { passive: false });
     window.addEventListener('touchend', handlePointerUp);
+    window.addEventListener('touchcancel', handlePointerUp);
   };
 
   const handleLauncherClick = (e) => {

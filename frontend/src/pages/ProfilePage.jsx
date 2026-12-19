@@ -2,9 +2,15 @@ import React, { useState, useEffect, useRef } from 'react';
 import { useParams, useNavigate, Link, useSearchParams } from 'react-router-dom';
 import API, { resolveMediaUrl } from '../services/api';
 import { useAuth } from '../context/AuthContext';
+import { useFavorites } from '../context/FavoritesContext';
 import { useToast } from '../context/ToastContext';
 import { usePermissions } from '../context/PermissionContext';
-import { profileRouteCache } from '../utils/routeCache';
+import {
+ profileRouteCache,
+ marketListingsCache,
+ landingRouteCache,
+ listingDetailCache,
+} from '../utils/routeCache';
 import ListingCard from '../components/ListingCard';
 import ConfirmModal from '../components/ConfirmModal';
 import PullToRefresh from '../components/PullToRefresh';
@@ -54,6 +60,7 @@ function bumpDaysLeft(listing, now = Date.now()) {
 export default function ProfilePage() {
  const { userId } = useParams();
  const { user: currentUser, updateUser, logout, openAuthModal } = useAuth();
+ const { favoriteListings, fetchFavorites } = useFavorites();
  const { showToast } = useToast();
  const { openPermissionsCenter, states: permStates } = usePermissions();
  const hasBlockedPermission = Object.values(permStates || {}).includes('denied');
@@ -64,13 +71,14 @@ export default function ProfilePage() {
  const isOwnProfile = !userId || (currentUserId && userId === currentUserId);
  const profileCacheKey = targetUserId ? `${targetUserId}:${isOwnProfile ? 'own' : 'pub'}` : null;
  const initialCached = profileRouteCache.get(profileCacheKey);
+ const loadedCacheKeyRef = useRef(initialCached ? profileCacheKey : null);
 
  const [profileData, setProfileData] = useState(
  () => initialCached?.profileData || (isOwnProfile ? currentUser : null)
  );
  const [reputation, setReputation] = useState(() => initialCached?.reputation || null);
  const [listings, setListings] = useState(() => initialCached?.listings || []);
- const [favorites, setFavorites] = useState(() => initialCached?.favorites || []);
+ const favorites = isOwnProfile ? favoriteListings : [];
  const [reviews, setReviews] = useState(() => initialCached?.reviews || []);
  const [loading, setLoading] = useState(() => !initialCached);
 
@@ -78,7 +86,10 @@ export default function ProfilePage() {
  const [searchParams, setSearchParams] = useSearchParams();
  const [tab, setTab] = useState(() => {
  const requested = searchParams.get('tab');
- return ['active', 'favorites', 'sold', 'reviews'].includes(requested) ? requested : 'active';
+ const allowed = isOwnProfile
+ ? ['active', 'favorites', 'sold', 'reviews']
+ : ['active', 'reviews'];
+ return allowed.includes(requested) ? requested : 'active';
  }); // 'active' | 'favorites' | 'sold' | 'reviews'
  const [markSoldListing, setMarkSoldListing] = useState(null);
  const [lifecycleBusyId, setLifecycleBusyId] = useState(null);
@@ -103,6 +114,7 @@ export default function ProfilePage() {
 
  // Review Modal State
  const [reviewModalOpen, setReviewModalOpen] = useState(false);
+ const [reviewListingId, setReviewListingId] = useState(null);
  const [reviewType, setReviewType] = useState('positive'); // 'positive' | 'neutral' | 'negative'
  const [reviewStars, setReviewStars] = useState(5);
  const [reviewAccuracy, setReviewAccuracy] = useState(5);
@@ -112,6 +124,7 @@ export default function ProfilePage() {
  const [reviewSubmitting, setReviewSubmitting] = useState(false);
 
  // Confirm Modal State
+ const [confirmBusy, setConfirmBusy] = useState(false);
  const [confirmModalConfig, setConfirmModalConfig] = useState({
  isOpen: false,
  title: '',
@@ -120,6 +133,23 @@ export default function ProfilePage() {
  variant: 'danger',
  onConfirm: () => {},
  });
+
+ const handleConfirmAction = async () => {
+ if (confirmBusy) return;
+ setConfirmBusy(true);
+ try {
+ await confirmModalConfig.onConfirm?.();
+ } finally {
+ setConfirmBusy(false);
+ }
+ };
+
+ // Never leave visitors on owner-only tabs when viewing another user's profile or after logout
+ useEffect(() => {
+ if (!isOwnProfile && (tab === 'favorites' || tab === 'sold')) {
+ setTab('active');
+ }
+ }, [isOwnProfile, tab]);
 
  // SEO: public storefront tab title (restored when leaving the profile)
  const publicShopName = !isOwnProfile ? profileData?.name : null;
@@ -132,23 +162,43 @@ export default function ProfilePage() {
  };
  }, [publicShopName]);
 
- // Consume deep-link params once (push notifications land here)
+ // Consume deep-link params once (push notifications & meetup follow-ups land here)
  useEffect(() => {
  const requestedTab = searchParams.get('tab');
  const wantsReview = searchParams.get('review') === '1';
+ const requestedListingId = searchParams.get('listingId');
  if (!requestedTab && !wantsReview) return;
- if (['active', 'favorites', 'sold', 'reviews'].includes(requestedTab)) setTab(requestedTab);
- if (wantsReview) {
- if (!currentUser) {
+
+ const allowedTabs = isOwnProfile
+ ? ['active', 'favorites', 'sold', 'reviews']
+ : ['active', 'reviews'];
+ if (requestedTab && allowedTabs.includes(requestedTab)) {
+ setTab(requestedTab);
+ }
+
+ if (wantsReview && !currentUser) {
+ // Keep ?review=1&listingId=... intact until the user completes sign-in
  openAuthModal('login');
- } else if (!isOwnProfile) {
+ if (requestedTab) {
+ const next = new URLSearchParams(searchParams);
+ next.delete('tab');
+ setSearchParams(next, { replace: true });
+ }
+ return;
+ }
+
+ if (wantsReview && !isOwnProfile) {
+ setReviewListingId(
+ requestedListingId && /^[a-f0-9]{24}$/i.test(requestedListingId) ? requestedListingId : null
+ );
  setTab('reviews');
  setReviewModalOpen(true);
  }
- }
+
  const next = new URLSearchParams(searchParams);
  next.delete('tab');
  next.delete('review');
+ next.delete('listingId');
  setSearchParams(next, { replace: true });
  // eslint-disable-next-line react-hooks/exhaustive-deps
  }, [searchParams, currentUser, isOwnProfile]);
@@ -156,20 +206,21 @@ export default function ProfilePage() {
  // Fetch Profile & Reputation Data in parallel with Stale-While-Revalidate cache
  useEffect(() => {
  if (!targetUserId) {
+ loadedCacheKeyRef.current = null;
  if (!currentUserId) {
  openAuthModal('login');
  navigate('/');
  }
- return;
+ return undefined;
  }
 
  const cacheKey = `${targetUserId}:${isOwnProfile ? 'own' : 'pub'}`;
  const cached = profileRouteCache.get(cacheKey);
  if (cached) {
+ loadedCacheKeyRef.current = cacheKey;
  setProfileData(cached.profileData);
  setReputation(cached.reputation);
  setListings(cached.listings || []);
- setFavorites(cached.favorites || []);
  setReviews(cached.reviews || []);
  setName(cached.profileData?.name || '');
  setBio(cached.profileData?.bio || '');
@@ -178,12 +229,16 @@ export default function ProfilePage() {
  setCoverUrl(cached.profileData?.coverImage || '');
  setLoading(false);
  } else {
+ loadedCacheKeyRef.current = null;
  setLoading(true);
  }
 
  let cancelled = false;
  const loadProfile = async () => {
  try {
+ if (isOwnProfile) {
+ fetchFavorites();
+ }
  const requests = [
  API.get(`/users/${targetUserId}/profile`),
  isOwnProfile
@@ -191,20 +246,14 @@ export default function ProfilePage() {
  : API.get(`/users/${targetUserId}/listings`),
  API.get(`/users/${targetUserId}/reviews`),
  ];
- if (isOwnProfile) {
- requests.push(API.get('/listings/user/favorites'));
- }
 
- const [profRes, listRes, revRes, favRes] = await Promise.all(requests);
+ const [profRes, listRes, revRes] = await Promise.all(requests);
  if (cancelled) return;
 
  const nextProfile = profRes.data?.success ? profRes.data.user : cached?.profileData || null;
  const nextReputation = profRes.data?.success ? profRes.data.reputation : cached?.reputation || null;
  const nextListings = listRes.data?.success ? listRes.data.listings || [] : cached?.listings || [];
  const nextReviews = revRes.data?.success ? revRes.data.reviews || [] : cached?.reviews || [];
- const nextFavorites = favRes?.data?.success
- ? favRes.data.listings || favRes.data.favorites || []
- : cached?.favorites || [];
 
  if (profRes.data?.success) {
  setProfileData(nextProfile);
@@ -224,15 +273,11 @@ export default function ProfilePage() {
  setReviews(nextReviews);
  }
 
- if (favRes?.data?.success) {
- setFavorites(nextFavorites);
- }
-
+ loadedCacheKeyRef.current = cacheKey;
  profileRouteCache.set(cacheKey, {
  profileData: nextProfile,
  reputation: nextReputation,
  listings: nextListings,
- favorites: nextFavorites,
  reviews: nextReviews,
  });
  } catch (err) {
@@ -246,19 +291,18 @@ export default function ProfilePage() {
  return () => {
  cancelled = true;
  };
- }, [targetUserId, isOwnProfile, currentUserId, navigate, openAuthModal]);
+ }, [targetUserId, isOwnProfile, currentUserId, navigate, openAuthModal, fetchFavorites]);
 
- // Keep cached profile record synced after local mutations (avatar/cover/edit/listing updates)
+ // Keep cached profile record synced after local mutations ONLY when state belongs to this profileCacheKey
  useEffect(() => {
- if (!profileCacheKey || !profileData) return;
+ if (!profileCacheKey || !profileData || loadedCacheKeyRef.current !== profileCacheKey) return;
  profileRouteCache.set(profileCacheKey, {
  profileData,
  reputation,
  listings,
- favorites,
  reviews,
  });
- }, [profileCacheKey, profileData, reputation, listings, favorites, reviews]);
+ }, [profileCacheKey, profileData, reputation, listings, reviews]);
 
  const showNotice = (text, type = 'success') => {
  showToast(text, type);
@@ -426,6 +470,7 @@ export default function ProfilePage() {
  communication: reviewCommunication,
  punctuality: reviewPunctuality,
  comment: reviewComment.trim(),
+ ...(reviewListingId ? { listingId: reviewListingId } : {}),
  });
 
  if (res.data?.success) {
@@ -435,6 +480,7 @@ export default function ProfilePage() {
  });
  setReviewModalOpen(false);
  setReviewComment('');
+ setReviewListingId(null);
  showToast('Feedback submitted.', 'success');
  // Refresh profile to reflect updated score
  const profRes = await API.get(`/users/${targetUserId}/profile`);
@@ -492,6 +538,12 @@ export default function ProfilePage() {
  setListings((prev) => prev.map((item) => (item._id === updated._id ? { ...item, ...updated } : item)));
  };
 
+ const invalidatePublicCaches = (listingId) => {
+ marketListingsCache.clear();
+ landingRouteCache.clear();
+ if (listingId) listingDetailCache.delete(listingId);
+ };
+
  // Private 7 day numbers for the owner's own active listings
  const activeIdsKey = isOwnProfile
  ? listings
@@ -520,6 +572,7 @@ export default function ProfilePage() {
  const res = await API.post(`/listings/${listingId}/bump`);
  if (res.data?.success) {
  mergeListing({ _id: listingId, bumpedAt: res.data.bumpedAt });
+ invalidatePublicCaches(listingId);
  showToast('Listing bumped to top', 'success');
  }
  } catch (err) {
@@ -542,6 +595,7 @@ export default function ProfilePage() {
  const res = await API.post(`/listings/${listingId}/renew`);
  if (res.data?.success) {
  mergeListing(res.data.listing);
+ invalidatePublicCaches(listingId);
  showToast(res.data.message || 'Listing renewed.', 'success');
  }
  } catch (err) {
@@ -558,6 +612,7 @@ export default function ProfilePage() {
  const res = await API.post(`/listings/${listingId}/confirm-available`);
  if (res.data?.success) {
  mergeListing({ ...res.data.listing, stillAvailablePromptedAt: null });
+ invalidatePublicCaches(listingId);
  showToast(res.data.message || 'Thanks, your listing stays up.', 'success');
  }
  } catch (err) {
@@ -615,6 +670,7 @@ export default function ProfilePage() {
  setListings((prev) =>
  prev.map((item) => (item._id === listingId ? { ...item, status: newStatus } : item))
  );
+ invalidatePublicCaches(listingId);
  }
  } catch {
  showToast('Failed to update listing status.', 'error');
@@ -638,6 +694,7 @@ export default function ProfilePage() {
  const res = await API.delete(`/listings/${listingId}`);
  if (res.data?.success) {
  setListings((prev) => prev.filter((item) => item._id !== listingId));
+ invalidatePublicCaches(listingId);
  showToast('Listing deleted.', 'info');
  }
  } catch {
@@ -703,15 +760,16 @@ export default function ProfilePage() {
  isOwnProfile ? API.get('/listings/user/my-listings') : API.get(`/users/${targetUserId}/listings`),
  API.get(`/users/${targetUserId}/reviews`),
  ];
- if (isOwnProfile) requests.push(API.get('/listings/user/favorites'));
- const [profRes, listRes, revRes, favRes] = await Promise.all(requests);
+ const [profRes, listRes, revRes] = await Promise.all([
+ ...requests,
+ ...(isOwnProfile ? [fetchFavorites()] : []),
+ ]);
  if (profRes.data?.success) {
  setProfileData(profRes.data.user);
  setReputation(profRes.data.reputation);
  }
  if (listRes.data?.success) setListings(listRes.data.listings || []);
  if (revRes.data?.success) setReviews(revRes.data.reviews || []);
- if (favRes?.data?.success) setFavorites(favRes.data.listings || favRes.data.favorites || []);
  } catch {
  // Ignore transient refresh failure
  }
@@ -946,7 +1004,10 @@ export default function ProfilePage() {
  </button>
  <button
  type="button"
- onClick={() => setReviewModalOpen(true)}
+ onClick={() => {
+ setReviewListingId(null);
+ setReviewModalOpen(true);
+ }}
  className="flex-1 px-4 py-2.5 text-xs font-bold rounded-xl border border-slate-300 hover:bg-slate-50 text-slate-700 flex items-center justify-center gap-1.5 transition-colors cursor-pointer"
  >
  <Star className="w-3.5 h-3.5 text-amber-500 fill-amber-500" />
@@ -961,7 +1022,7 @@ export default function ProfilePage() {
  <div className="grid grid-cols-4 border-t border-slate-100 py-3.5 text-center bg-slate-50/50">
  <div>
  <span className="text-base sm:text-lg font-black text-slate-900">
- {profileData?.activeListingsCount ?? activeListings.length}
+ {isOwnProfile ? activeListings.length : (profileData?.activeListingsCount ?? activeListings.length)}
  </span>
  <span className="block text-[10px] sm:text-[11px] font-bold text-slate-500 uppercase tracking-wider">Active</span>
  </div>
@@ -1349,7 +1410,10 @@ export default function ProfilePage() {
  </h3>
  {!isOwnProfile && (
  <button
- onClick={() => setReviewModalOpen(true)}
+ onClick={() => {
+ setReviewListingId(null);
+ setReviewModalOpen(true);
+ }}
  className="px-3.5 py-1.5 rounded-xl bg-slate-900 hover:bg-slate-800 text-white text-xs font-bold transition flex items-center gap-1.5"
  >
  <Plus className="w-3.5 h-3.5" />
@@ -1836,18 +1900,23 @@ export default function ProfilePage() {
  listing={markSoldListing}
  onClose={() => setMarkSoldListing(null)}
  onSold={(updated) => {
+ const soldId = updated?._id || markSoldListing?._id;
  if (updated?._id) mergeListing({ ...updated, status: 'sold' });
  else if (markSoldListing?._id) mergeListing({ _id: markSoldListing._id, status: 'sold' });
+ invalidatePublicCaches(soldId);
  }}
  />
  <ConfirmModal
  isOpen={confirmModalConfig.isOpen}
- onClose={() => setConfirmModalConfig((prev) => ({ ...prev, isOpen: false }))}
- onConfirm={confirmModalConfig.onConfirm}
+ onClose={() => {
+ if (!confirmBusy) setConfirmModalConfig((prev) => ({ ...prev, isOpen: false }));
+ }}
+ onConfirm={handleConfirmAction}
  title={confirmModalConfig.title}
  message={confirmModalConfig.message}
  confirmText={confirmModalConfig.confirmText}
  variant={confirmModalConfig.variant}
+ loading={confirmBusy}
  />
  </div>
  </PullToRefresh>

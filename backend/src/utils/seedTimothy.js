@@ -37,11 +37,16 @@ const seedTimothy = async () => {
         coordinates: [6.3249, 6.7112],
       },
       isVerified: true,
-      emailVerified: true,
-      phoneVerified: true,
+      verifiedEmail: true,
+      verifiedPhone: true,
       role: 'user',
-      feedbackScore: 100,
-      positivePercentage: 100,
+      feedbackScore: {
+        positive: 18,
+        neutral: 0,
+        negative: 0,
+        totalReviews: 18,
+        positivePercentage: 100,
+      },
       detailedRatings: {
         itemAccuracy: 5.0,
         communication: 5.0,
@@ -331,9 +336,9 @@ const seedTimothy = async () => {
           'Certified electrical engineering services across Uromi, Ekpoma, and Irrua. We provide load assessment, solar panel rooftop mounting, inverter wiring, battery bank balancing, changeover switch installations, and domestic surge protection.',
         price: 35000,
         priceType: 'starting-at',
-        category: 'Home Services & Trades',
+        category: 'Home Repair & Handyman',
         condition: 'not-applicable',
-        serviceType: 'Solar & Electrical Engineering',
+        serviceType: 'Shop & Home Visits',
         availabilityNotes: 'Monday through Saturday, 8:00 AM - 6:00 PM. Emergency breakdown callouts available.',
         images: [
           {
@@ -368,9 +373,9 @@ const seedTimothy = async () => {
           'Specialist repair services for all petrol and diesel generators (Lutian, Tiger, Elepaq, Firman, Mikano). Services include carburetor cleaning, valve clearance adjustment, piston ring overhaul, governor calibration, and copper coil rewinding.',
         price: 15000,
         priceType: 'starting-at',
-        category: 'Repairs & Tech',
+        category: 'Auto Detailing & Mechanics',
         condition: 'not-applicable',
-        serviceType: 'Generator Mechanic',
+        serviceType: 'Shop & Home Visits',
         availabilityNotes: 'Daily 7:30 AM - 6:30 PM. Workshop located near Market Road; doorstep diagnostic visits available.',
         images: [
           {
@@ -405,9 +410,9 @@ const seedTimothy = async () => {
           'Quick turnaround gadget repair in Uromi. Certified technicians for iPhone, Samsung, Tecno, Infinix, and HP/Dell laptops. Original screen replacements, charging port micro-soldering, motherboard diagnostics, and fresh battery swaps with warranty.',
         price: 8000,
         priceType: 'starting-at',
-        category: 'Repairs & Tech',
+        category: 'Other',
         condition: 'not-applicable',
-        serviceType: 'Electronics & Gadget Repair',
+        serviceType: 'In-Shop / Studio',
         availabilityNotes: 'Monday - Saturday, 9:00 AM - 7:00 PM. Most screen and battery swaps completed in under 45 minutes.',
         images: [
           {

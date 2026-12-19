@@ -1,8 +1,10 @@
-// oBuy Progressive Web App Service Worker (v12: Offline Shell + Audio Range Bypass + Cache-First Immutable Media
-// + type-checked, size-capped hashed asset cache so an HTML fallback is never stored as a JS chunk)
-const STATIC_CACHE = 'obuy-static-v12';
-const RUNTIME_CACHE = 'obuy-runtime-v12';
-const ASSET_CACHE = 'obuy-assets-v12';
+// oBuy Progressive Web App Service Worker (v13: Offline Shell + Audio Range Bypass + Preserved Voice Note Cache
+// + Cache-First Immutable Media + type-checked, size-capped hashed asset cache)
+const STATIC_CACHE = 'obuy-static-v13';
+const RUNTIME_CACHE = 'obuy-runtime-v13';
+const ASSET_CACHE = 'obuy-assets-v13';
+const SHARE_TARGET_CACHE = 'obuy-share-target-v1';
+const VOICE_NOTES_CACHE = 'obuy-voice-notes-v1';
 const MAX_RUNTIME_ENTRIES = 120;
 const MAX_ASSET_ENTRIES = 160;
 
@@ -16,23 +18,29 @@ const isCacheableAssetResponse = (res) => {
 };
 
 // Keep the hashed asset cache bounded across deploys (oldest entries go first)
-let assetPruneTimer = null;
-const pruneAssetCache = () => {
-  if (assetPruneTimer) return;
-  assetPruneTimer = setTimeout(async () => {
-    assetPruneTimer = null;
-    try {
-      const cache = await caches.open(ASSET_CACHE);
-      const keys = await cache.keys();
-      if (keys.length > MAX_ASSET_ENTRIES) {
-        await Promise.all(keys.slice(0, keys.length - MAX_ASSET_ENTRIES).map((k) => cache.delete(k)));
-      }
-    } catch {
-      // Ignore pruning errors
+const pruneAssetCache = async () => {
+  try {
+    const cache = await caches.open(ASSET_CACHE);
+    const keys = await cache.keys();
+    if (keys.length > MAX_ASSET_ENTRIES) {
+      await Promise.all(keys.slice(0, keys.length - MAX_ASSET_ENTRIES).map((k) => cache.delete(k)));
     }
-  }, 2000);
+  } catch {
+    // Ignore pruning errors
+  }
 };
-const SHARE_TARGET_CACHE = 'obuy-share-target-v1';
+
+const pruneRuntimeCache = async () => {
+  try {
+    const cache = await caches.open(RUNTIME_CACHE);
+    const keys = await cache.keys();
+    if (keys.length > MAX_RUNTIME_ENTRIES) {
+      await Promise.all(keys.slice(0, keys.length - MAX_RUNTIME_ENTRIES).map((k) => cache.delete(k)));
+    }
+  } catch {
+    // Ignore pruning errors
+  }
+};
 
 const PRECACHE_ASSETS = [
   '/',
@@ -44,17 +52,17 @@ const PRECACHE_ASSETS = [
   '/icons/apple-touch-icon.png',
 ];
 
-// Install: Pre-cache core app shell and activate immediately
+// Install: Pre-cache core app shell per-asset so one transient error never aborts SW install
 self.addEventListener('install', (event) => {
   event.waitUntil(
     caches
       .open(STATIC_CACHE)
-      .then((cache) => cache.addAll(PRECACHE_ASSETS).catch(() => {}))
+      .then((cache) => Promise.allSettled(PRECACHE_ASSETS.map((assetUrl) => cache.add(assetUrl))))
       .then(() => self.skipWaiting())
   );
 });
 
-// Activate: Clean up older cache versions and claim open clients immediately
+// Activate: Clean up older cache versions (always keeping voice notes & share-target caches) and claim clients
 self.addEventListener('activate', (event) => {
   event.waitUntil(
     caches
@@ -66,10 +74,12 @@ self.addEventListener('activate', (event) => {
               name !== STATIC_CACHE &&
               name !== RUNTIME_CACHE &&
               name !== ASSET_CACHE &&
-              name !== SHARE_TARGET_CACHE
+              name !== SHARE_TARGET_CACHE &&
+              name !== VOICE_NOTES_CACHE
             ) {
               return caches.delete(name);
             }
+            return undefined;
           })
         )
       )
@@ -158,9 +168,17 @@ self.addEventListener('fetch', (event) => {
     event.respondWith(
       fetch(request)
         .then((res) => {
-          if (res && res.status === 200 && url.origin === self.location.origin) {
+          const contentType = (res?.headers?.get('content-type') || '').toLowerCase();
+          if (
+            res &&
+            res.status === 200 &&
+            url.origin === self.location.origin &&
+            contentType.includes('text/html')
+          ) {
             const copy = res.clone();
-            caches.open(STATIC_CACHE).then((cache) => cache.put('/index.html', copy));
+            event.waitUntil(
+              caches.open(STATIC_CACHE).then((cache) => cache.put('/index.html', copy)).catch(() => {})
+            );
           }
           return res;
         })
@@ -181,7 +199,13 @@ self.addEventListener('fetch', (event) => {
           // Never cache the SPA index.html fallback (or any error page) as a hashed chunk
           if (isCacheableAssetResponse(res)) {
             const copy = res.clone();
-            caches.open(ASSET_CACHE).then((cache) => cache.put(request, copy)).then(pruneAssetCache);
+            event.waitUntil(
+              caches
+                .open(ASSET_CACHE)
+                .then((cache) => cache.put(request, copy))
+                .then(() => pruneAssetCache())
+                .catch(() => {})
+            );
           }
           return res;
         });
@@ -194,22 +218,22 @@ self.addEventListener('fetch', (event) => {
   if (
     url.pathname.startsWith('/api/media/') ||
     url.pathname.startsWith('/uploads/') ||
-    url.hostname.includes('fonts.googleapis.com') ||
-    url.hostname.includes('fonts.gstatic.com')
+    url.hostname === 'fonts.googleapis.com' ||
+    url.hostname === 'fonts.gstatic.com'
   ) {
     event.respondWith(
       caches.match(request).then((cached) => {
         if (cached) return cached;
         return fetch(request).then((res) => {
-          if (res && res.status === 200) {
+          if (res && (res.status === 200 || res.type === 'opaque')) {
             const copy = res.clone();
-            caches.open(RUNTIME_CACHE).then(async (cache) => {
-              await cache.put(request, copy);
-              const keys = await cache.keys();
-              if (keys.length > MAX_RUNTIME_ENTRIES) {
-                await Promise.all(keys.slice(0, keys.length - MAX_RUNTIME_ENTRIES).map((k) => cache.delete(k)));
-              }
-            });
+            event.waitUntil(
+              caches
+                .open(RUNTIME_CACHE)
+                .then((cache) => cache.put(request, copy))
+                .then(() => pruneRuntimeCache())
+                .catch(() => {})
+            );
           }
           return res;
         });
@@ -287,6 +311,7 @@ self.addEventListener('notificationclick', (event) => {
 
   event.waitUntil(
     (async () => {
+      const resolvedTarget = new URL(targetUrl, self.location.origin).href;
       const allClients = await self.clients.matchAll({
         type: 'window',
         includeUncontrolled: true,
@@ -295,19 +320,21 @@ self.addEventListener('notificationclick', (event) => {
       for (const client of allClients) {
         if (client.url.startsWith(self.location.origin) && 'focus' in client) {
           await client.focus();
+          if (client.url === resolvedTarget) return;
           if ('navigate' in client) {
             try {
-              await client.navigate(targetUrl);
+              const navigated = await client.navigate(resolvedTarget);
+              if (navigated) return;
             } catch {
-              // Ignore navigate restriction
+              // Uncontrolled client or browser restriction: open a new window below
             }
           }
-          return;
+          break;
         }
       }
 
       if (self.clients.openWindow) {
-        await self.clients.openWindow(targetUrl);
+        await self.clients.openWindow(resolvedTarget);
       }
     })()
   );

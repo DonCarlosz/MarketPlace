@@ -8,10 +8,18 @@ export function PWAInstallProvider({ children }) {
   const [isInstalled, setIsInstalled] = useState(false);
   const [showIOSPrompt, setShowIOSPrompt] = useState(false);
 
+  const [isIOSDevice, setIsIOSDevice] = useState(false);
+
   useEffect(() => {
     const isStandalone =
       window.matchMedia('(display-mode: standalone)').matches ||
       window.navigator.standalone === true;
+
+    const isIOS =
+      (/iPad|iPhone|iPod/.test(navigator.userAgent) ||
+        (navigator.platform === 'MacIntel' && navigator.maxTouchPoints > 1)) &&
+      !window.MSStream;
+    setIsIOSDevice(isIOS);
 
     if (isStandalone) {
       setIsInstalled(true);
@@ -34,7 +42,6 @@ export function PWAInstallProvider({ children }) {
     window.addEventListener('beforeinstallprompt', handleBeforeInstallPrompt);
     window.addEventListener('appinstalled', handleAppInstalled);
 
-    const isIOS = /iPad|iPhone|iPod/.test(navigator.userAgent) && !window.MSStream;
     if (isIOS && !isStandalone) {
       setIsInstallable(true);
     }
@@ -51,17 +58,18 @@ export function PWAInstallProvider({ children }) {
         deferredPrompt.prompt();
         const { outcome } = await deferredPrompt.userChoice;
         if (outcome === 'accepted') {
-          setIsInstallable(false);
           setIsInstalled(true);
         }
+        // beforeinstallprompt is one-shot; wait for browser to fire a new one before showing again
+        setIsInstallable(false);
         setDeferredPrompt(null);
       } catch (err) {
         console.warn('Install prompt error:', err);
       }
-    } else {
+    } else if (isIOSDevice) {
       setShowIOSPrompt(true);
     }
-  }, [deferredPrompt]);
+  }, [deferredPrompt, isIOSDevice]);
 
   const value = useMemo(
     () => ({

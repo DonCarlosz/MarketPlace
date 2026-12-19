@@ -224,7 +224,9 @@ export const buildListingPreview = (listing) => {
   const city = collapse(listing.location?.city) || place;
   const cleanTitle = truncateText(listing.title, 90);
 
-  const title = `${isActive ? '' : '[Sold] '}${cleanTitle} - ${priceLabel} in ${city} | oBuy`;
+  const isCompletedService = isService && listing.status === 'completed';
+  const inactivePrefix = isActive ? '' : isCompletedService ? '[Completed] ' : '[Sold] ';
+  const title = `${inactivePrefix}${cleanTitle} - ${priceLabel} in ${city} | oBuy`;
 
   const facts = [];
   if (isService) {
@@ -301,7 +303,7 @@ export const buildListingPreview = (listing) => {
   const bodyHtml = `<article>
       ${firstImage ? `<img src="${escapeHtml(image)}" alt="${escapeHtml(cleanTitle)}" width="600" height="315">` : ''}
       <h1>${escapeHtml(collapse(listing.title))}</h1>
-      <p><strong>${escapeHtml(priceLabel)}</strong> · ${escapeHtml(place)}${isActive ? '' : ' · Sold'}</p>
+      <p><strong>${escapeHtml(priceLabel)}</strong> · ${escapeHtml(place)}${isActive ? '' : isCompletedService ? ' · Completed' : ' · Sold'}</p>
       <p>${escapeHtml(truncateText(listing.description, 600))}</p>
       <p>Meet in a busy public place and inspect before you pay.</p>
     </article>`;
@@ -396,6 +398,13 @@ router.get('/og/user/:userId', async (req, res, next) => {
 const OG_IMAGE_CACHE_MAX = 40;
 const ogImageCache = new Map();
 
+export function evictOgImageCache(filename) {
+  if (!filename || typeof filename !== 'string') return;
+  const base = filename.replace(/\.[a-z0-9]+$/i, '');
+  ogImageCache.delete(filename);
+  ogImageCache.delete(base);
+}
+
 router.get('/og/image/:name.jpg', async (req, res, next) => {
   try {
     const base = String(req.params.name || '');
@@ -439,6 +448,7 @@ const SITEMAP_TTL_MS = 10 * 60 * 1000;
 const MAX_SITEMAP_LISTINGS = 5000;
 const MAX_SITEMAP_SELLERS = 1000;
 let sitemapCache = { xml: null, builtAt: 0 };
+let sitemapBuildPromise = null;
 
 export const buildSitemapXml = ({ listings = [], sellers = [], now = new Date() }) => {
   const iso = (d) => {
@@ -472,9 +482,12 @@ export const buildSitemapXml = ({ listings = [], sellers = [], now = new Date() 
   return `<?xml version="1.0" encoding="UTF-8"?>\n<urlset xmlns="http://www.sitemaps.org/schemas/sitemap/0.9">\n${body}\n</urlset>\n`;
 };
 
-router.get('/sitemap.xml', async (req, res, next) => {
-  try {
-    if (!sitemapCache.xml || Date.now() - sitemapCache.builtAt > SITEMAP_TTL_MS) {
+async function getOrBuildSitemapXml() {
+  if (sitemapCache.xml && Date.now() - sitemapCache.builtAt <= SITEMAP_TTL_MS) {
+    return sitemapCache.xml;
+  }
+  if (!sitemapBuildPromise) {
+    sitemapBuildPromise = (async () => {
       const [listings, sellers] = await Promise.all([
         Listing.find({ status: 'active' })
           .sort({ createdAt: -1 })
@@ -488,13 +501,24 @@ router.get('/sitemap.xml', async (req, res, next) => {
           { $limit: MAX_SITEMAP_SELLERS },
         ]),
       ]);
-      sitemapCache = { xml: buildSitemapXml({ listings, sellers }), builtAt: Date.now() };
-    }
+      const xml = buildSitemapXml({ listings, sellers });
+      sitemapCache = { xml, builtAt: Date.now() };
+      return xml;
+    })().finally(() => {
+      sitemapBuildPromise = null;
+    });
+  }
+  return sitemapBuildPromise;
+}
+
+router.get('/sitemap.xml', async (req, res, next) => {
+  try {
+    const xml = await getOrBuildSitemapXml();
     res.set({
       'Content-Type': 'application/xml; charset=utf-8',
       'Cache-Control': 'public, max-age=600, s-maxage=600',
     });
-    return res.send(sitemapCache.xml);
+    return res.send(xml);
   } catch (err) {
     return next(err);
   }

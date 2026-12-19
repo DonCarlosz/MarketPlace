@@ -15,12 +15,16 @@ export const isChunkLoadError = (error) => {
 
 // One hard reload per 30 seconds at most, so a genuinely broken deploy can never reload-loop
 export const reloadOnceForNewDeploy = () => {
+  if (typeof navigator !== 'undefined' && navigator.onLine === false) {
+    return false;
+  }
   try {
     const last = Number(sessionStorage.getItem(CHUNK_RELOAD_KEY) || 0);
     if (Date.now() - last < 30000) return false;
     sessionStorage.setItem(CHUNK_RELOAD_KEY, String(Date.now()));
   } catch {
-    // sessionStorage unavailable: still try one reload
+    // sessionStorage unavailable (private/restricted context): show manual reload UI instead of reload-looping
+    return false;
   }
   window.location.reload();
   return true;

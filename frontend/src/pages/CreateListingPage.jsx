@@ -1,4 +1,4 @@
-import React, { useState, useEffect } from 'react';
+import React, { useState, useEffect, useRef } from 'react';
 import { useNavigate, useSearchParams, useParams } from 'react-router-dom';
 import API, { resolveMediaUrl } from '../services/api';
 import { useAuth } from '../context/AuthContext';
@@ -108,6 +108,14 @@ const SAFE_MEETUP_PRESETS = [
 ];
 
 const SINGLE_STEPS = [{ label: 'Item' }, { label: 'Specifics' }, { label: 'Pricing' }];
+const SERVICE_STEPS = [{ label: 'Service' }, { label: 'Details' }, { label: 'Rates & Area' }];
+const SERVICE_FORMAT_PRESETS = [
+ 'In-Shop / Studio',
+ 'Home / Mobile Visits',
+ 'Shop & Home Visits',
+ 'Remote / Online',
+];
+const GOODS_MEETUP_TEXTS = new Set(SAFE_MEETUP_PRESETS.map((p) => p.text));
 const BULK_STEPS = [{ label: 'Photos' }, { label: 'Group' }, { label: 'Details & Publish', short: 'Details' }];
 const BULK_EDIT_STEPS = [{ label: 'Photos' }, { label: 'Group' }, { label: 'Details & Save', short: 'Details' }];
 const NIGERIAN_CITIES = NIGERIAN_CITY_LIST.filter((c) => c !== 'All Locations');
@@ -166,13 +174,17 @@ export default function CreateListingPage() {
  const [searchParams, setSearchParams] = useSearchParams();
  const [loadingEditListing, setLoadingEditListing] = useState(isEditMode);
 
- // Wizard Step (1: Classification, 2: Photos & Specifics, 3: Pricing & Meetup)
+ // Wizard Step (1: Classification, 2: Photos & Details/Specifics, 3: Pricing/Rates & Location)
  const [step, setStep] = useState(1);
+ const [maxStep, setMaxStep] = useState(isEditMode ? 3 : 1);
+ const loadedEditKeyRef = useRef(null);
+ const originalListingImagesRef = useRef(new Set());
 
  // Step 1: Classification & Mode
- const [mode, setMode] = useState(defaultMode || 'second-hand');
+ const initialMode = ['second-hand', 'new', 'service'].includes(defaultMode) ? defaultMode : 'second-hand';
+ const [mode, setMode] = useState(initialMode);
  const [title, setTitle] = useState('');
- const [category, setCategory] = useState(CATEGORIES_BY_MODE[mode][0]);
+ const [category, setCategory] = useState(CATEGORIES_BY_MODE[initialMode][0]);
  const [categoryTouched, setCategoryTouched] = useState(false);
 
  // Step 2: Media, Condition & Dynamic Specifics
@@ -180,34 +192,34 @@ export default function CreateListingPage() {
  const [uploading, setUploading] = useState(false);
  // Single listing (default) or Bulk post (new listings only)
  const [postMode, setPostMode] = useState(() => (!editListingId && searchParams.get('bulk') === '1' ? 'bulk' : 'single'));
+ const [bulkMounted, setBulkMounted] = useState(() => !editListingId && searchParams.get('bulk') === '1');
  // Bulk post wizard steps (1 Photos, 2 Group, 3 Details & Publish) and the batch being edited, if any
  const [bulkStep, setBulkStep] = useState(1);
  const [bulkMaxStep, setBulkMaxStep] = useState(1);
+ const [bulkFinished, setBulkFinished] = useState(false);
  const [editBatchId, setEditBatchId] = useState(null);
  const [listingBatchId, setListingBatchId] = useState(null);
  const forceSingleEdit = searchParams.get('single') === '1';
- const [condition, setCondition] = useState('good');
+ const [condition, setCondition] = useState(
+ initialMode === 'new' ? 'brand-new' : initialMode === 'service' ? 'not-applicable' : 'good'
+ );
  const [hasFlaws, setHasFlaws] = useState(false);
  const [flawDescription, setFlawDescription] = useState('');
  const [description, setDescription] = useState('');
 
- // Category-specific structured key-values
- const [specifics, setSpecifics] = useState({
- brand: '',
- model: '',
- storageRam: '',
- color: '',
- yearMileage: '',
- materialSize: '',
- serviceScope: '',
- });
+ // Service-native details (lean: 1-tap format + optional working hours)
+ const [serviceType, setServiceType] = useState('');
+ const [availabilityNotes, setAvailabilityNotes] = useState('');
+ // Preserves any legacy custom specifics when editing an older service without surfacing goods inputs
+ const [legacyServiceSpecs, setLegacyServiceSpecs] = useState({});
 
  // Goods specs keyed by the shared taxonomy (brand, storage, mileage, bedrooms...)
  const [goodsSpecs, setGoodsSpecs] = useState({});
 
- // Step 3: Pricing, Negotiation & Safe Meetup
+ // Step 3: Pricing, Negotiation & Safe Meetup / Service Area
  const [price, setPrice] = useState('');
- const [priceType, setPriceType] = useState('fixed');
+ const [priceType, setPriceType] = useState(() => (initialMode === 'service' ? 'starting-at' : 'fixed'));
+ const [priceTypeTouched, setPriceTypeTouched] = useState(false);
  const [acceptsOffers, setAcceptsOffers] = useState(true);
  const [minimumOfferPrice, setMinimumOfferPrice] = useState('');
  const [city, setCity] = useState(
@@ -222,7 +234,9 @@ export default function CreateListingPage() {
  const [lgaTouched, setLgaTouched] = useState(false);
  const [pinnedCoords, setPinnedCoords] = useState(null);
  const [locating, setLocating] = useState(false);
- const [preferredMeetup, setPreferredMeetup] = useState(SAFE_MEETUP_PRESETS[0].text);
+ const [preferredMeetup, setPreferredMeetup] = useState(() =>
+ initialMode === 'service' ? '' : SAFE_MEETUP_PRESETS[0].text
+ );
  const [allowsDelivery, setAllowsDelivery] = useState(false);
  const [termsAgreed, setTermsAgreed] = useState(false);
 
@@ -268,13 +282,37 @@ export default function CreateListingPage() {
  if (aiDraftResult.description) setDescription(aiDraftResult.description);
  if (aiDraftResult.category) {
  if (mode === 'service') {
- if (CATEGORIES_BY_MODE.service.includes(aiDraftResult.category)) setCategory(aiDraftResult.category);
+ if (CATEGORIES_BY_MODE.service.includes(aiDraftResult.category)) {
+ setCategory(aiDraftResult.category);
+ setCategoryTouched(true);
+ }
  } else {
  setCategory(normalizeCategory(mode, aiDraftResult.category));
+ setCategoryTouched(true);
  }
  }
- if (aiDraftResult.condition) setCondition(aiDraftResult.condition);
- if (aiDraftResult.suggestedPrice) setPrice(aiDraftResult.suggestedPrice.toString());
+ if (aiDraftResult.suggestedPrice !== undefined && aiDraftResult.suggestedPrice !== null && aiDraftResult.suggestedPrice !== '') {
+ setPrice(String(aiDraftResult.suggestedPrice));
+ }
+ if (
+ aiDraftResult.priceType &&
+ ['fixed', 'negotiable', 'starting-at', 'hourly', 'free'].includes(aiDraftResult.priceType)
+ ) {
+ setPriceType(aiDraftResult.priceType);
+ setPriceTypeTouched(true);
+ }
+
+ if (mode === 'service') {
+ setCondition('not-applicable');
+ if (aiDraftResult.serviceType) setServiceType(String(aiDraftResult.serviceType).trim());
+ if (aiDraftResult.availabilityNotes) setAvailabilityNotes(String(aiDraftResult.availabilityNotes).trim());
+ if (aiDraftResult.preferredMeetupAdvice) {
+ setPreferredMeetup(aiDraftResult.preferredMeetupAdvice);
+ }
+ } else {
+ if (aiDraftResult.condition && aiDraftResult.condition !== 'not-applicable') {
+ setCondition(aiDraftResult.condition);
+ }
  if (aiDraftResult.flawDescription) {
  setHasFlaws(true);
  setFlawDescription(aiDraftResult.flawDescription);
@@ -282,39 +320,57 @@ export default function CreateListingPage() {
  if (aiDraftResult.preferredMeetupAdvice) {
  setPreferredMeetup(aiDraftResult.preferredMeetupAdvice);
  }
- if (aiDraftResult.itemSpecifics && mode !== 'service') {
+ if (aiDraftResult.itemSpecifics) {
  const aiSpecs = lowerFirstKeys(aiDraftResult.itemSpecifics);
  setGoodsSpecs((prev) => ({ ...prev, ...aiSpecs }));
- } else if (aiDraftResult.itemSpecifics) {
- setSpecifics((prev) => ({
- ...prev,
- brand: aiDraftResult.itemSpecifics.Brand || prev.brand,
- model: aiDraftResult.itemSpecifics.Model || prev.model,
- storageRam: aiDraftResult.itemSpecifics.Storage || aiDraftResult.itemSpecifics.RAM || prev.storageRam,
- color: aiDraftResult.itemSpecifics.Color || prev.color,
- }));
+ }
  }
  setAiModalOpen(false);
  setAiDraftResult(null);
  setAiPrompt('');
  };
 
- // Sync category when mode changes
+ // Sync category, condition, and sensible defaults when trading mode changes
  const handleModeChange = (newMode) => {
  setMode(newMode);
  setCategory(CATEGORIES_BY_MODE[newMode][0]);
- if (newMode === 'new') setCondition('brand-new');
- else if (newMode === 'second-hand') setCondition('good');
- else setCondition('not-applicable');
+ setCategoryTouched(false);
+ if (newMode === 'new') {
+ setCondition('brand-new');
+ setHasFlaws(false);
+ setFlawDescription('');
+ } else if (newMode === 'second-hand') {
+ setCondition('good');
+ } else {
+ setCondition('not-applicable');
+ setHasFlaws(false);
+ setFlawDescription('');
+ setAllowsDelivery(false);
+ }
+ if (!priceTypeTouched) {
+ setPriceType(newMode === 'service' ? 'starting-at' : 'fixed');
+ }
+ if (newMode === 'service' && GOODS_MEETUP_TEXTS.has(preferredMeetup)) {
+ setPreferredMeetup('');
+ } else if (newMode !== 'service' && !preferredMeetup.trim()) {
+ setPreferredMeetup(SAFE_MEETUP_PRESETS[0].text);
+ }
  };
 
  // Hydrate existing listing when editing (/edit/:id)
  useEffect(() => {
  if (!isEditMode || !editListingId) {
+ loadedEditKeyRef.current = null;
+ originalListingImagesRef.current = new Set();
  setLoadingEditListing(false);
- return;
+ return undefined;
  }
- if (!user) return;
+ if (!user) return undefined;
+
+ const editKey = `${editListingId}:${forceSingleEdit ? 'single' : 'auto'}`;
+ if (loadedEditKeyRef.current === editKey) {
+ return undefined;
+ }
 
  let cancelled = false;
  const loadExistingListing = async () => {
@@ -337,14 +393,22 @@ export default function CreateListingPage() {
  return;
  }
 
+ loadedEditKeyRef.current = editKey;
+ originalListingImagesRef.current = new Set(
+ (Array.isArray(existing.images) ? existing.images : []).map((img) => img?.url).filter(Boolean)
+ );
+
  // Bulk-posted items open the whole batch in the Bulk editor, unless the seller chose "Edit just this item"
  setListingBatchId(existing.bulkBatchId || null);
  if (existing.bulkBatchId && !forceSingleEdit) {
  setEditBatchId(existing.bulkBatchId);
  setPostMode('bulk');
+ setBulkMounted(true);
+ setBulkFinished(false);
  } else {
  setEditBatchId(null);
  setPostMode('single');
+ setMaxStep(3);
  }
 
  const resolvedMode = ['second-hand', 'new', 'service'].includes(existing.mode)
@@ -358,29 +422,30 @@ export default function CreateListingPage() {
  } else {
  setCategory(normalizeCategory(resolvedMode, existing.category));
  }
+ setCategoryTouched(true);
  setImages(Array.isArray(existing.images) ? existing.images : []);
  setCondition(
  existing.condition ||
  (resolvedMode === 'new' ? 'brand-new' : resolvedMode === 'service' ? 'not-applicable' : 'good')
  );
- setHasFlaws(Boolean(existing.flawDescription && existing.flawDescription.trim()));
- setFlawDescription(existing.flawDescription || '');
+ setHasFlaws(
+ resolvedMode === 'second-hand' && Boolean(existing.flawDescription && existing.flawDescription.trim())
+ );
+ setFlawDescription(resolvedMode === 'second-hand' ? existing.flawDescription || '' : '');
  setDescription(existing.description || '');
 
  const rawSpecs = existing.itemSpecifics || {};
- setSpecifics({
- brand: rawSpecs.brand || rawSpecs.Brand || '',
- model: rawSpecs.model || rawSpecs.Model || '',
- storageRam: rawSpecs.storageRam || rawSpecs.Storage || rawSpecs.RAM || '',
- color: rawSpecs.color || rawSpecs.Color || '',
- yearMileage: rawSpecs.yearMileage || '',
- materialSize: rawSpecs.materialSize || '',
- serviceScope: existing.serviceType || rawSpecs.serviceScope || '',
- });
- if (resolvedMode !== 'service') setGoodsSpecs(lowerFirstKeys(rawSpecs));
+ if (resolvedMode === 'service') {
+ setServiceType(existing.serviceType || rawSpecs.serviceScope || rawSpecs.storageRam || '');
+ setAvailabilityNotes(existing.availabilityNotes || '');
+ setLegacyServiceSpecs(rawSpecs && typeof rawSpecs === 'object' ? rawSpecs : {});
+ } else {
+ setGoodsSpecs(lowerFirstKeys(rawSpecs));
+ }
 
  setPrice(existing.price !== undefined && existing.price !== null ? String(existing.price) : '');
- setPriceType(existing.priceType || 'fixed');
+ setPriceType(existing.priceType || (resolvedMode === 'service' ? 'starting-at' : 'fixed'));
+ setPriceTypeTouched(true);
  setAcceptsOffers(existing.acceptsOffers !== false);
  setMinimumOfferPrice(
  existing.minimumOfferPrice && Number(existing.minimumOfferPrice) > 0
@@ -400,8 +465,14 @@ export default function CreateListingPage() {
  setStateTouched(Boolean(existing.state));
  setLgaTouched(Boolean(existing.lga));
  }
- setPreferredMeetup(existing.preferredMeetup || SAFE_MEETUP_PRESETS[0].text);
- setAllowsDelivery(Boolean(existing.allowsDelivery));
+ setPreferredMeetup(
+ existing.preferredMeetup !== undefined && existing.preferredMeetup !== null
+ ? existing.preferredMeetup
+ : resolvedMode === 'service'
+ ? ''
+ : SAFE_MEETUP_PRESETS[0].text
+ );
+ setAllowsDelivery(resolvedMode !== 'service' && Boolean(existing.allowsDelivery));
  setTermsAgreed(true);
  } catch (err) {
  if (!cancelled) {
@@ -418,37 +489,37 @@ export default function CreateListingPage() {
  };
  }, [isEditMode, editListingId, user, navigate, showToast, forceSingleEdit]);
 
- // Smart Category Keyword Suggestions (Create Mode only so Edit Mode never overwrites saved category)
+ // Smart Category Keyword Suggestions (Create Mode only, and never overrides manual category clicks)
  useEffect(() => {
- if (isEditMode) return;
+ if (isEditMode || categoryTouched) return;
  const t = title.toLowerCase();
  if (mode === 'service') {
  if (t.includes('hair') || t.includes('barber') || t.includes('braid') || t.includes('fade')) {
  setCategory('Barbers & Hair');
  } else if (t.includes('photo') || t.includes('video') || t.includes('shoot')) {
  setCategory('Photography & Video');
- } else if (t.includes('repair') || t.includes('plumb') || t.includes('handy')) {
+ } else if (t.includes('repair') || t.includes('plumb') || t.includes('handy') || t.includes('electri') || t.includes('solar')) {
  setCategory('Home Repair & Handyman');
  } else if (t.includes('tutor') || t.includes('lesson') || t.includes('math')) {
  setCategory('Tutors & Lessons');
  } else if (t.includes('mechanic') || t.includes('car') || t.includes('auto')) {
  setCategory('Auto Detailing & Mechanics');
  }
- } else if (!categoryTouched) {
+ } else {
  const rule = GOODS_KEYWORD_RULES.find(([rx]) => rx.test(t));
  if (rule && CATEGORIES_BY_MODE[mode].includes(rule[1])) setCategory(rule[1]);
  }
  // eslint-disable-next-line react-hooks/exhaustive-deps
- }, [title, mode]);
+ }, [title, mode, categoryTouched]);
 
  // Scroll to top on step change
  useEffect(() => {
  window.scrollTo({ top: 0, behavior: 'smooth' });
  }, [step]);
 
- // Web Share Target receiver: auto-import photos & text shared directly from phone Gallery into /create?shared=1
+ // Web Share Target receiver: wait until the user is signed in before consuming & clearing shared photos
  useEffect(() => {
- if (searchParams.get('shared') !== '1' || typeof caches === 'undefined') return;
+ if (searchParams.get('shared') !== '1' || !user || typeof caches === 'undefined') return;
  let cancelled = false;
 
  const consumeSharedPayload = async () => {
@@ -465,7 +536,7 @@ export default function CreateListingPage() {
  if (combinedText && !description) setDescription(combinedText);
 
  const fileKeys = Array.isArray(meta.files) ? meta.files : [];
- if (fileKeys.length > 0 && user) {
+ if (fileKeys.length > 0) {
  const sharedFiles = [];
  for (const key of fileKeys.slice(0, 12)) {
  const fileRes = await cache.match(key);
@@ -522,7 +593,16 @@ export default function CreateListingPage() {
  };
 
  const removeImage = (index) => {
- setImages((prev) => prev.filter((_, i) => i !== index));
+ const target = images[index];
+ const nextImages = images.filter((_, i) => i !== index);
+ setImages(nextImages);
+ if (
+ target?.url &&
+ !originalListingImagesRef.current.has(target.url) &&
+ !nextImages.some((img) => img?.url === target.url)
+ ) {
+ API.delete('/upload', { data: { urls: [target.url] } }).catch(() => {});
+ }
  };
 
  // Set any photo as the Primary Cover Photo (index 0)
@@ -533,11 +613,6 @@ export default function CreateListingPage() {
  const [target] = copy.splice(index, 1);
  return [target, ...copy];
  });
- };
-
- // Specifics helper
- const handleSpecificChange = (key, val) => {
- setSpecifics((prev) => ({ ...prev, [key]: val }));
  };
 
  const handleGoodsSpecChange = (key, val) => {
@@ -603,6 +678,7 @@ export default function CreateListingPage() {
  return;
  }
  setError(null);
+ setMaxStep((m) => Math.max(m, 2));
  setStep(2);
  };
 
@@ -613,7 +689,31 @@ export default function CreateListingPage() {
  return;
  }
  setError(null);
+ setMaxStep((m) => Math.max(m, 3));
  setStep(3);
+ };
+
+ // Stepper navigation: jump back freely without losing details, and jump forward to any reached step
+ const handleSingleStepSelect = (targetStep) => {
+ if (targetStep === step) return;
+ if (targetStep < step) {
+ setError(null);
+ setStep(targetStep);
+ return;
+ }
+ if (!isEditMode && targetStep > maxStep) return;
+ if (targetStep >= 2 && (!title.trim() || title.trim().length < 4)) {
+ setError('Please provide a descriptive title (at least 4 characters).');
+ setStep(1);
+ return;
+ }
+ if (targetStep >= 3 && (!description.trim() || description.trim().length < 10)) {
+ setError('Please provide a short description (at least 10 characters) explaining your listing.');
+ setStep(2);
+ return;
+ }
+ setError(null);
+ setStep(targetStep);
  };
 
  // Final Form Submission
@@ -621,8 +721,24 @@ export default function CreateListingPage() {
  e.preventDefault();
  setError(null);
 
+ if (!title.trim() || title.trim().length < 4) {
+ setError('Please provide a descriptive title (at least 4 characters).');
+ setStep(1);
+ return;
+ }
+
+ if (!description.trim() || description.trim().length < 10) {
+ setError('Please provide a short description (at least 10 characters) explaining your listing.');
+ setStep(2);
+ return;
+ }
+
  if (!termsAgreed) {
- setError('Please acknowledge the safe in-person meetup agreement before publishing.');
+ setError(
+ mode === 'service'
+ ? 'Please acknowledge the safe service agreement before publishing.'
+ : 'Please acknowledge the safe in-person meetup agreement before publishing.'
+ );
  return;
  }
 
@@ -631,7 +747,7 @@ export default function CreateListingPage() {
  return;
  }
 
- if (price === '' || isNaN(Number(price))) {
+ if (price === '' || isNaN(Number(price)) || Number(price) < 0) {
  setError('Please enter a valid price in Naira (₦0 for free/quote).');
  return;
  }
@@ -644,13 +760,15 @@ export default function CreateListingPage() {
  setSubmitting(true);
 
  try {
- // Build clean key-value specifics object. Services keep the original generic fields;
- // goods use the per-category spec schema (plus any legacy keys an older listing carried).
+ // Build clean key-value specifics object. Services use dedicated serviceType + availabilityNotes
+ // (keeping any legacy specifics intact when editing older service listings); goods use taxonomy specs.
  const itemSpecifics = {};
  if (mode === 'service') {
- Object.entries(specifics).forEach(([k, v]) => {
- if (v && v.trim()) itemSpecifics[k] = v.trim();
+ if (isEditMode && legacyServiceSpecs && typeof legacyServiceSpecs === 'object') {
+ Object.entries(legacyServiceSpecs).forEach(([k, v]) => {
+ if (typeof v === 'string' && v.trim()) itemSpecifics[k] = v.trim();
  });
+ }
  } else {
  [...goodsSpecKeys, ...LEGACY_GOODS_SPEC_KEYS].forEach((k) => {
  const v = goodsSpecs[k];
@@ -665,14 +783,15 @@ export default function CreateListingPage() {
  price: Number(price),
  priceType,
  category,
- condition: mode === 'service' || hidesCondition ? 'not-applicable' : condition,
- serviceType: mode === 'service' ? specifics.serviceScope || '' : undefined,
+ condition: mode === 'service' || hidesCondition ? 'not-applicable' : mode === 'new' ? 'brand-new' : condition,
+ serviceType: mode === 'service' ? serviceType.trim() : '',
+ availabilityNotes: mode === 'service' ? availabilityNotes.trim() : '',
  images: images.map((img) => ({ url: img.url })),
  itemSpecifics,
- flawDescription: hasFlaws ? flawDescription.trim() : '',
+ flawDescription: mode === 'service' || mode === 'new' ? '' : hasFlaws ? flawDescription.trim() : '',
  acceptsOffers,
  minimumOfferPrice: acceptsOffers && minimumOfferPrice ? Number(minimumOfferPrice) : 0,
- allowsDelivery,
+ allowsDelivery: mode === 'service' ? false : allowsDelivery,
  city: city.trim(),
  neighborhood: neighborhood.trim(),
  state: placeState || undefined,
@@ -821,6 +940,7 @@ export default function CreateListingPage() {
  aria-selected={postMode === value}
  onClick={() => {
  setPostMode(value);
+ if (value === 'bulk') setBulkMounted(true);
  setError(null);
  }}
  className={`px-3.5 py-1.5 rounded-lg transition cursor-pointer ${
@@ -836,26 +956,38 @@ export default function CreateListingPage() {
 
  {/* Stepper: the same component for Single listing and Bulk post, labels swap with the mode */}
  {postMode === 'bulk' ? (
+ bulkFinished && !editBatchId ? (
+ <WizardStepper
+ steps={BULK_STEPS}
+ current={BULK_STEPS.length + 1}
+ isReachable={() => false}
+ isDone={() => true}
+ />
+ ) : (
  <WizardStepper
  steps={editBatchId ? BULK_EDIT_STEPS : BULK_STEPS}
  current={bulkStep}
  isReachable={(n) => n <= bulkMaxStep}
  isDone={(n) => n < bulkMaxStep}
- onSelect={setBulkStep}
+ onSelect={(n) => {
+ setBulkStep(n);
+ window.scrollTo({ top: 0, behavior: 'smooth' });
+ }}
  />
+ )
  ) : (
  <WizardStepper
- steps={SINGLE_STEPS}
+ steps={mode === 'service' ? SERVICE_STEPS : SINGLE_STEPS}
  current={step}
- isReachable={(n) => isEditMode || step > n}
- isDone={(n) => step > n}
- onSelect={setStep}
+ isReachable={(n) => isEditMode || n <= maxStep}
+ isDone={(n) => (isEditMode ? n !== step : n < maxStep)}
+ onSelect={handleSingleStepSelect}
  />
  )}
  </div>
 
- {postMode === 'single' ? (
- <>
+ {(!isEditMode || postMode === 'single') && (
+ <div className={postMode === 'single' ? '' : 'hidden'}>
  {/* Global Error Alert */}
  {error && (
  <div className="mx-4 sm:mx-0 mt-3 sm:mt-0 p-3.5 bg-rose-50 border border-rose-200 text-rose-800 rounded-xl text-xs flex items-center gap-2.5">
@@ -867,7 +999,7 @@ export default function CreateListingPage() {
  <div className="grid grid-cols-1 lg:grid-cols-12 sm:gap-8 items-start">
  {/* Main Wizard Form (8 Columns) */}
  <div className="lg:col-span-8 sm:space-y-5">
- {/* ================= STEP 1: ITEM & CLASSIFICATION ================= */}
+ {/* ================= STEP 1: ITEM / SERVICE & CLASSIFICATION ================= */}
  {step === 1 && (
  <div className="space-y-0 sm:space-y-5 animate-in fade-in duration-200">
  {/* AI Listing Wizard Co-Pilot Banner (Soft Light Theme - Zero Black) */}
@@ -879,14 +1011,18 @@ export default function CreateListingPage() {
  <div>
  <div className="flex items-center gap-2">
  <h3 className="text-xs font-bold text-slate-900">
- Want AI to draft this listing for you?
+ {mode === 'service'
+ ? 'Want AI to draft this service for you?'
+ : 'Want AI to draft this listing for you?'}
  </h3>
  <span className="px-2 py-0.5 rounded-full bg-brand-100 text-brand-700 text-[10px] font-black uppercase tracking-wider">
  oBuy AI
  </span>
  </div>
  <p className="text-[11px] text-slate-500 mt-0.5">
- Describe what you are selling or paste rough notes. AI will write your title, description, and calculate realistic Nigerian market pricing.
+ {mode === 'service'
+ ? 'Describe the service you offer or paste rough notes. AI will write your title, description, service format, and suggested Nigerian rate.'
+ : 'Describe what you are selling or paste rough notes. AI will write your title, description, and calculate realistic Nigerian market pricing.'}
  </p>
  </div>
  </div>
@@ -916,7 +1052,7 @@ export default function CreateListingPage() {
  <div className="bg-white border-b sm:border border-slate-200 sm:rounded-2xl px-4 py-5 sm:p-6 space-y-4">
  <div className="flex items-center justify-between">
  <label className="block text-xs font-bold text-slate-800 uppercase tracking-wider">
- Listing Title <span className="text-rose-500">*</span>
+ {mode === 'service' ? 'Service Title' : 'Listing Title'} <span className="text-rose-500">*</span>
  </label>
  <div className="flex items-center gap-2">
  <span
@@ -949,7 +1085,15 @@ export default function CreateListingPage() {
  <div className="p-3 bg-slate-50 border border-slate-200/90 rounded-2xl flex items-start gap-2.5 text-xs text-slate-600">
  <Info className="w-4 h-4 text-brand-600 shrink-0 mt-0.5" />
  <p className="leading-relaxed">
- <strong>oBuy Title Best Practice:</strong> Include brand, model, key technical specs, and color. Avoid vague titles like "Used phone for sale".
+ {mode === 'service' ? (
+ <>
+ <strong>Service Title Best Practice:</strong> State the exact skill, specialty, and area (e.g. &ldquo;Home AC Servicing &amp; Gas Refill in Lekki&rdquo;). Avoid vague titles like &ldquo;Available for work&rdquo;.
+ </>
+ ) : (
+ <>
+ <strong>oBuy Title Best Practice:</strong> Include brand, model, key technical specs, and color. Avoid vague titles like &ldquo;Used phone for sale&rdquo;.
+ </>
+ )}
  </p>
  </div>
  </div>
@@ -996,14 +1140,14 @@ export default function CreateListingPage() {
  onClick={handleStep1Next}
  className="px-8 py-3.5 bg-brand-600 hover:bg-brand-700 text-white font-bold text-sm rounded-2xl transition inline-flex items-center gap-2 cursor-pointer active:scale-95"
  >
- <span>Continue to Photos & Specifics</span>
+ <span>{mode === 'service' ? 'Continue to Photos & Details' : 'Continue to Photos & Specifics'}</span>
  <ArrowRight className="w-4 h-4" />
  </button>
  </div>
  </div>
  )}
 
- {/* ================= STEP 2: PHOTOS & SPECIFICS ================= */}
+ {/* ================= STEP 2: PHOTOS & SPECIFICS / SERVICE DETAILS ================= */}
  {step === 2 && (
  <div className="space-y-0 sm:space-y-5 animate-in fade-in duration-200">
  {/* 2.1 Multi-Photo Drag & Drop Gallery */}
@@ -1011,7 +1155,7 @@ export default function CreateListingPage() {
  <div className="flex items-start justify-between gap-3">
  <div className="min-w-0 flex-1">
  <label className="block text-xs font-bold text-slate-800 uppercase tracking-wider">
- Listing Photos ({images.length}/12)
+ {mode === 'service' ? `Work & Portfolio Photos (${images.length}/12)` : `Listing Photos (${images.length}/12)`}
  </label>
  <p className="text-[11px] text-slate-500 mt-0.5">
  First photo will be your primary search cover image. Click any photo to make it cover.
@@ -1096,20 +1240,49 @@ export default function CreateListingPage() {
  <div className="p-3 bg-emerald-50/80 border border-emerald-200/80 rounded-2xl text-[11px] text-emerald-900 leading-relaxed flex items-start gap-2">
  <Camera className="w-4 h-4 text-emerald-700 shrink-0 mt-0.5" />
  <span>
+ {mode === 'service' ? (
+ <>
+ <strong>Portfolio Tip:</strong> Share real photos of completed jobs, your workshop/studio, or your equipment to build trust with clients.
+ </>
+ ) : (
+ <>
  <strong>Photo Tip:</strong> Take clear photos in natural daylight. Photograph all sides, ports, labels, and cosmetic flaws to build trust with buyers.
+ </>
+ )}
  </span>
  </div>
  </div>
 
- {/* 2.2 Condition Grading (Goods Only; property has no condition grade) */}
- {mode !== 'service' && !hidesCondition && (
+ {/* 2.2 Condition Grading (Second-Hand uses graded tiers; Brand-New is always factory-sealed) */}
+ {mode === 'new' && !hidesCondition && (
+ <div className="bg-white border-b sm:border border-slate-200 sm:rounded-2xl px-4 py-4 sm:p-5 flex items-center justify-between gap-3">
+ <div className="flex items-center gap-3 min-w-0">
+ <div className="w-9 h-9 rounded-xl bg-emerald-50 text-emerald-600 flex items-center justify-center shrink-0">
+ <Sparkles className="w-4 h-4" />
+ </div>
+ <div className="min-w-0">
+ <span className="block text-xs font-bold text-slate-900">Brand New (Factory Sealed)</span>
+ <span className="block text-[11px] text-slate-500">
+ Unopened, unused, with original packaging or tags.
+ </span>
+ </div>
+ </div>
+ <span className="px-2.5 py-1 rounded-full bg-emerald-50 text-emerald-700 border border-emerald-200 text-[11px] font-bold shrink-0">
+ Brand New
+ </span>
+ </div>
+ )}
+
+ {mode === 'second-hand' && !hidesCondition && (
  <div className="bg-white border-b sm:border border-slate-200 sm:rounded-2xl px-4 py-5 sm:p-6 space-y-4">
  <label className="block text-xs font-bold text-slate-800 uppercase tracking-wider">
  Item Condition <span className="text-rose-500">*</span>
  </label>
 
  <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
- {CONDITION_TIERS.map((tier) => {
+ {CONDITION_TIERS.filter(
+ (tier) => tier.value !== 'brand-new' || (isEditMode && condition === 'brand-new')
+ ).map((tier) => {
  const isSelected = condition === tier.value;
  return (
  <button
@@ -1162,76 +1335,49 @@ export default function CreateListingPage() {
  </div>
  )}
 
- {/* 2.3 Dynamic Structured Specifics (services keep their original generic fields) */}
+ {/* 2.3 Service Format & Availability (Services) OR Category Specifics (Goods) */}
  {mode === 'service' ? (
  <div className="bg-white border-b sm:border border-slate-200 sm:rounded-2xl px-4 py-5 sm:p-6 space-y-4">
- <div className="flex items-center justify-between">
+ <div className="flex items-center justify-between gap-2">
  <label className="block text-xs font-bold text-slate-800 uppercase tracking-wider">
- Item Specifics ({category})
+ How You Deliver This Service
  </label>
- <span className="text-[11px] text-slate-400">Helps buyers find your item via search filters</span>
+ <span className="text-[11px] text-slate-400">Optional</span>
  </div>
 
- <div className="grid grid-cols-1 sm:grid-cols-2 gap-4">
- {/* Brand */}
- <div>
- <label className="block text-xs font-semibold text-slate-700 mb-1">Brand / Maker</label>
- <input
- type="text"
- value={specifics.brand}
- onChange={(e) => handleSpecificChange('brand', e.target.value)}
- placeholder="e.g., Apple, Toyota, Samsung, Nike, IKEA"
- className="w-full text-xs sm:text-sm border border-slate-300 rounded-xl p-3 focus:outline-none focus:border-brand-600"
- />
+ <div className="flex flex-wrap gap-2">
+ {SERVICE_FORMAT_PRESETS.map((preset) => {
+ const isSelected = serviceType === preset;
+ return (
+ <button
+ key={preset}
+ type="button"
+ onClick={() => setServiceType(isSelected ? '' : preset)}
+ className={`px-3.5 py-2 rounded-xl text-xs font-bold transition cursor-pointer border ${
+ isSelected
+ ? 'bg-brand-600 text-white border-brand-600'
+ : 'bg-slate-50 text-slate-700 hover:bg-slate-100 border-slate-200'
+ }`}
+ >
+ {preset}
+ </button>
+ );
+ })}
  </div>
 
- {/* Model / Series */}
  <div>
- <label className="block text-xs font-semibold text-slate-700 mb-1">Model / Series</label>
- <input
- type="text"
- value={specifics.model}
- onChange={(e) => handleSpecificChange('model', e.target.value)}
- placeholder="e.g., iPhone 14 Pro, Corolla, Galaxy S23, Air Max"
- className="w-full text-xs sm:text-sm border border-slate-300 rounded-xl p-3 focus:outline-none focus:border-brand-600"
- />
- </div>
-
- {/* Tech / Specs (Storage or RAM or Fuel) */}
- <div>
- <label className="block text-xs font-semibold text-slate-700 mb-1">
- {mode === 'service' ? 'Service Format' : 'Storage / Specs / Mileage'}
+ <label htmlFor="service-availability" className="block text-xs font-semibold text-slate-700 mb-1">
+ Working Hours / Availability <span className="font-normal text-slate-400">(optional)</span>
  </label>
  <input
+ id="service-availability"
  type="text"
- value={specifics.storageRam}
- onChange={(e) => handleSpecificChange('storageRam', e.target.value)}
- placeholder={
- mode === 'service'
- ? 'e.g., In-Shop, Mobile / Home Visits, or Remote'
- : 'e.g., 256GB / 8GB RAM, 85,000 km, or V6 Engine'
- }
+ value={availabilityNotes}
+ maxLength={160}
+ onChange={(e) => setAvailabilityNotes(e.target.value)}
+ placeholder="e.g., Mon–Sat, 9am–6pm (Same-day bookings available)"
  className="w-full text-xs sm:text-sm border border-slate-300 rounded-xl p-3 focus:outline-none focus:border-brand-600"
  />
- </div>
-
- {/* Color or Material */}
- <div>
- <label className="block text-xs font-semibold text-slate-700 mb-1">
- {mode === 'service' ? 'Tools / Materials Included' : 'Color / Material / Size'}
- </label>
- <input
- type="text"
- value={specifics.color}
- onChange={(e) => handleSpecificChange('color', e.target.value)}
- placeholder={
- mode === 'service'
- ? 'e.g., All barbering tools provided, client brings hair weave'
- : 'e.g., Space Gray, Genuine Leather, Size 43, 6x6 ft'
- }
- className="w-full text-xs sm:text-sm border border-slate-300 rounded-xl p-3 focus:outline-none focus:border-brand-600"
- />
- </div>
  </div>
  </div>
  ) : goodsSpecKeys.length > 0 ? (
@@ -1292,7 +1438,7 @@ export default function CreateListingPage() {
  <div className="bg-white border-b sm:border border-slate-200 sm:rounded-2xl px-4 py-5 sm:p-6 space-y-3">
  <div className="flex items-center justify-between">
  <label className="block text-xs font-bold text-slate-800 uppercase tracking-wider">
- Detailed Description <span className="text-rose-500">*</span>
+ {mode === 'service' ? 'Service Description' : 'Detailed Description'} <span className="text-rose-500">*</span>
  </label>
  <span className="text-[11px] text-slate-400">{description.length} characters</span>
  </div>
@@ -1301,7 +1447,11 @@ export default function CreateListingPage() {
  rows={5}
  value={description}
  onChange={(e) => setDescription(e.target.value)}
- placeholder="Describe the item or service in detail. Mention usage duration, reason for selling, inclusions in the box, and terms of service..."
+ placeholder={
+ mode === 'service'
+ ? 'Describe what your service includes, typical turnaround time, whether tools or materials are included, and any booking notes...'
+ : 'Describe the item in detail. Mention usage duration, reason for selling, what is included in the box, and any accessories...'
+ }
  className="w-full text-xs sm:text-sm border border-slate-300 rounded-2xl p-4 focus:outline-none focus:border-brand-600 focus:ring-2 focus:ring-brand-100 transition"
  />
  </div>
@@ -1314,7 +1464,7 @@ export default function CreateListingPage() {
  className="px-6 py-3 border border-slate-300 hover:bg-slate-100 text-slate-700 font-bold text-xs sm:text-sm rounded-2xl transition inline-flex items-center gap-2 cursor-pointer"
  >
  <ArrowLeft className="w-4 h-4" />
- <span>Back to Item</span>
+ <span>{mode === 'service' ? 'Back to Service' : 'Back to Item'}</span>
  </button>
 
  <button
@@ -1322,26 +1472,26 @@ export default function CreateListingPage() {
  onClick={handleStep2Next}
  className="px-8 py-3.5 bg-brand-600 hover:bg-brand-700 text-white font-bold text-sm rounded-2xl transition inline-flex items-center gap-2 cursor-pointer active:scale-95"
  >
- <span>Continue to Pricing & Meetup</span>
+ <span>{mode === 'service' ? 'Continue to Rates & Area' : 'Continue to Pricing & Meetup'}</span>
  <ArrowRight className="w-4 h-4" />
  </button>
  </div>
  </div>
  )}
 
- {/* ================= STEP 3: PRICING & SAFE MEETUP ================= */}
+ {/* ================= STEP 3: PRICING / RATES & LOCATION ================= */}
  {step === 3 && (
  <form onSubmit={handleSubmit} className="space-y-0 sm:space-y-5 animate-in fade-in duration-200">
  {/* 3.1 Price & Format */}
  <div className="bg-white border-b sm:border border-slate-200 sm:rounded-2xl px-4 py-5 sm:p-6 space-y-4">
  <label className="block text-xs font-bold text-slate-800 uppercase tracking-wider">
- Pricing & Format <span className="text-rose-500">*</span>
+ {mode === 'service' ? 'Rates & Pricing Format' : 'Pricing & Format'} <span className="text-rose-500">*</span>
  </label>
 
  <div className="grid grid-cols-1 sm:grid-cols-2 gap-4">
  <div>
  <label className="block text-xs font-semibold text-slate-700 mb-1">
- Price (in Nigerian Naira ₦)
+ {mode === 'service' ? 'Starting Rate / Price (in Nigerian Naira ₦)' : 'Price (in Nigerian Naira ₦)'}
  </label>
  <div className="relative">
  <span className="absolute left-4 top-1/2 -translate-y-1/2 font-bold text-slate-500 text-sm">
@@ -1353,30 +1503,47 @@ export default function CreateListingPage() {
  step="any"
  value={price}
  onChange={(e) => setPrice(e.target.value)}
- placeholder="e.g., 45000 (0 for Free)"
+ placeholder={mode === 'service' ? 'e.g., 15000 (0 for Free Quote)' : 'e.g., 45000 (0 for Free)'}
  required
  className="w-full pl-8 pr-4 py-3.5 text-sm font-bold border border-slate-300 rounded-2xl focus:outline-none focus:border-brand-600"
  />
  </div>
- {price && !isNaN(Number(price)) && (
+ {price !== '' && !isNaN(Number(price)) && (
  <p className="text-[11px] font-bold text-emerald-600 mt-1 pl-1">
- Displays as: {formatPrice(Number(price))}
+ Displays as: {formatPrice(Number(price), priceType)}
  </p>
  )}
  </div>
 
  <div>
- <label className="block text-xs font-semibold text-slate-700 mb-1">Price Structure</label>
+ <label className="block text-xs font-semibold text-slate-700 mb-1">
+ {mode === 'service' ? 'Rate Structure' : 'Price Structure'}
+ </label>
  <select
  value={priceType}
- onChange={(e) => setPriceType(e.target.value)}
+ onChange={(e) => {
+ setPriceType(e.target.value);
+ setPriceTypeTouched(true);
+ }}
  className="w-full py-3.5 px-4 text-xs sm:text-sm border border-slate-300 rounded-2xl bg-white focus:outline-none cursor-pointer"
  >
+ {mode === 'service' ? (
+ <>
+ <option value="starting-at">Starting At (Base Rate)</option>
+ <option value="fixed">Fixed Rate</option>
+ <option value="hourly">Hourly Rate</option>
+ <option value="negotiable">Negotiable</option>
+ <option value="free">Free / Quote on Request</option>
+ </>
+ ) : (
+ <>
  <option value="fixed">Fixed Price</option>
  <option value="negotiable">Negotiable</option>
  <option value="starting-at">Starting At (Base Rate)</option>
  <option value="hourly">Hourly Rate</option>
  <option value="free">Free / Quote</option>
+ </>
+ )}
  </select>
  </div>
  </div>
@@ -1386,10 +1553,14 @@ export default function CreateListingPage() {
  <div className="flex items-center justify-between">
  <div>
  <span className="text-xs font-bold text-slate-900 block">
- Accept Price Offers from Buyers
+ {mode === 'service'
+ ? 'Accept Price Offers / Quotes from Clients'
+ : 'Accept Price Offers from Buyers'}
  </span>
  <span className="text-[11px] text-slate-500">
- Recommended. Listings that accept offers sell 2.5x faster.
+ {mode === 'service'
+ ? 'Let clients propose a budget for custom jobs directly in chat.'
+ : 'Recommended. Listings that accept offers sell 2.5x faster.'}
  </span>
  </div>
  <input
@@ -1426,10 +1597,11 @@ export default function CreateListingPage() {
  </div>
  </div>
 
- {/* 3.3 Location & Safe Meetup Presets */}
+ {/* 3.3 Location & Safe Meetup / Service Area */}
  <div className="bg-white border-b sm:border border-slate-200 sm:rounded-2xl px-4 py-5 sm:p-6 space-y-4">
  <label className="block text-xs font-bold text-slate-800 uppercase tracking-wider">
- Location & Safe Meetup Guidance <span className="text-rose-500">*</span>
+ {mode === 'service' ? 'Service Location & Coverage Area' : 'Location & Safe Meetup Guidance'}{' '}
+ <span className="text-rose-500">*</span>
  </label>
 
  <div className="grid grid-cols-2 gap-3 sm:gap-4">
@@ -1532,7 +1704,25 @@ export default function CreateListingPage() {
  </span>
  </button>
 
- {/* One-Click Safe Meetup Spot Chips */}
+ {mode === 'service' ? (
+ /* Lean single optional landmark / coverage-area note for Services */
+ <div className="space-y-1.5 pt-1">
+ <label htmlFor="service-area-note" className="block text-xs font-semibold text-slate-700">
+ Shop Landmark or Coverage Areas <span className="font-normal text-slate-400">(optional)</span>
+ </label>
+ <input
+ id="service-area-note"
+ type="text"
+ value={preferredMeetup}
+ maxLength={160}
+ onChange={(e) => setPreferredMeetup(e.target.value)}
+ placeholder="e.g., Opposite UNIBEN Main Gate; home visits across Ugbowo & GRA"
+ className="w-full text-xs sm:text-sm border border-slate-300 rounded-xl p-3 focus:outline-none focus:border-brand-600"
+ />
+ </div>
+ ) : (
+ <>
+ {/* One-Click Safe Meetup Spot Chips (Physical Goods) */}
  <div className="space-y-2 pt-1">
  <label className="block text-xs font-semibold text-slate-700">
  Recommended Safe Public Meetup Points:
@@ -1568,7 +1758,7 @@ export default function CreateListingPage() {
  />
  </div>
 
- {/* Delivery Option */}
+ {/* Delivery Option (Physical Goods) */}
  <div className="flex items-center gap-2 pt-2 border-t border-slate-100">
  <input
  type="checkbox"
@@ -1582,6 +1772,8 @@ export default function CreateListingPage() {
  <span>I can also offer local hand-delivery within my town</span>
  </label>
  </div>
+ </>
+ )}
  </div>
 
  {/* 3.4 Safety & Terms Agreement */}
@@ -1595,7 +1787,15 @@ export default function CreateListingPage() {
  className="mt-1 h-4 w-4 accent-emerald-600 rounded border-emerald-300 cursor-pointer"
  />
  <label htmlFor="terms" className="text-xs text-emerald-950 leading-relaxed cursor-pointer">
+ {mode === 'service' ? (
+ <>
+ <strong>Direct Safe Service Blueprint:</strong> I agree to confirm scope, pricing, and milestones clearly before work begins and inspect work before final payment. oBuy charges zero commission and assumes no liability for off-platform funds.
+ </>
+ ) : (
+ <>
  <strong>Direct Safe Deal Blueprint:</strong> I agree that all transactions take place in-person with thorough inspection before payment. oBuy charges zero commission and assumes no liability for off-platform funds.
+ </>
+ )}
  </label>
  </div>
  </div>
@@ -1608,7 +1808,7 @@ export default function CreateListingPage() {
  className="px-6 py-3 border border-slate-300 hover:bg-slate-100 text-slate-700 font-bold text-xs sm:text-sm rounded-2xl transition inline-flex items-center gap-2 cursor-pointer"
  >
  <ArrowLeft className="w-4 h-4" />
- <span>Back to Specifics</span>
+ <span>{mode === 'service' ? 'Back to Details' : 'Back to Specifics'}</span>
  </button>
 
  <button
@@ -1617,10 +1817,16 @@ export default function CreateListingPage() {
  className="px-8 py-3.5 bg-gradient-to-r from-brand-600 to-brand-700 hover:from-brand-700 hover:to-brand-800 text-white font-black text-sm rounded-2xl transition inline-flex items-center gap-2 cursor-pointer disabled:opacity-50 active:scale-95"
  >
  {submitting ? (
- <span>{isEditMode ? 'Saving Changes...' : 'Publishing Listing...'}</span>
+ <span>{isEditMode ? 'Saving Changes...' : mode === 'service' ? 'Publishing Service...' : 'Publishing Listing...'}</span>
  ) : (
  <>
- <span>{isEditMode ? 'Save Listing Changes' : 'Publish Listing Now'}</span>
+ <span>
+ {isEditMode
+ ? 'Save Listing Changes'
+ : mode === 'service'
+ ? 'Publish Service Now'
+ : 'Publish Listing Now'}
+ </span>
  <Check className="w-4 h-4 stroke-[3]" />
  </>
  )}
@@ -1667,9 +1873,14 @@ export default function CreateListingPage() {
  Used
  </span>
  )}
- {mode !== 'service' && condition && (
+ {mode !== 'service' && !hidesCondition && condition && (
  <span className="bg-slate-900/80 text-white text-[9px] font-semibold px-1.5 py-0.5 rounded">
  {condition === 'brand-new' ? 'Sealed' : condition}
+ </span>
+ )}
+ {mode === 'service' && serviceType && (
+ <span className="bg-slate-900/80 text-white text-[9px] font-semibold px-1.5 py-0.5 rounded">
+ {serviceType}
  </span>
  )}
  </div>
@@ -1683,13 +1894,13 @@ export default function CreateListingPage() {
 
  <div className="space-y-1">
  <div className="text-lg font-black text-slate-900">
- {price && !isNaN(Number(price)) ? formatPrice(Number(price)) : '₦0'}
+ {price !== '' && !isNaN(Number(price)) ? formatPrice(Number(price), priceType) : '₦0'}
  <span className="text-[11px] font-normal text-slate-500 ml-1">
  ({priceType === 'fixed' ? 'Fixed' : priceType})
  </span>
  </div>
  <h4 className="text-xs font-bold text-slate-800 line-clamp-2 leading-snug">
- {title || 'Your listing title will preview here...'}
+ {title || (mode === 'service' ? 'Your service title will preview here...' : 'Your listing title will preview here...')}
  </h4>
  <div className="flex items-center justify-between text-[11px] text-slate-500 pt-2 border-t border-slate-100">
  <span className="flex items-center gap-1 truncate">
@@ -1705,17 +1916,21 @@ export default function CreateListingPage() {
  <div className="p-3.5 bg-emerald-50/80 border border-emerald-200/80 rounded-2xl text-[11px] text-emerald-900 space-y-1">
  <p className="font-bold flex items-center gap-1 text-emerald-900">
  <CheckCircle2 className="w-3.5 h-3.5 text-emerald-700" />
- Buyer Inquiries & Offers
+ {mode === 'service' ? 'Client Inquiries & Bookings' : 'Buyer Inquiries & Offers'}
  </p>
  <p className="text-emerald-800/90 leading-relaxed">
- Interested buyers will chat with you directly in-app. You can accept or counter offers with one tap.
+ {mode === 'service'
+ ? 'Interested clients will chat with you directly in-app to discuss scope, schedule, and confirm your rate.'
+ : 'Interested buyers will chat with you directly in-app. You can accept or counter offers with one tap.'}
  </p>
  </div>
  </div>
  </div>
  </div>
- </>
- ) : (
+ </div>
+ )}
+ {(isEditMode ? postMode === 'bulk' : bulkMounted) && (
+ <div className={postMode === 'bulk' ? '' : 'hidden'}>
  <BulkPostPanel
  key={editBatchId || 'new-batch'}
  user={user}
@@ -1725,9 +1940,12 @@ export default function CreateListingPage() {
  setStep={setBulkStep}
  maxStep={bulkMaxStep}
  setMaxStep={setBulkMaxStep}
+ finished={bulkFinished}
+ setFinished={setBulkFinished}
  editBatchId={isEditMode ? editBatchId : null}
  focusId={isEditMode ? editListingId : null}
  />
+ </div>
  )}
  </div>
 
@@ -1736,7 +1954,11 @@ export default function CreateListingPage() {
  open={aiModalOpen}
  onClose={() => setAiModalOpen(false)}
  title="Listing Wizard AI Co-Pilot"
- description="Auto-generate title, specs, description, and Nigerian market price"
+ description={
+ mode === 'service'
+ ? 'Auto-generate service title, format, description, and suggested Nigerian rate'
+ : 'Auto-generate title, specs, description, and Nigerian market price'
+ }
  maxWidth="max-w-2xl"
  showDefaultHeader={false}
  headerSlot={
@@ -1747,10 +1969,12 @@ export default function CreateListingPage() {
  </div>
  <div className="min-w-0">
  <h3 className="text-sm sm:text-base font-black text-slate-900 leading-tight">
- Listing Wizard AI Co-Pilot
+ {mode === 'service' ? 'Service AI Co-Pilot' : 'Listing Wizard AI Co-Pilot'}
  </h3>
  <p className="text-[11px] sm:text-xs text-slate-500 mt-0.5 leading-snug">
- Auto-generate title, specs, description, and Nigerian market price
+ {mode === 'service'
+ ? 'Auto-generate service title, format, description, and suggested Nigerian rate'
+ : 'Auto-generate title, specs, description, and Nigerian market price'}
  </p>
  </div>
  </div>
@@ -1778,13 +2002,19 @@ export default function CreateListingPage() {
  <div className="space-y-4">
  <div>
  <label className="block text-xs font-bold text-slate-700 mb-1.5">
- What are you selling? (Enter rough notes or bullet points)
+ {mode === 'service'
+ ? 'What service do you offer? (Enter rough notes or bullet points)'
+ : 'What are you selling? (Enter rough notes or bullet points)'}
  </label>
  <textarea
  rows={4}
  value={aiPrompt}
  onChange={(e) => setAiPrompt(e.target.value)}
- placeholder="e.g. Clean UK-used HP EliteBook 840 G6 in Uromi. Core i5, 16GB RAM, 512GB SSD, 4 hours battery backup. Minor scratch on bezel, charger included. Looking for 240k."
+ placeholder={
+ mode === 'service'
+ ? 'e.g. Mobile & in-shop barber in Benin City (Ugbowo/GRA). Clean fades, beard grooming, kids cuts. Open Mon-Sat 9am-7pm, starting from 5k.'
+ : 'e.g. Clean UK-used HP EliteBook 840 G6 in Uromi. Core i5, 16GB RAM, 512GB SSD, 4 hours battery backup. Minor scratch on bezel, charger included. Looking for 240k.'
+ }
  className="w-full text-xs border border-slate-300 rounded-2xl p-3.5 focus:outline-none focus:ring-2 focus:ring-brand-200 text-slate-900 leading-relaxed"
  />
  </div>
@@ -1795,12 +2025,20 @@ export default function CreateListingPage() {
  Or try a sample template:
  </span>
  <div className="flex flex-wrap gap-1.5">
- {[
+ {(mode === 'service'
+ ? [
+ 'Solar inverter installation & residential conduit wiring in Uromi, home visits Mon-Sat',
+ 'Professional fade haircuts & beard grooming in Benin City, shop & home service from 5k',
+ 'Split AC servicing, gas refill & installation across Ikeja and Lekki',
+ 'WAEC & JAMB Mathematics private home tutor in Abuja Wuse 2, weekday evenings',
+ ]
+ : [
  'iPhone 12 Pro 128GB Pacific Blue in Uromi, 85% battery, clean condition',
  'Hisense 43-Inch Smart 4K TV with remote, Netflix/YouTube ready, excellent display',
  'Lutian 3.5kVA key-start generator, 100% copper coil, powers freezer and AC',
- 'Solar inverter installation & residential conduit wiring in Uromi',
- ].map((sample, sIdx) => (
+ 'Neat Tokunbo 2012 Toyota Corolla LE in Benin City, cold AC, first body',
+ ]
+ ).map((sample, sIdx) => (
  <button
  key={sIdx}
  type="button"
@@ -1839,7 +2077,7 @@ export default function CreateListingPage() {
  ) : (
  <>
  <Sparkles className="w-4 h-4 text-amber-300" />
- <span>Generate Listing Draft</span>
+ <span>{mode === 'service' ? 'Generate Service Draft' : 'Generate Listing Draft'}</span>
  </>
  )}
  </button>
@@ -1851,7 +2089,7 @@ export default function CreateListingPage() {
  <div className="p-3.5 bg-emerald-50 border border-emerald-200 rounded-2xl flex items-center justify-between text-xs text-emerald-800">
  <span className="font-bold flex items-center gap-1.5">
  <CheckCircle2 className="w-4 h-4 text-emerald-600" />
- Listing draft ready for review!
+ {mode === 'service' ? 'Service draft ready for review!' : 'Listing draft ready for review!'}
  </span>
  <button
  type="button"
@@ -1874,20 +2112,27 @@ export default function CreateListingPage() {
  <span className="px-2.5 py-1 rounded-full bg-brand-100 text-brand-700 font-bold text-[11px] border border-brand-200">
  Category: {aiDraftResult.category}
  </span>
+ {mode === 'service' && aiDraftResult.serviceType && (
+ <span className="px-2.5 py-1 rounded-full bg-sky-100 text-sky-800 font-bold text-[11px] border border-sky-200">
+ Format: {aiDraftResult.serviceType}
+ </span>
+ )}
+ {mode !== 'service' && aiDraftResult.condition && aiDraftResult.condition !== 'not-applicable' && (
  <span className="px-2.5 py-1 rounded-full bg-slate-200 text-slate-700 font-bold text-[11px]">
  Condition: {aiDraftResult.condition}
  </span>
+ )}
  </div>
 
  {/* Price Valuation Corridor (flat, spacious rows - zero cramped inner cards, handles ₦1,000,000+ cleanly) */}
  {aiDraftResult.priceCorridor && (
  <div className="pt-3 border-t border-slate-200 space-y-2">
  <span className="text-[10px] font-bold uppercase tracking-wider text-slate-500 block">
- Nigerian Market Price Valuation (₦)
+ {mode === 'service' ? 'Suggested Nigerian Rate Range (₦)' : 'Nigerian Market Price Valuation (₦)'}
  </span>
  <div className="divide-y divide-slate-200/80 sm:divide-y-0 sm:grid sm:grid-cols-3 sm:gap-4">
  <div className="flex items-center justify-between sm:flex-col sm:items-start gap-2 py-2 sm:py-1">
- <span className="text-xs text-slate-500 font-medium">Fast Sale</span>
+ <span className="text-xs text-slate-500 font-medium">{mode === 'service' ? 'Entry Rate' : 'Fast Sale'}</span>
  <span className="text-sm sm:text-base font-bold text-slate-800 tabular-nums whitespace-nowrap">
  {formatPrice(aiDraftResult.priceCorridor.low)}
  </span>
@@ -1901,7 +2146,7 @@ export default function CreateListingPage() {
  </span>
  </div>
  <div className="flex items-center justify-between sm:flex-col sm:items-start gap-2 py-2 sm:py-1 sm:border-l sm:border-slate-200 sm:pl-4">
- <span className="text-xs text-slate-500 font-medium">Top Tier</span>
+ <span className="text-xs text-slate-500 font-medium">{mode === 'service' ? 'Premium Rate' : 'Top Tier'}</span>
  <span className="text-sm sm:text-base font-bold text-slate-800 tabular-nums whitespace-nowrap">
  {formatPrice(aiDraftResult.priceCorridor.high)}
  </span>
@@ -1919,7 +2164,14 @@ export default function CreateListingPage() {
  </p>
  </div>
 
- {aiDraftResult.flawDescription && (
+ {mode === 'service' && aiDraftResult.availabilityNotes && (
+ <div className="p-2.5 bg-sky-50 border border-sky-200 rounded-xl text-sky-900">
+ <span className="font-bold block text-[11px]">Suggested Availability:</span>
+ <span className="text-[11px]">{aiDraftResult.availabilityNotes}</span>
+ </div>
+ )}
+
+ {mode !== 'service' && aiDraftResult.flawDescription && (
  <div className="p-2.5 bg-amber-50 border border-amber-200 rounded-xl text-amber-900">
  <span className="font-bold block text-[11px]">Disclosed Wear / Flaws:</span>
  <span className="text-[11px]">{aiDraftResult.flawDescription}</span>
@@ -1928,7 +2180,9 @@ export default function CreateListingPage() {
 
  {aiDraftResult.preferredMeetupAdvice && (
  <div className="p-2.5 bg-emerald-50 border border-emerald-200/80 rounded-xl text-emerald-900">
- <span className="font-bold block text-[11px]">Recommended Safe Meetup:</span>
+ <span className="font-bold block text-[11px]">
+ {mode === 'service' ? 'Service Area / Booking Note:' : 'Recommended Safe Meetup:'}
+ </span>
  <span className="text-[11px]">{aiDraftResult.preferredMeetupAdvice}</span>
  </div>
  )}

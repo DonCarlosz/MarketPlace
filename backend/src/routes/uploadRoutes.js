@@ -6,7 +6,9 @@ import crypto from 'crypto';
 import { protect } from '../middleware/auth.js';
 import { uploadLimiter } from '../middleware/rateLimiter.js';
 import { transcodeVoiceToMp3, detectSilentAudio } from '../utils/audioTranscode.js';
-import { uploadImageAsset, uploadAudioAsset } from '../services/mediaStorageService.js';
+import { uploadImageAsset, uploadAudioAsset, deleteMediaAssets } from '../services/mediaStorageService.js';
+import Listing from '../models/Listing.js';
+import User from '../models/User.js';
 
 const router = express.Router();
 
@@ -24,13 +26,31 @@ const ALLOWED_MIMES = new Set([
   'image/heif',
 ]);
 
+const IMAGE_EXT_RE = /\.(jpg|jpeg|png|webp|gif|avif|heic|heif)$/i;
+const HEIC_EXT_RE = /\.(heic|heif)$/i;
+
+const badUploadError = (message) => {
+  const err = new Error(message);
+  err.statusCode = 400;
+  return err;
+};
+
 const fileFilter = (req, file, cb) => {
-  const validMime = ALLOWED_MIMES.has((file.mimetype || '').toLowerCase());
-  const validExt = /\.(jpg|jpeg|png|webp|gif|avif|heic|heif)$/i.test(file.originalname || '');
-  if (validMime && validExt) {
+  const mime = (file.mimetype || '').split(';')[0].trim().toLowerCase();
+  const originalName = String(file.originalname || '').trim();
+  const hasExt = /\.[a-z0-9]+$/i.test(originalName);
+  const validMime = ALLOWED_MIMES.has(mime);
+  const validExt = IMAGE_EXT_RE.test(originalName);
+  // iOS Safari / Android share intents sometimes send HEIC/HEIF with empty or octet-stream MIME,
+  // or send valid image blobs without a filename extension. Sharp still strictly decodes every byte.
+  const heicFallback =
+    HEIC_EXT_RE.test(originalName) && (!mime || mime === 'application/octet-stream');
+  const extensionlessImage = validMime && !hasExt;
+
+  if ((validMime && validExt) || heicFallback || extensionlessImage) {
     cb(null, true);
   } else {
-    cb(new Error('Only valid image files (JPEG, PNG, WebP, GIF, AVIF, HEIC) are accepted.'));
+    cb(badUploadError('Only valid image files (JPEG, PNG, WebP, GIF, AVIF, HEIC) are accepted.'));
   }
 };
 
@@ -66,7 +86,7 @@ const audioUpload = multer({
     if (ALLOWED_AUDIO_MIMES.has(baseMime)) {
       cb(null, true);
     } else {
-      cb(new Error('Only valid audio recordings (WebM, OGG, MP4/M4A, MP3, WAV) are accepted.'));
+      cb(badUploadError('Only valid audio recordings (WebM, OGG, MP4/M4A, MP3, WAV) are accepted.'));
     }
   },
 });
@@ -80,8 +100,9 @@ const audioExtFromMime = (mime) => {
 };
 
 // @route   POST /api/upload
-// @desc    Compress images to lightweight WebP (EXIF stripped) and persist to MongoDB Atlas
+// @desc    Compress images to lightweight WebP (EXIF stripped) and persist to Cloudinary / MongoDB Atlas
 router.post('/', protect, uploadLimiter, upload.array('images', 6), async (req, res) => {
+  const uploadedUrls = [];
   try {
     if (!req.files || req.files.length === 0) {
       return res.status(400).json({ success: false, message: 'No image files provided.' });
@@ -96,37 +117,46 @@ router.post('/', protect, uploadLimiter, upload.array('images', 6), async (req, 
       const uniqueSuffix = `${Date.now()}-${crypto.randomBytes(8).toString('hex')}`;
       const outputFilename = `${purpose}-${uniqueSuffix}.webp`;
 
-      let pipeline = sharp(file.buffer, {
-        failOn: 'error',
-        limitInputPixels: 100000000, // 100MP decompression-bomb guard
-      }).rotate();
+      let data;
+      let info;
+      try {
+        let pipeline = sharp(file.buffer, {
+          failOn: 'error',
+          limitInputPixels: 100000000, // 100MP decompression-bomb guard
+        }).rotate();
 
-      if (purpose === 'avatar') {
-        pipeline = pipeline.resize({
-          width: 400,
-          height: 400,
-          fit: 'cover',
-          position: 'centre',
-        });
-      } else if (purpose === 'cover') {
-        pipeline = pipeline.resize({
-          width: 1400,
-          height: 500,
-          fit: 'inside',
-          withoutEnlargement: true,
-        });
-      } else {
-        pipeline = pipeline.resize({
-          width: 1200,
-          height: 1200,
-          fit: 'inside',
-          withoutEnlargement: true,
-        });
+        if (purpose === 'avatar') {
+          pipeline = pipeline.resize({
+            width: 400,
+            height: 400,
+            fit: 'cover',
+            position: 'centre',
+          });
+        } else if (purpose === 'cover') {
+          pipeline = pipeline.resize({
+            width: 1400,
+            height: 500,
+            fit: 'inside',
+            withoutEnlargement: true,
+          });
+        } else {
+          pipeline = pipeline.resize({
+            width: 1200,
+            height: 1200,
+            fit: 'inside',
+            withoutEnlargement: true,
+          });
+        }
+
+        const result = await pipeline
+          .webp({ quality: purpose === 'listing' ? 80 : 82, effort: 4 })
+          .toBuffer({ resolveWithObject: true });
+        data = result.data;
+        info = result.info;
+      } catch (decodeErr) {
+        decodeErr.isImageDecodeError = true;
+        throw decodeErr;
       }
-
-      const { data, info } = await pipeline
-        .webp({ quality: purpose === 'listing' ? 80 : 82, effort: 4 })
-        .toBuffer({ resolveWithObject: true });
 
       // Persist to Cloudinary CDN (with automatic MongoDB fallback if env vars are absent)
       const stored = await uploadImageAsset({
@@ -137,6 +167,7 @@ router.post('/', protect, uploadLimiter, upload.array('images', 6), async (req, 
         height: info.height,
         uploadedBy: req.user?._id || null,
       });
+      uploadedUrls.push(stored.url);
 
       const originalKb = Math.round(file.size / 1024);
       const compressedKb = Math.round(info.size / 1024);
@@ -161,16 +192,26 @@ router.post('/', protect, uploadLimiter, upload.array('images', 6), async (req, 
       images: processedImages,
     });
   } catch (err) {
-    console.error('Image compression error:', err.message);
-    res.status(400).json({
+    if (uploadedUrls.length > 0 && req.user?._id) {
+      deleteMediaAssets(uploadedUrls, { ownerId: req.user._id }).catch(() => {});
+    }
+    if (err?.isImageDecodeError) {
+      console.error('Image compression error:', err.message);
+      return res.status(400).json({
+        success: false,
+        message: 'Failed to process image. Please upload a valid JPG, PNG, WebP, or HEIC photo.',
+      });
+    }
+    console.error('Image storage error:', err.message);
+    return res.status(500).json({
       success: false,
-      message: 'Failed to process image. Please upload a valid JPG, PNG, or WebP photo.',
+      message: 'Failed to store uploaded image. Please try again in a moment.',
     });
   }
 });
 
 // @route   POST /api/upload/audio
-// @desc    Transcode voice note to universal iOS/Android MP3 and persist to MongoDB Atlas
+// @desc    Transcode voice note to universal iOS/Android MP3 and persist to Cloudinary / MongoDB Atlas
 router.post('/audio', protect, uploadLimiter, audioUpload.single('audio'), async (req, res) => {
   try {
     if (!req.file || !req.file.buffer || req.file.buffer.length === 0) {
@@ -184,26 +225,18 @@ router.post('/audio', protect, uploadLimiter, audioUpload.single('audio'), async
     const rawDuration = Number(req.body?.duration);
     const duration = Number.isFinite(rawDuration) ? Math.max(1, Math.min(300, Math.round(rawDuration))) : 1;
 
-    let finalBuffer = req.file.buffer;
-    let finalContentType = rawContentType;
-    let finalExt = rawExt;
-
-    // Transcode to universal MP3 so Android WebM/Opus recordings play natively on iPhone Safari too
-    if (rawContentType !== 'audio/mpeg' && rawContentType !== 'audio/mp3') {
-      try {
-        finalBuffer = await transcodeVoiceToMp3(req.file.buffer, rawExt);
-        finalContentType = 'audio/mpeg';
-        finalExt = 'mp3';
-      } catch (transcodeErr) {
-        console.warn('[Voice Transcode] FFmpeg fallback triggered:', transcodeErr.message);
-        // Reject unplayable webm/ogg on transcode failure only if truly corrupt; allow native mp4/m4a fallback
-        if (!['audio/mp4', 'audio/x-m4a', 'audio/aac', 'audio/wav'].includes(rawContentType)) {
-          return res.status(400).json({
-            success: false,
-            message: 'Unable to process voice recording. Please try recording again.',
-          });
-        }
-      }
+    // Always re-encode through FFmpeg (including claimed MP3s) so invalid/polyglot payloads are never stored raw
+    let finalBuffer;
+    const finalContentType = 'audio/mpeg';
+    const finalExt = 'mp3';
+    try {
+      finalBuffer = await transcodeVoiceToMp3(req.file.buffer, rawExt);
+    } catch (transcodeErr) {
+      console.warn('[Voice Transcode] Rejected invalid/untranscodable audio upload:', transcodeErr.message);
+      return res.status(400).json({
+        success: false,
+        message: 'Unable to process voice recording. Please try recording again.',
+      });
     }
 
     // Reject dead-silent recordings (muted or blocked microphone) before storing them
@@ -238,10 +271,55 @@ router.post('/audio', protect, uploadLimiter, audioUpload.single('audio'), async
     });
   } catch (err) {
     console.error('Voice upload error:', err.message);
-    res.status(400).json({
+    res.status(500).json({
       success: false,
       message: 'Failed to save voice recording. Please try again.',
     });
+  }
+});
+
+// @route   DELETE /api/upload
+// @desc    Purge unpublished/removed orphan photo uploads owned by the caller (never deletes in-use media)
+router.delete('/', protect, uploadLimiter, async (req, res) => {
+  try {
+    const rawList = Array.isArray(req.body?.urls)
+      ? req.body.urls
+      : req.body?.url
+        ? [req.body.url]
+        : [];
+    const urls = [...new Set(rawList.filter((u) => typeof u === 'string' && u.trim()).map((u) => u.trim()))].slice(0, 20);
+    if (urls.length === 0) {
+      return res.json({ success: true, deletedCount: 0 });
+    }
+
+    // Never purge a photo still referenced by any saved listing or user profile
+    const [usedByListings, usedByUsers] = await Promise.all([
+      Listing.find({ 'images.url': { $in: urls } }).select('images.url').lean(),
+      User.find({ $or: [{ avatar: { $in: urls } }, { coverImage: { $in: urls } }] })
+        .select('avatar coverImage')
+        .lean(),
+    ]);
+
+    const inUse = new Set();
+    usedByListings.forEach((doc) => {
+      (doc.images || []).forEach((img) => {
+        if (img?.url) inUse.add(img.url);
+      });
+    });
+    usedByUsers.forEach((u) => {
+      if (u.avatar) inUse.add(u.avatar);
+      if (u.coverImage) inUse.add(u.coverImage);
+    });
+
+    const orphans = urls.filter((u) => !inUse.has(u));
+    if (orphans.length > 0) {
+      await deleteMediaAssets(orphans, { ownerId: req.user._id });
+    }
+
+    return res.json({ success: true, deletedCount: orphans.length });
+  } catch (err) {
+    console.warn('[UploadCleanup] Orphan delete failed:', err?.message || err);
+    return res.status(500).json({ success: false, message: 'Failed to clean up uploaded photos.' });
   }
 });
 

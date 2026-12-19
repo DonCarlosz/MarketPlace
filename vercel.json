@@ -1,5 +1,98 @@
 {
+  "headers": [
+    {
+      "source": "/assets/(.*)",
+      "headers": [
+        {
+          "key": "Cache-Control",
+          "value": "public, max-age=31536000, immutable"
+        }
+      ]
+    },
+    {
+      "source": "/icons/(.*)",
+      "headers": [
+        {
+          "key": "Cache-Control",
+          "value": "public, max-age=604800, stale-while-revalidate=86400"
+        }
+      ]
+    },
+    {
+      "source": "/sw.js",
+      "headers": [
+        {
+          "key": "Cache-Control",
+          "value": "no-cache, no-store, must-revalidate"
+        }
+      ]
+    },
+    {
+      "source": "/index.html",
+      "headers": [
+        {
+          "key": "Cache-Control",
+          "value": "no-cache, must-revalidate"
+        }
+      ]
+    },
+    {
+      "source": "/og-default.png",
+      "headers": [
+        {
+          "key": "Cache-Control",
+          "value": "public, max-age=604800, stale-while-revalidate=86400"
+        }
+      ]
+    },
+    {
+      "source": "/robots.txt",
+      "headers": [
+        {
+          "key": "Cache-Control",
+          "value": "public, max-age=3600"
+        }
+      ]
+    }
+  ],
   "rewrites": [
+    {
+      "source": "/listing/:id",
+      "has": [
+        {
+          "type": "header",
+          "key": "user-agent",
+          "value": ".*(WhatsApp|whatsapp|Twitterbot|twitterbot|facebookexternalhit|Facebot|meta-externalagent|TelegramBot|Telegrambot|Discordbot|Slackbot|LinkedInBot|linkedinbot|Googlebot|Google-InspectionTool|bingbot|Bingbot|Applebot|Pinterest|pinterest|redditbot|Embedly|SkypeUriPreview|Snapchat|DuckDuckBot|YandexBot|Iframely|vkShare|Viber).*"
+        }
+      ],
+      "destination": "https://marketplace-5wy3.onrender.com/og/listing/:id"
+    },
+    {
+      "source": "/usr/:userId",
+      "has": [
+        {
+          "type": "header",
+          "key": "user-agent",
+          "value": ".*(WhatsApp|whatsapp|Twitterbot|twitterbot|facebookexternalhit|Facebot|meta-externalagent|TelegramBot|Telegrambot|Discordbot|Slackbot|LinkedInBot|linkedinbot|Googlebot|Google-InspectionTool|bingbot|Bingbot|Applebot|Pinterest|pinterest|redditbot|Embedly|SkypeUriPreview|Snapchat|DuckDuckBot|YandexBot|Iframely|vkShare|Viber).*"
+        }
+      ],
+      "destination": "https://marketplace-5wy3.onrender.com/og/user/:userId"
+    },
+    {
+      "source": "/profile/:userId",
+      "has": [
+        {
+          "type": "header",
+          "key": "user-agent",
+          "value": ".*(WhatsApp|whatsapp|Twitterbot|twitterbot|facebookexternalhit|Facebot|meta-externalagent|TelegramBot|Telegrambot|Discordbot|Slackbot|LinkedInBot|linkedinbot|Googlebot|Google-InspectionTool|bingbot|Bingbot|Applebot|Pinterest|pinterest|redditbot|Embedly|SkypeUriPreview|Snapchat|DuckDuckBot|YandexBot|Iframely|vkShare|Viber).*"
+        }
+      ],
+      "destination": "https://marketplace-5wy3.onrender.com/og/user/:userId"
+    },
+    {
+      "source": "/sitemap.xml",
+      "destination": "https://marketplace-5wy3.onrender.com/sitemap.xml"
+    },
     {
       "source": "/((?!assets/).*)",
       "destination": "/index.html"

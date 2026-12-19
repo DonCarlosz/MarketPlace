@@ -52,8 +52,12 @@ export function scoreChatMessage(text, { senderCreatedAt = null, now = new Date(
 
   const reasons = new Set();
 
-  // A buyer offering to pay ("I can pay half first") is not a scam ask aimed at them
-  const asks = content.replace(/\b(?:i|we)\s*(?:can|will|'ll|would|could|fit)\s+(?:also\s+)?pay\b[^.!?\n]*/gi, ' ');
+  // A buyer offering to pay ("I can pay half first") is not a scam ask aimed at them,
+  // but stop stripping at clause boundaries so a trailing demand ("..., just send deposit") is still caught.
+  const asks = content.replace(
+    /\b(?:i|we)\s*(?:can|will|'ll|would|could|fit)\s+(?:also\s+)?pay\b(?:(?!(?:[,;.!?\n]|\b(?:and|but|then|just|so|please|pls|kindly)\b)).)*/gi,
+    ' '
+  );
   if (ADVANCE_FEE_RE.test(asks)) reasons.add('advance_payment');
   if (PAYMENT_PRESSURE_RE.test(content)) reasons.add('payment_pressure');
   if (LINK_RE.test(content)) reasons.add('offplatform_link');

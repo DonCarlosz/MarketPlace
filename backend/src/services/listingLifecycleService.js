@@ -52,6 +52,19 @@ export const needsStillAvailablePrompt = (listing, { now = new Date(), hasUnansw
   return hasUnansweredBuyer && idleMs >= UNANSWERED_BUYER_AFTER_HOURS * HOUR_MS;
 };
 
+export const isUnansweredBuyerMessage = (conversation, listing, now = new Date()) => {
+  const lastMsg = conversation?.lastMessage;
+  if (!lastMsg || typeof lastMsg !== 'object' || !lastMsg.sender) return false;
+  if (String(lastMsg.sender?._id || lastMsg.sender) === String(listing.seller?._id || listing.seller)) {
+    return false;
+  }
+  const msgTime = new Date(lastMsg.createdAt || conversation.lastMessageAt || 0).getTime();
+  if (!Number.isFinite(msgTime) || msgTime <= 0) return false;
+  const sellerLast = lastActivityOf(listing).getTime();
+  if (msgTime <= sellerLast) return false;
+  return now.getTime() - msgTime >= UNANSWERED_BUYER_AFTER_HOURS * HOUR_MS;
+};
+
 // Legacy physical listings without an expiry get max(createdAt + 45d, now + 14d)
 export const legacyExpiryFor = (listing, now = new Date()) => {
   const created = new Date(listing.createdAt || now);
@@ -123,14 +136,19 @@ export async function runListingLifecycleSweep({ now = new Date(), push = sendPu
     .limit(500)
     .lean();
   for (const l of candidates) {
-    // A chat message newer than the seller's last activity means a buyer is waiting on a reply
-    const hasUnansweredBuyer = Boolean(
-      await Conversation.exists({
-        listing: l._id,
-        status: { $ne: 'declined' },
-        lastMessageAt: { $gt: lastActivityOf(l) },
-      })
-    );
+    // Only count an unanswered buyer when a non-declined thread has a real lastMessage sent
+    // by someone other than the seller at least 48h ago (and after seller's last activity)
+    const threads = await Conversation.find({
+      listing: l._id,
+      status: { $ne: 'declined' },
+      lastMessage: { $ne: null },
+      lastMessageAt: { $gt: lastActivityOf(l), $lte: idleSince },
+    })
+      .select('lastMessage lastMessageAt')
+      .populate('lastMessage', 'sender createdAt')
+      .limit(20)
+      .lean();
+    const hasUnansweredBuyer = threads.some((conv) => isUnansweredBuyerMessage(conv, l, now));
     if (!needsStillAvailablePrompt(l, { now, hasUnansweredBuyer })) continue;
     const res = await Listing.updateOne(
       { _id: l._id, mode: { $in: STILL_AVAILABLE_MODES }, status: 'active', stillAvailablePromptedAt: null },

@@ -8,7 +8,7 @@ const ANYWHERE_VALUES = new Set(['', 'all', 'any', 'anywhere', 'null', 'undefine
 
 /** Parse a radius from a query or body. Returns a km number (1 to 1000, one decimal) or null for Anywhere. */
 export const parseRadiusKm = (raw) => {
-  if (raw === undefined || raw === null) return null;
+  if (raw === undefined || raw === null || typeof raw === 'boolean' || Array.isArray(raw)) return null;
   if (typeof raw === 'string' && ANYWHERE_VALUES.has(raw.trim().toLowerCase())) return null;
   const n = Number(raw);
   if (!Number.isFinite(n) || n <= 0) return null;
@@ -18,7 +18,21 @@ export const parseRadiusKm = (raw) => {
 
 /** Validate a latitude / longitude pair. Returns GeoJSON order [lng, lat] or null. */
 export const parseLngLat = (lng, lat) => {
-  if (lng === undefined || lat === undefined || lng === null || lat === null || lng === '' || lat === '') return null;
+  if (
+    lng === undefined ||
+    lat === undefined ||
+    lng === null ||
+    lat === null ||
+    typeof lng === 'boolean' ||
+    typeof lat === 'boolean' ||
+    Array.isArray(lng) ||
+    Array.isArray(lat)
+  ) {
+    return null;
+  }
+  if ((typeof lng === 'string' && !lng.trim()) || (typeof lat === 'string' && !lat.trim())) {
+    return null;
+  }
   const x = Number(lng);
   const y = Number(lat);
   if (!Number.isFinite(x) || !Number.isFinite(y)) return null;

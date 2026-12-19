@@ -21,12 +21,12 @@ const PRICE_PRESETS = [
   { label: 'Above ₦500,000', min: '500000', max: '' },
 ];
 
-const CONDITION_OPTIONS = [
+const SECOND_HAND_CONDITION_OPTIONS = [
   { id: 'all', label: 'Any Condition' },
-  { id: 'brand-new', label: 'Brand New' },
   { id: 'like-new', label: 'Like New (Open Box)' },
   { id: 'good', label: 'Good (Lightly Used)' },
   { id: 'fair', label: 'Fair (Visible Wear)' },
+  { id: 'for-parts', label: 'For Parts / Repair' },
 ];
 
 export default function FilterSidebar({
@@ -101,11 +101,13 @@ export default function FilterSidebar({
     return priceFilter.min === preset.min && priceFilter.max === preset.max;
   };
 
+  const showConditionFilter = mode === 'second-hand' && !hideCondition;
+
   const hasActiveFilters =
     (selectedCategory && selectedCategory !== 'All') ||
     priceFilter.min ||
     priceFilter.max ||
-    conditionFilter !== 'all' ||
+    (showConditionFilter && conditionFilter !== 'all') ||
     Boolean(distanceAnchor) ||
     Boolean(stateFilter) ||
     Boolean(lgaFilter) ||
@@ -280,14 +282,14 @@ export default function FilterSidebar({
           </div>
         )}
 
-        {/* 3. Item Condition */}
-        {mode !== 'service' && !hideCondition && (
+        {/* 3. Item Condition (Second-Hand goods only; Brand-New items are always Brand New) */}
+        {showConditionFilter && (
           <div className="border-t border-slate-100 pt-5">
             <h4 className="text-xs font-bold text-slate-400 uppercase tracking-wider mb-2.5">
               Condition
             </h4>
             <div className="space-y-1.5">
-              {CONDITION_OPTIONS.map((opt) => {
+              {SECOND_HAND_CONDITION_OPTIONS.map((opt) => {
                 const checked = conditionFilter === opt.id;
                 return (
                   <label

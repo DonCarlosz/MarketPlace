@@ -20,11 +20,12 @@ const MEDIA_PATH_RE = /^\/api\/media\/([a-zA-Z0-9._-]+)$/;
 
 // Only fetch images from hosts oBuy itself writes to (prevents SSRF via arbitrary URLs).
 const REMOTE_IMAGE_HOSTS = new Set(['res.cloudinary.com', 'images.unsplash.com']);
-const SELF_API_HOSTS = new Set(
-  ['marketplace-5wy3.onrender.com', process.env.RENDER_EXTERNAL_HOSTNAME]
-    .filter(Boolean)
-    .map((h) => String(h).toLowerCase())
-);
+const getSelfApiHosts = () =>
+  new Set(
+    ['marketplace-5wy3.onrender.com', process.env.RENDER_EXTERNAL_HOSTNAME]
+      .filter(Boolean)
+      .map((h) => String(h).trim().toLowerCase())
+  );
 
 const urlHashCache = new Map();
 
@@ -62,7 +63,7 @@ const extractMediaFilename = (url) => {
   if (local) return local[1];
   try {
     const parsed = new URL(trimmed);
-    if (!SELF_API_HOSTS.has(parsed.hostname.toLowerCase())) return null;
+    if (!getSelfApiHosts().has(parsed.hostname.toLowerCase())) return null;
     const m = parsed.pathname.match(MEDIA_PATH_RE);
     return m ? m[1] : null;
   } catch {
@@ -80,6 +81,13 @@ const fetchRemoteImage = async (url) => {
     headers: { Accept: 'image/jpeg,image/png,image/webp,image/*;q=0.8' },
   });
   if (!res.ok) throw new Error(`HTTP ${res.status}`);
+  // Re-verify final URL after redirects so an open redirect on an allowlisted host cannot pivot to an internal host
+  if (res.url) {
+    const finalParsed = new URL(res.url);
+    if (finalParsed.protocol !== 'https:' || !REMOTE_IMAGE_HOSTS.has(finalParsed.hostname.toLowerCase())) {
+      throw new Error('redirected to disallowed host');
+    }
+  }
   const declared = Number(res.headers.get('content-length') || 0);
   if (declared > MAX_REMOTE_IMAGE_BYTES) throw new Error('image too large');
   const buf = Buffer.from(await res.arrayBuffer());

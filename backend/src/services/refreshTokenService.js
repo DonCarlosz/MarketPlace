@@ -90,7 +90,7 @@ export class RefreshError extends Error {
  * to its hash on first use). A token rotated within ROTATION_GRACE_MS is still honoured so
  * several tabs refreshing together never trigger a false reuse revocation.
  */
-export const rotateRefreshToken = async (token, now = Date.now(), { rotate = true } = {}) => {
+export const rotateRefreshToken = async (token, now = Date.now()) => {
   let decoded;
   try {
     decoded = verifyRefreshToken(token);
@@ -107,19 +107,11 @@ export const rotateRefreshToken = async (token, now = Date.now(), { rotate = tru
   const entry = findTokenEntry(user.refreshTokens, token);
   let state = classifyEntry(entry, now);
 
-  if (!rotate) {
-    // Older app bundles (e.g. a stale PWA cache) do not store rotated tokens yet. Keep their
-    // token valid and just mint an access token, migrating a plaintext entry to its hash.
-    if (state !== 'active' && state !== 'grace') {
-      throw new RefreshError(403, 'Refresh token has been revoked. Please log in again.');
-    }
-    if (entry.token !== hashToken(token)) {
-      await User.updateOne(
-        { _id: user._id, 'refreshTokens._id': entry._id },
-        { $set: { 'refreshTokens.$.token': hashToken(token) } }
-      );
-    }
-    return { accessToken: generateAccessToken(user._id, Number(user.tokenVersion) || 0), refreshToken: null };
+  if (state === 'reused') {
+    // A long-rotated token came back: treat its whole session family as compromised
+    const pullFilter = entry.family ? { family: entry.family } : { _id: entry._id };
+    await User.updateOne({ _id: user._id }, { $pull: { refreshTokens: pullFilter } });
+    throw new RefreshError(403, 'Refresh token has been revoked. Please log in again.');
   }
 
   if (state === 'active') {
@@ -131,15 +123,13 @@ export const rotateRefreshToken = async (token, now = Date.now(), { rotate = tru
       // Another tab rotated it a moment ago: re-read and fall back to the grace rules
       const fresh = await User.findById(user._id).select('refreshTokens').lean();
       state = classifyEntry(findTokenEntry(fresh?.refreshTokens || [], token), now);
+      if (state === 'reused') {
+        const pullFilter = entry.family ? { family: entry.family } : { _id: entry._id };
+        await User.updateOne({ _id: user._id }, { $pull: { refreshTokens: pullFilter } });
+        throw new RefreshError(403, 'Refresh token has been revoked. Please log in again.');
+      }
       if (state === 'active') state = 'grace';
     }
-  }
-
-  if (state === 'reused') {
-    // A long-rotated token came back: treat its whole session family as compromised
-    const pullFilter = entry.family ? { family: entry.family } : { _id: entry._id };
-    await User.updateOne({ _id: user._id }, { $pull: { refreshTokens: pullFilter } });
-    throw new RefreshError(403, 'Refresh token has been revoked. Please log in again.');
   }
 
   if (state !== 'active' && state !== 'grace') {

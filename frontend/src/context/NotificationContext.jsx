@@ -17,12 +17,19 @@ const NotificationContext = createContext({
   requestNotificationPermission: () => {},
 });
 
-// Synthesize a subtle WhatsApp-like two-tone chime via Web Audio API (zero external asset dependency)
+// Synthesize a subtle WhatsApp-like two-tone chime via a shared lazy Web AudioContext
+let sharedAudioCtx = null;
 const playNotificationChime = () => {
   try {
     const AudioCtx = window.AudioContext || window.webkitAudioContext;
     if (!AudioCtx) return;
-    const ctx = new AudioCtx();
+    if (!sharedAudioCtx || sharedAudioCtx.state === 'closed') {
+      sharedAudioCtx = new AudioCtx();
+    }
+    const ctx = sharedAudioCtx;
+    if (ctx.state === 'suspended') {
+      ctx.resume().catch(() => {});
+    }
     const now = ctx.currentTime;
 
     const playTone = (freq, startOffset, duration, gainPeak) => {
@@ -41,9 +48,6 @@ const playNotificationChime = () => {
 
     playTone(880, 0, 0.11, 0.08);
     playTone(1174.66, 0.09, 0.14, 0.07);
-    setTimeout(() => {
-      ctx.close().catch(() => {});
-    }, 450);
   } catch {
     // Ignore autoplay or Web Audio restrictions
   }
@@ -63,6 +67,10 @@ export const NotificationProvider = ({ children }) => {
   const pathnameRef = useRef(location.pathname);
   const bannerTimerRef = useRef(null);
   const userId = (user?._id || user?.id)?.toString() || null;
+  const userIdRef = useRef(userId);
+  userIdRef.current = userId;
+  const seenPendingReqConvIdsRef = useRef(new Set());
+  const hasActiveWebPushRef = useRef(false);
 
   useEffect(() => {
     pathnameRef.current = location.pathname;
@@ -78,13 +86,16 @@ export const NotificationProvider = ({ children }) => {
   }, []);
 
   const refreshUnreadCount = useCallback(async () => {
-    if (!userId) {
+    const capturedUserId = userIdRef.current;
+    if (!capturedUserId) {
       setUnreadCount(0);
       setPendingRequests(0);
+      seenPendingReqConvIdsRef.current.clear();
       return;
     }
     try {
       const res = await API.get('/chat/unread-count');
+      if (userIdRef.current !== capturedUserId) return;
       if (res.data?.success) {
         setUnreadCount(Number(res.data.totalUnread) || 0);
         setPendingRequests(Number(res.data.pendingRequests) || 0);
@@ -92,14 +103,20 @@ export const NotificationProvider = ({ children }) => {
     } catch {
       // Non-blocking background sync
     }
-  }, [userId]);
+  }, []);
 
   const requestNotificationPermission = useCallback(
     async ({ passive = true } = {}) => {
       if (typeof window === 'undefined' || !('Notification' in window)) return 'unsupported';
 
       if (Notification.permission === 'granted') {
-        if (userId) subscribeToWebPush().catch(() => {});
+        if (userIdRef.current) {
+          subscribeToWebPush()
+            .then((r) => {
+              if (r?.ok) hasActiveWebPushRef.current = true;
+            })
+            .catch(() => {});
+        }
         return 'granted';
       }
 
@@ -115,12 +132,16 @@ export const NotificationProvider = ({ children }) => {
       }
 
       const result = await ensurePermission('notifications');
-      if (result === 'granted' && userId) {
-        subscribeToWebPush().catch(() => {});
+      if (result === 'granted' && userIdRef.current) {
+        subscribeToWebPush()
+          .then((r) => {
+            if (r?.ok) hasActiveWebPushRef.current = true;
+          })
+          .catch(() => {});
       }
       return result;
     },
-    [ensurePermission, userId]
+    [ensurePermission]
   );
 
   // Sync live unread count to the home-screen PWA App Icon Badge (Android / iOS 16.4+ / Desktop)
@@ -130,6 +151,8 @@ export const NotificationProvider = ({ children }) => {
 
   // Load unread counts & silently ensure W3C Web Push subscription when authenticated + permitted
   useEffect(() => {
+    seenPendingReqConvIdsRef.current.clear();
+    hasActiveWebPushRef.current = false;
     if (!userId) {
       setUnreadCount(0);
       setPendingRequests(0);
@@ -143,7 +166,14 @@ export const NotificationProvider = ({ children }) => {
       'Notification' in window &&
       Notification.permission === 'granted'
     ) {
-      subscribeToWebPush().catch(() => {});
+      const capturedUserId = userId;
+      subscribeToWebPush()
+        .then((r) => {
+          if (userIdRef.current === capturedUserId && r?.ok) {
+            hasActiveWebPushRef.current = true;
+          }
+        })
+        .catch(() => {});
     }
   }, [userId, refreshUnreadCount]);
 
@@ -151,16 +181,19 @@ export const NotificationProvider = ({ children }) => {
   // so a new conversation that arrived while the user was elsewhere is already in the cache.
   useEffect(() => {
     if (!userId) return;
+    const capturedUserId = userId;
     const socket = getSocket();
     let timer = null;
     const warm = () => {
       if (timer) return;
       timer = setTimeout(() => {
         timer = null;
+        if (userIdRef.current !== capturedUserId) return;
         API.get('/chat/conversations')
           .then((res) => {
+            if (userIdRef.current !== capturedUserId) return;
             if (res.data?.success && Array.isArray(res.data.conversations)) {
-              saveInboxSnapshot(userId, { conversations: res.data.conversations });
+              saveInboxSnapshot(capturedUserId, { conversations: res.data.conversations });
             }
           })
           .catch(() => {});
@@ -185,31 +218,34 @@ export const NotificationProvider = ({ children }) => {
   // Listen for real-time WhatsApp-style message & request notifications
   useEffect(() => {
     if (!userId) return;
+    const capturedUserId = userId;
     const socket = getSocket();
 
     const handleNewNotification = (payload) => {
+      if (userIdRef.current !== capturedUserId) return;
       // Warm the retained chat cache even when the user is not on the chat screen
-      if (userId && payload) {
+      if (payload) {
         const msg = payload.message;
         const cid = String(msg?.conversation?._id || msg?.conversation || payload.conversationId || '');
         if (msg?._id && cid) {
-          applyLiveMessageToCache(userId, { ...msg, conversation: cid });
+          applyLiveMessageToCache(capturedUserId, { ...msg, conversation: cid });
         }
-        const inbox = getCachedInbox(userId);
+        const inbox = getCachedInbox(capturedUserId);
         const known = Boolean(
           inbox?.conversations?.some((c) => String(c._id) === String(payload.conversationId || cid)),
         );
         if (!known && payload.conversationId) {
           API.get('/chat/conversations')
             .then((res) => {
+              if (userIdRef.current !== capturedUserId) return;
               if (res.data?.success && Array.isArray(res.data.conversations)) {
-                saveInboxSnapshot(userId, { conversations: res.data.conversations });
+                saveInboxSnapshot(capturedUserId, { conversations: res.data.conversations });
               }
             })
             .catch(() => {});
         }
       }
-      if (!payload || String(payload.senderId || '') === userId) return;
+      if (!payload || String(payload.senderId || '') === capturedUserId) return;
       // WhatsApp-style: start downloading a voice note as soon as it is received, even outside the chat screen
       if (payload?.message?.messageType === 'voice' && payload.message.voice?.url) {
         prefetchVoiceNote(payload.message.voice.url, { priority: 'high' });
@@ -227,8 +263,12 @@ export const NotificationProvider = ({ children }) => {
       }
 
       setUnreadCount((prev) => prev + 1);
-      if (payload.isRequest) {
-        setPendingRequests((prev) => prev + 1);
+      if (payload.isRequest && payload.conversationId) {
+        const reqConvId = String(payload.conversationId);
+        if (!seenPendingReqConvIdsRef.current.has(reqConvId)) {
+          seenPendingReqConvIdsRef.current.add(reqConvId);
+          setPendingRequests((prev) => prev + 1);
+        }
       }
 
       playNotificationChime();
@@ -240,9 +280,11 @@ export const NotificationProvider = ({ children }) => {
         setBanner(null);
       }, 5200);
 
-      // Fire native OS / PWA system notification when backgrounded & permitted
+      // Fire native OS system notification when backgrounded ONLY if Service Worker Web Push
+      // is not already active (otherwise the SW push event already shows the exact same OS alert).
       if (
         document.hidden &&
+        !hasActiveWebPushRef.current &&
         typeof window !== 'undefined' &&
         'Notification' in window &&
         Notification.permission === 'granted'
