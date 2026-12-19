@@ -4020,19 +4020,6 @@ export default function ChatPage() {
  </div>
 
  <div className="flex items-center gap-1.5 shrink-0">
- {/* Make Offer CTA */}
- {canMakeOffer && (
- <button
- type="button"
- onClick={() => setMakeOfferModalOpen(true)}
- className="inline-flex items-center gap-1 px-2.5 py-1.5 rounded-xl text-xs font-bold bg-slate-100 hover:bg-slate-200 text-slate-800 border border-slate-200 transition cursor-pointer"
- >
- <Tag className="w-3.5 h-3.5 text-slate-600" />
- <span className="hidden sm:inline">Make Offer</span>
- <span className="sm:hidden">Offer</span>
- </button>
- )}
-
  {/* In-Chat Search Toggle */}
  <button
  type="button"
