@@ -18,6 +18,7 @@ import {
   saveLogisticsSettings,
 } from '../services/logisticsService.js';
 import { computeExpiresAt } from '../services/listingLifecycleService.js';
+import { ensureVapidConfigured } from '../services/pushService.js';
 
 const recordAudit = async (req, { action, targetType, targetId = '', summary, metadata = {} }) => {
   try {
@@ -100,6 +101,7 @@ export const getAdminOverview = async (req, res, next) => {
       recentListings,
       topLogistics,
       logisticsSettings,
+      webPushReady,
     ] = await Promise.all([
       User.countDocuments(),
       User.countDocuments({ createdAt: { $gte: sevenDaysAgo } }),
@@ -135,6 +137,9 @@ export const getAdminOverview = async (req, res, next) => {
         .select('name baseState baseCity serviceScope contacts.phone contactClicks isActive isFeatured')
         .lean(),
       getLogisticsSettings(),
+      ensureVapidConfigured()
+        .then((keys) => Boolean(keys?.publicKey && keys?.privateKey))
+        .catch(() => false),
     ]);
 
     const listingByStatus = {};
@@ -184,7 +189,7 @@ export const getAdminOverview = async (req, res, next) => {
       health: {
         database: mongoose.connection.readyState === 1 ? 'connected' : 'disconnected',
         cloudinary: Boolean(process.env.CLOUDINARY_CLOUD_NAME && process.env.CLOUDINARY_API_KEY),
-        webPush: Boolean(process.env.VAPID_PUBLIC_KEY && process.env.VAPID_PRIVATE_KEY),
+        webPush: Boolean(webPushReady),
         aiAssistant: Boolean(process.env.GEMINI_API_KEY),
         uptimeSeconds: Math.round(process.uptime()),
       },

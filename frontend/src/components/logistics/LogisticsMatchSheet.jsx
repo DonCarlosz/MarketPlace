@@ -10,6 +10,7 @@ export default function LogisticsMatchSheet({
   open,
   onClose,
   pickupState = '',
+  pickupLga = '',
   pickupCity = '',
   itemTitle = '',
   onShareToChat = null,
@@ -29,6 +30,7 @@ export default function LogisticsMatchSheet({
     API.get('/logistics/match', {
       params: {
         pickupState: pickupState || '',
+        pickupLga: pickupLga || '',
         pickupCity: pickupCity || '',
         destinationState: destinationState || '',
         limit: 15,
@@ -52,9 +54,12 @@ export default function LogisticsMatchSheet({
     return () => {
       cancelled = true;
     };
-  }, [open, pickupState, pickupCity, destinationState]);
+  }, [open, pickupState, pickupLga, pickupCity, destinationState]);
 
-  const pickupLabel = [pickupCity, pickupState].filter(Boolean).join(', ') || 'this listing';
+  const pickupLabel =
+    [pickupCity, pickupLga, pickupState]
+      .filter((v, idx, arr) => v && arr.findIndex((x) => x.toLowerCase() === v.toLowerCase()) === idx)
+      .join(', ') || 'this listing';
 
   return (
     <ResponsiveSheet

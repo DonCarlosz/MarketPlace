@@ -31,6 +31,7 @@ const VEHICLE_OPTIONS = [
 export default function LogisticsPage() {
   const [searchParams, setSearchParams] = useSearchParams();
   const [stateFilter, setStateFilter] = useState(() => searchParams.get('state') || '');
+  const [areaFilter, setAreaFilter] = useState(() => searchParams.get('area') || searchParams.get('lga') || '');
   const [destFilter, setDestFilter] = useState(() => searchParams.get('to') || '');
   const [scope, setScope] = useState(() => searchParams.get('scope') || 'all');
   const [vehicle, setVehicle] = useState('all');
@@ -42,6 +43,7 @@ export default function LogisticsPage() {
   const [settings, setSettings] = useState(null);
   const [partners, setPartners] = useState([]);
   const [coveredStates, setCoveredStates] = useState([]);
+  const [coveredAreasByState, setCoveredAreasByState] = useState({});
   const [totalGlobal, setTotalGlobal] = useState(0);
 
   useEffect(() => {
@@ -49,12 +51,25 @@ export default function LogisticsPage() {
     return () => clearTimeout(t);
   }, [searchInput]);
 
+  const handleStateChange = (nextState) => {
+    setStateFilter(nextState);
+    setAreaFilter('');
+  };
+
+  const selectedStateObj = NIGERIA_STATES.find((s) => s.name === stateFilter);
+  const publishedAreasForState = stateFilter ? coveredAreasByState[stateFilter] || [] : [];
+  const publishedAreaKeys = new Set(publishedAreasForState.map((a) => a.toLowerCase()));
+  const remainingLgasForState = (selectedStateObj?.lgas || []).filter(
+    (lga) => !publishedAreaKeys.has(lga.toLowerCase())
+  );
+
   const fetchLogistics = useCallback(
     async ({ silent = false, forceFresh = false } = {}) => {
       if (!silent) setLoading(true);
       try {
         const params = {
           state: stateFilter || undefined,
+          area: areaFilter || undefined,
           destinationState: destFilter || undefined,
           scope: scope !== 'all' ? scope : undefined,
           vehicle: vehicle !== 'all' ? vehicle : undefined,
@@ -70,6 +85,7 @@ export default function LogisticsPage() {
           setSettings(res.data.settings || null);
           setPartners(res.data.partners || []);
           setCoveredStates(res.data.coveredStates || []);
+          setCoveredAreasByState(res.data.coveredAreasByState || {});
           setTotalGlobal(res.data.totalActiveGlobal || 0);
         }
       } catch (err) {
@@ -79,7 +95,7 @@ export default function LogisticsPage() {
         setLoading(false);
       }
     },
-    [stateFilter, destFilter, scope, vehicle, debouncedSearch]
+    [stateFilter, areaFilter, destFilter, scope, vehicle, debouncedSearch]
   );
 
   useEffect(() => {
@@ -88,6 +104,7 @@ export default function LogisticsPage() {
 
   const clearFilters = () => {
     setStateFilter('');
+    setAreaFilter('');
     setDestFilter('');
     setScope('all');
     setVehicle('all');
@@ -96,7 +113,9 @@ export default function LogisticsPage() {
     setSearchParams({}, { replace: true });
   };
 
-  const hasFilters = Boolean(stateFilter || destFilter || scope !== 'all' || vehicle !== 'all' || debouncedSearch);
+  const hasFilters = Boolean(
+    stateFilter || areaFilter || destFilter || scope !== 'all' || vehicle !== 'all' || debouncedSearch
+  );
 
   return (
     <PullToRefresh onRefresh={() => fetchLogistics({ silent: true, forceFresh: true })}>
@@ -129,7 +148,7 @@ export default function LogisticsPage() {
               <div className="flex items-center gap-1.5 overflow-x-auto no-scrollbar pt-0.5">
                 <button
                   type="button"
-                  onClick={() => setStateFilter('')}
+                  onClick={() => handleStateChange('')}
                   className={`px-3 py-1.5 rounded-full text-xs font-bold border transition shrink-0 cursor-pointer ${
                     !stateFilter
                       ? 'bg-slate-900 text-white border-slate-900'
@@ -142,7 +161,7 @@ export default function LogisticsPage() {
                   <button
                     key={st}
                     type="button"
-                    onClick={() => setStateFilter(stateFilter === st ? '' : st)}
+                    onClick={() => handleStateChange(stateFilter === st ? '' : st)}
                     className={`px-3 py-1.5 rounded-full text-xs font-bold border transition shrink-0 cursor-pointer ${
                       stateFilter === st
                         ? 'bg-brand-600 text-white border-brand-600'
@@ -150,6 +169,37 @@ export default function LogisticsPage() {
                     }`}
                   >
                     {st}
+                  </button>
+                ))}
+              </div>
+            )}
+
+            {/* Quick Town / Area Strip for Selected State (e.g. Abraka, Warri, Asaba inside Delta) */}
+            {stateFilter && publishedAreasForState.length > 0 && (
+              <div className="flex items-center gap-1.5 overflow-x-auto no-scrollbar">
+                <button
+                  type="button"
+                  onClick={() => setAreaFilter('')}
+                  className={`px-2.5 py-1 rounded-full text-[11px] font-bold border transition shrink-0 cursor-pointer ${
+                    !areaFilter
+                      ? 'bg-slate-800 text-white border-slate-800'
+                      : 'bg-slate-50 text-slate-600 border-slate-200 hover:bg-slate-100'
+                  }`}
+                >
+                  All of {selectedStateObj?.label || stateFilter}
+                </button>
+                {publishedAreasForState.map((areaName) => (
+                  <button
+                    key={areaName}
+                    type="button"
+                    onClick={() => setAreaFilter(areaFilter === areaName ? '' : areaName)}
+                    className={`px-2.5 py-1 rounded-full text-[11px] font-bold border transition shrink-0 cursor-pointer ${
+                      areaFilter === areaName
+                        ? 'bg-brand-50 text-brand-700 border-brand-300'
+                        : 'bg-slate-50 text-slate-600 border-slate-200 hover:bg-slate-100'
+                    }`}
+                  >
+                    {areaName}
                   </button>
                 ))}
               </div>
@@ -171,7 +221,11 @@ export default function LogisticsPage() {
           <main className="max-w-7xl mx-auto px-4 sm:px-6 lg:px-8 pt-5 space-y-5">
             {/* Compact Filter Panel */}
             <div className="bg-white border border-slate-200 rounded-2xl p-3.5 sm:p-4 space-y-3">
-              <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-2.5">
+              <div
+                className={`grid grid-cols-1 sm:grid-cols-2 ${
+                  stateFilter ? 'lg:grid-cols-5' : 'lg:grid-cols-4'
+                } gap-2.5`}
+              >
                 <div className="relative">
                   <Search className="w-3.5 h-3.5 text-slate-400 absolute left-3 top-1/2 -translate-y-1/2" />
                   <input
@@ -185,28 +239,57 @@ export default function LogisticsPage() {
 
                 <select
                   value={stateFilter}
-                  onChange={(e) => setStateFilter(e.target.value)}
+                  onChange={(e) => handleStateChange(e.target.value)}
                   aria-label="Pickup State"
                   className="w-full px-3 py-2 bg-slate-50 border border-slate-200 rounded-xl text-xs font-medium text-slate-800 focus:bg-white focus:outline-none focus:border-brand-500 transition"
                 >
-                  <option value="">From: Any State</option>
+                  <option value="">Pickup: Any State</option>
                   {NIGERIA_STATES.map((st) => (
                     <option key={st.name} value={st.name}>
-                      From {st.label}
+                      Pickup: {st.label}
                     </option>
                   ))}
                 </select>
 
+                {stateFilter && (
+                  <select
+                    value={areaFilter}
+                    onChange={(e) => setAreaFilter(e.target.value)}
+                    aria-label="Pickup Town or LGA"
+                    className="w-full px-3 py-2 bg-slate-50 border border-slate-200 rounded-xl text-xs font-medium text-slate-800 focus:bg-white focus:outline-none focus:border-brand-500 transition"
+                  >
+                    <option value="">All towns / LGAs in {selectedStateObj?.label || stateFilter}</option>
+                    {publishedAreasForState.length > 0 && (
+                      <optgroup label="Active Towns & Areas">
+                        {publishedAreasForState.map((areaName) => (
+                          <option key={`pub-${areaName}`} value={areaName}>
+                            {areaName}
+                          </option>
+                        ))}
+                      </optgroup>
+                    )}
+                    {remainingLgasForState.length > 0 && (
+                      <optgroup label={`All LGAs in ${selectedStateObj?.label || stateFilter}`}>
+                        {remainingLgasForState.map((lgaName) => (
+                          <option key={`lga-${lgaName}`} value={lgaName}>
+                            {lgaName}
+                          </option>
+                        ))}
+                      </optgroup>
+                    )}
+                  </select>
+                )}
+
                 <select
                   value={destFilter}
                   onChange={(e) => setDestFilter(e.target.value)}
-                  aria-label="Destination State"
+                  aria-label="Deliver To State"
                   className="w-full px-3 py-2 bg-slate-50 border border-slate-200 rounded-xl text-xs font-medium text-slate-800 focus:bg-white focus:outline-none focus:border-brand-500 transition"
                 >
-                  <option value="">To: Local / Any State</option>
+                  <option value="">Deliver To: Local / Any State</option>
                   {NIGERIA_STATES.map((st) => (
                     <option key={st.name} value={st.name}>
-                      To {st.label}
+                      Deliver To: {st.label}
                     </option>
                   ))}
                 </select>

@@ -6444,7 +6444,8 @@ export default function ChatPage() {
  <LogisticsMatchSheet
  open={logisticsSheetOpen}
  onClose={() => setLogisticsSheetOpen(false)}
- pickupState={activeConversation?.listing?.location?.state || ''}
+ pickupState={activeConversation?.listing?.state || activeConversation?.listing?.location?.state || ''}
+ pickupLga={activeConversation?.listing?.lga || activeConversation?.listing?.location?.lga || ''}
  pickupCity={activeConversation?.listing?.location?.city || ''}
  itemTitle={activeConversation?.listing?.title || ''}
  onShareToChat={!isSelfConversation && !isOtherUserBlocked && !isDeclined && !isSenderLimitReached ? handleShareLogisticsToChat : null}

@@ -26,6 +26,8 @@ export const getPublicLogistics = async (req, res, next) => {
       state = '',
       pickupState = '',
       destinationState = '',
+      lga = '',
+      area = '',
       city = '',
       scope = 'all',
       vehicle = 'all',
@@ -37,28 +39,59 @@ export const getPublicLogistics = async (req, res, next) => {
       .lean();
 
     const stateSet = new Set();
+    const areaMapByState = new Map();
+    const addStateArea = (st, rawLabel) => {
+      const s = String(st || '').trim();
+      const label = String(rawLabel || '').trim();
+      if (!s || !label) return;
+      if (!areaMapByState.has(s)) areaMapByState.set(s, new Map());
+      const seen = areaMapByState.get(s);
+      const key = label.toLowerCase();
+      if (!seen.has(key)) seen.set(key, label);
+    };
+
     for (const p of allActive) {
-      if (p.baseState) stateSet.add(p.baseState);
+      if (p.baseState) {
+        stateSet.add(p.baseState);
+        addStateArea(p.baseState, p.baseCity);
+        addStateArea(p.baseState, p.baseLga);
+        for (const cov of p.coverageAreas || []) addStateArea(p.baseState, cov);
+      }
       for (const ts of p.travelStates || []) {
         if (ts) stateSet.add(ts);
       }
       for (const rt of p.routes || []) {
-        if (rt.fromState) stateSet.add(rt.fromState);
-        if (rt.toState) stateSet.add(rt.toState);
+        if (rt.fromState) {
+          stateSet.add(rt.fromState);
+          addStateArea(rt.fromState, rt.fromCity);
+        }
+        if (rt.toState) {
+          stateSet.add(rt.toState);
+          addStateArea(rt.toState, rt.toCity);
+        }
       }
     }
 
+    const coveredAreasByState = {};
+    for (const [st, entries] of areaMapByState.entries()) {
+      coveredAreasByState[st] = Array.from(entries.values()).sort((a, b) => a.localeCompare(b));
+    }
+
     const effectivePickup = String(pickupState || state || '').trim();
+    const effectiveArea = String(area || city || '').trim();
+    const effectiveLga = String(lga || '').trim();
     const ranked = [];
 
     for (const raw of allActive) {
       const verdict = evaluatePartnerMatch(raw, {
         pickupState: effectivePickup,
-        pickupCity: String(city || '').trim(),
+        pickupLga: effectiveLga,
+        pickupCity: effectiveArea,
         destinationState: String(destinationState || '').trim(),
         scope: String(scope || 'all').trim(),
         vehicle: String(vehicle || 'all').trim(),
         search: String(search || '').trim(),
+        strictArea: Boolean(effectiveArea || effectiveLga),
       });
       if (verdict.matched) {
         ranked.push({
@@ -81,6 +114,7 @@ export const getPublicLogistics = async (req, res, next) => {
       settings,
       partners: ranked,
       coveredStates: Array.from(stateSet).sort(),
+      coveredAreasByState,
       totalActiveGlobal: allActive.length,
       total: ranked.length,
     });
@@ -108,6 +142,7 @@ export const matchLogisticsForDeal = async (req, res, next) => {
 
     const {
       pickupState = '',
+      pickupLga = '',
       pickupCity = '',
       destinationState = '',
       limit = '12',
@@ -122,6 +157,7 @@ export const matchLogisticsForDeal = async (req, res, next) => {
     for (const raw of allActive) {
       const verdict = evaluatePartnerMatch(raw, {
         pickupState: String(pickupState || '').trim(),
+        pickupLga: String(pickupLga || '').trim(),
         pickupCity: String(pickupCity || '').trim(),
         destinationState: String(destinationState || '').trim(),
       });

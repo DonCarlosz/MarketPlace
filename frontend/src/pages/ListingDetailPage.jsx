@@ -128,7 +128,8 @@ export default function ListingDetailPage() {
  let cancelled = false;
  API.get('/logistics/match', {
  params: {
- pickupState: listing.location?.state || '',
+ pickupState: listing.state || listing.location?.state || '',
+ pickupLga: listing.lga || listing.location?.lga || '',
  pickupCity: listing.location?.city || '',
  limit: 1,
  },
@@ -147,7 +148,7 @@ export default function ListingDetailPage() {
  return () => {
  cancelled = true;
  };
- }, [listing?._id, listing?.mode, listing?.location?.state, listing?.location?.city]);
+ }, [listing?._id, listing?.mode, listing?.state, listing?.lga, listing?.location?.state, listing?.location?.lga, listing?.location?.city]);
 
  // Deep link from chat "Report an issue": /listing/:id?report=1 opens the report sheet once
  useEffect(() => {
@@ -1491,7 +1492,8 @@ export default function ListingDetailPage() {
  <LogisticsMatchSheet
  open={logisticsSheetOpen}
  onClose={() => setLogisticsSheetOpen(false)}
- pickupState={listing?.location?.state || ''}
+ pickupState={listing?.state || listing?.location?.state || ''}
+ pickupLga={listing?.lga || listing?.location?.lga || ''}
  pickupCity={listing?.location?.city || ''}
  itemTitle={listing?.title || ''}
  />

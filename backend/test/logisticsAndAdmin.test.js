@@ -185,3 +185,88 @@ test('adminRoutes and logisticsRoutes resolve all backend module imports cleanly
   assert.equal(typeof logisticsMod.default, 'function');
 });
 
+test('evaluatePartnerMatch isolates towns/LGAs inside large states (e.g. Delta -> Abraka vs Asaba)', () => {
+  const abrakaRider = {
+    name: 'Abraka Dispatch',
+    serviceScope: 'both',
+    baseState: 'Delta',
+    baseLga: 'Ethiope East',
+    baseCity: 'Abraka',
+    coverageAreas: ['Abraka', 'Eku', 'Obiaruku'],
+    travelStates: ['Lagos', 'Edo'],
+    nationwide: false,
+    routes: [{ fromState: 'Delta', fromCity: 'Abraka', toState: 'Lagos', toCity: 'Ikeja' }],
+    vehicleTypes: ['bike', 'van'],
+    isFeatured: false,
+    priority: 0,
+  };
+
+  const asabaRider = {
+    name: 'Asaba Express',
+    serviceScope: 'both',
+    baseState: 'Delta',
+    baseLga: 'Oshimili South',
+    baseCity: 'Asaba',
+    coverageAreas: ['Asaba', 'Okpanam'],
+    travelStates: ['Lagos'],
+    nationwide: false,
+    routes: [{ fromState: 'Delta', fromCity: 'Asaba', toState: 'Lagos', toCity: 'Ikeja' }],
+    vehicleTypes: ['bike', 'van'],
+    isFeatured: false,
+    priority: 0,
+  };
+
+  // Strict directory area filter (Delta + Abraka): hides Asaba-only rider
+  assert.equal(
+    evaluatePartnerMatch(abrakaRider, { pickupState: 'Delta', pickupCity: 'Abraka', strictArea: true }).matched,
+    true
+  );
+  assert.equal(
+    evaluatePartnerMatch(asabaRider, { pickupState: 'Delta', pickupCity: 'Abraka', strictArea: true }).matched,
+    false
+  );
+
+  // Selecting Ethiope East LGA matches Abraka rider and hides Asaba rider
+  assert.equal(
+    evaluatePartnerMatch(abrakaRider, { pickupState: 'Delta', pickupCity: 'Ethiope East', strictArea: true }).matched,
+    true
+  );
+  assert.equal(
+    evaluatePartnerMatch(asabaRider, { pickupState: 'Delta', pickupCity: 'Ethiope East', strictArea: true }).matched,
+    false
+  );
+
+  // Listing sheet fallback (strictArea: false): Abraka ranks higher than Asaba
+  const abrakaSheet = evaluatePartnerMatch(abrakaRider, {
+    pickupState: 'Delta',
+    pickupLga: 'Ethiope East',
+    pickupCity: 'Abraka',
+  });
+  const asabaSheet = evaluatePartnerMatch(asabaRider, {
+    pickupState: 'Delta',
+    pickupLga: 'Ethiope East',
+    pickupCity: 'Abraka',
+  });
+  assert.equal(abrakaSheet.matched, true);
+  assert.equal(asabaSheet.matched, true);
+  assert.ok(abrakaSheet.score > asabaSheet.score);
+
+  // Inter-state Delta (Abraka) -> Lagos boosts Abraka pickup agent above Asaba agent
+  const abrakaInterstate = evaluatePartnerMatch(abrakaRider, {
+    pickupState: 'Delta',
+    pickupCity: 'Abraka',
+    destinationState: 'Lagos',
+    strictArea: true,
+  });
+  const asabaInterstate = evaluatePartnerMatch(asabaRider, {
+    pickupState: 'Delta',
+    pickupCity: 'Abraka',
+    destinationState: 'Lagos',
+    strictArea: true,
+  });
+  assert.equal(abrakaInterstate.matched, true);
+  assert.equal(asabaInterstate.matched, true);
+  assert.ok(abrakaInterstate.score > asabaInterstate.score);
+});
+
+

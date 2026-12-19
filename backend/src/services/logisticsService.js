@@ -278,10 +278,11 @@ const servesState = (partner, stateName) => {
   return false;
 };
 
-const matchesCity = (partner, cityQuery) => {
-  const q = lower(cityQuery);
+const matchesAreaTerm = (partner, rawTerm, stateHint = '') => {
+  const q = lower(rawTerm);
   if (!q) return false;
   if (lower(partner.baseCity).includes(q) || lower(partner.baseLga).includes(q)) return true;
+  if (lower(partner.contacts?.officeAddress).includes(q)) return true;
   if (Array.isArray(partner.coverageAreas) && partner.coverageAreas.some((a) => lower(a).includes(q))) {
     return true;
   }
@@ -290,6 +291,27 @@ const matchesCity = (partner, cityQuery) => {
     partner.routes.some((r) => lower(r.fromCity).includes(q) || lower(r.toCity).includes(q))
   ) {
     return true;
+  }
+  // Cross-match town <-> LGA using shared Nigerian dataset (e.g. searching "Abraka" matches "Ethiope East" and vice versa)
+  if (stateHint) {
+    const inferredQueryLga = inferStateLga({ state: stateHint, city: rawTerm })?.lga;
+    if (inferredQueryLga && lower(partner.baseLga) === lower(inferredQueryLga)) return true;
+    const normalizedQueryLga = normalizeLgaName(stateHint, rawTerm);
+    if (normalizedQueryLga) {
+      const targetLgaLower = lower(normalizedQueryLga);
+      if (lower(partner.baseLga) === targetLgaLower) return true;
+      if (partner.baseCity && lower(inferStateLga({ state: stateHint, city: partner.baseCity })?.lga) === targetLgaLower) {
+        return true;
+      }
+      if (
+        Array.isArray(partner.coverageAreas) &&
+        partner.coverageAreas.some(
+          (area) => lower(inferStateLga({ state: stateHint, city: area })?.lga) === targetLgaLower
+        )
+      ) {
+        return true;
+      }
+    }
   }
   return false;
 };
@@ -300,14 +322,30 @@ const matchesCity = (partner, cityQuery) => {
  */
 export const evaluatePartnerMatch = (
   partner,
-  { pickupState = '', pickupCity = '', destinationState = '', scope = '', vehicle = '', search = '' } = {}
+  {
+    pickupState = '',
+    pickupLga = '',
+    pickupCity = '',
+    destinationState = '',
+    scope = '',
+    vehicle = '',
+    search = '',
+    strictArea = false,
+  } = {}
 ) => {
   const resolvedPickup =
     normalizeStateName(pickupState) ||
     (pickupCity ? inferStateLga({ city: pickupCity }).state : null) ||
+    (pickupLga ? inferStateLga({ lga: pickupLga }).state : null) ||
     '';
   const resolvedDest = normalizeStateName(destinationState) || '';
-  const cleanCity = lower(pickupCity);
+  const areaInputs = [pickupCity, pickupLga]
+    .map((v) => String(v || '').trim())
+    .filter((v, idx, arr) => v && arr.findIndex((x) => x.toLowerCase() === v.toLowerCase()) === idx);
+  const primaryAreaLabel = areaInputs[0] || '';
+  const hasAreaQuery = areaInputs.length > 0;
+  const areaHit =
+    hasAreaQuery && areaInputs.some((term) => matchesAreaTerm(partner, term, resolvedPickup));
   const cleanSearch = lower(search);
 
   // Scope filter
@@ -368,7 +406,7 @@ export const evaluatePartnerMatch = (
 
     if (exactRoute) {
       score += 200;
-      matchReason = `Direct ${resolvedPickup} ↔ ${resolvedDest} route`;
+      matchReason = `Direct ${resolvedPickup} <-> ${resolvedDest} route`;
     } else if (servesPickup && servesDest) {
       score += 140;
       matchReason = `Covers ${resolvedPickup} & ${resolvedDest}`;
@@ -381,20 +419,33 @@ export const evaluatePartnerMatch = (
     } else {
       return { matched: false, score: 0, matchReason: '' };
     }
+
+    if (areaHit) {
+      score += 45;
+      matchReason = `${matchReason} · Covers ${primaryAreaLabel}`;
+    }
   } else if (resolvedPickup) {
-    const cityHit = cleanCity && matchesCity(partner, cleanCity);
     const isBaseState = partner.baseState === resolvedPickup;
     const inTravelStates = Array.isArray(partner.travelStates) && partner.travelStates.includes(resolvedPickup);
     const inRoutes =
       Array.isArray(partner.routes) &&
       partner.routes.some((r) => r.fromState === resolvedPickup || r.toState === resolvedPickup);
 
-    if (isBaseState && cityHit) {
-      score += 180;
-      matchReason = `Based in ${partner.baseCity || resolvedPickup}`;
+    // When a user explicitly narrows to a town/LGA in the directory (e.g. Delta -> Abraka),
+    // filter out unrelated towns in that state instead of mixing distant cities together.
+    if (strictArea && hasAreaQuery && !areaHit) {
+      return { matched: false, score: 0, matchReason: '' };
+    }
+
+    if (isBaseState && areaHit) {
+      score += 195;
+      matchReason = `Covers ${primaryAreaLabel || partner.baseCity || resolvedPickup}`;
+    } else if (areaHit) {
+      score += 165;
+      matchReason = `Covers ${primaryAreaLabel}`;
     } else if (isBaseState) {
       score += 140;
-      matchReason = `Based in ${resolvedPickup}`;
+      matchReason = `Based in ${partner.baseCity || resolvedPickup}`;
     } else if (inRoutes || inTravelStates) {
       score += 105;
       matchReason = `Travels to ${resolvedPickup}`;
@@ -412,11 +463,11 @@ export const evaluatePartnerMatch = (
     } else {
       return { matched: false, score: 0, matchReason: '' };
     }
-  } else if (cleanCity) {
-    if (matchesCity(partner, cleanCity)) {
+  } else if (hasAreaQuery) {
+    if (areaHit) {
       score += 120;
-      matchReason = `Covers ${pickupCity}`;
-    } else if (partner.nationwide) {
+      matchReason = `Covers ${primaryAreaLabel}`;
+    } else if (!strictArea && partner.nationwide) {
       score += 50;
       matchReason = 'Nationwide coverage';
     } else {
