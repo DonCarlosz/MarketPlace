@@ -2,11 +2,10 @@ import mongoose from 'mongoose';
 import User from '../models/User.js';
 import Listing from '../models/Listing.js';
 import Report from '../models/Report.js';
-import Conversation from '../models/Conversation.js';
+import Conversation, { buildListingSnapshot } from '../models/Conversation.js';
 import LogisticsPartner from '../models/LogisticsPartner.js';
 import AdminAuditLog from '../models/AdminAuditLog.js';
 import { escapeRegex } from '../utils/sanitize.js';
-import { buildListingSnapshot } from '../utils/listingSnapshot.js';
 import { deleteMediaAsset, deleteMediaAssets } from '../services/mediaStorageService.js';
 import {
   invalidateListingsCache,

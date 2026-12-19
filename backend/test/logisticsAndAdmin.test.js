@@ -175,3 +175,13 @@ test('authorize middleware enforces strict admin-only access on /api/admin', () 
   assert.equal(ok.calledNext, true);
   assert.equal(ok.statusCode, 200);
 });
+
+test('adminRoutes and logisticsRoutes resolve all backend module imports cleanly', async () => {
+  const [adminMod, logisticsMod] = await Promise.all([
+    import('../src/routes/adminRoutes.js'),
+    import('../src/routes/logisticsRoutes.js'),
+  ]);
+  assert.equal(typeof adminMod.default, 'function');
+  assert.equal(typeof logisticsMod.default, 'function');
+});
+

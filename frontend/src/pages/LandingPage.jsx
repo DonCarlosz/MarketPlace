@@ -1077,26 +1077,26 @@ export default function LandingPage() {
  </section>
 
  {/* 7b. Trusted oBuy Logistics Callout Strip */}
- <section className="max-w-7xl mx-auto px-4 sm:px-6 lg:px-8 mt-8 sm:mt-10 w-full">
- <div className="bg-white border border-slate-200 rounded-3xl p-5 sm:p-6 flex flex-col sm:flex-row items-start sm:items-center justify-between gap-4">
- <div className="flex items-start gap-3.5 min-w-0">
- <div className="w-11 h-11 rounded-2xl bg-brand-50 border border-brand-200/80 text-brand-600 flex items-center justify-center shrink-0">
+ <section className="w-full border-t border-slate-200 bg-white mt-8 sm:mt-10">
+ <div className="max-w-7xl mx-auto px-4 sm:px-6 lg:px-8 py-5 sm:py-6 flex flex-col sm:flex-row items-start sm:items-center justify-between gap-4">
+ <div className="flex items-start gap-3 min-w-0">
+ <span className="w-10 h-10 rounded-xl bg-slate-100 border border-slate-200 text-brand-600 flex items-center justify-center shrink-0">
  <Truck className="w-5 h-5" />
- </div>
- <div className="space-y-1 min-w-0">
- <h2 className="text-sm sm:text-base font-black text-slate-900">
- Need a Trusted Delivery Rider or Waybill Agent?
+ </span>
+ <div className="space-y-0.5 min-w-0">
+ <h2 className="text-sm sm:text-base font-bold text-slate-900">
+ Need a Delivery Rider or Waybill Agent?
  </h2>
- <p className="text-xs text-slate-600 leading-relaxed max-w-2xl">
- Call oBuy-vetted local dispatch riders and inter-state delivery agents directly — no middleman fees.
+ <p className="text-xs text-slate-500 leading-relaxed max-w-2xl">
+ Call local dispatch riders and inter-state delivery agents directly — no middleman fees.
  </p>
  </div>
  </div>
  <Link
  to="/logistics"
- className="inline-flex items-center gap-1.5 px-4 py-2.5 rounded-xl bg-slate-900 hover:bg-slate-800 text-white text-xs font-bold transition shrink-0"
+ className="inline-flex items-center gap-1.5 px-4 py-2 rounded-xl bg-brand-600 hover:bg-brand-700 text-white text-xs font-bold transition shrink-0"
  >
- <span>View Trusted Logistics</span>
+ <span>Delivery Directory</span>
  <ArrowRight className="w-3.5 h-3.5" />
  </Link>
  </div>
