@@ -81,13 +81,11 @@ function AuthRouteRedirect({ view }) {
   const navigate = useNavigate();
 
   useEffect(() => {
-    if (user?.role === 'admin') {
-      navigate('/admin', { replace: true });
-      return;
+    if (!user) {
+      openAuthModal(view);
     }
-    openAuthModal(view);
     navigate('/', { replace: true });
-  }, [user?.role, view, openAuthModal, navigate]);
+  }, [user, view, openAuthModal, navigate]);
 
   return null;
 }
