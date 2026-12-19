@@ -37,11 +37,7 @@ import {
   Lock,
   Menu,
   X,
-  Sun,
-  Moon,
 } from 'lucide-react';
-
-const ADMIN_THEME_KEY = 'obuy:admin-theme';
 
 const TABS = [
   { id: 'overview', label: 'Overview', icon: LayoutDashboard },
@@ -59,6 +55,27 @@ const formatDateShort = (val) => {
   return d.toLocaleString('en-NG', { day: 'numeric', month: 'short', hour: 'numeric', minute: '2-digit' });
 };
 
+const t = {
+  page: 'bg-white text-slate-900',
+  surface: 'bg-white',
+  subtleBg: 'bg-slate-50',
+  hoverBg: 'hover:bg-slate-50',
+  border: 'border-slate-200',
+  divide: 'divide-slate-200',
+  heading: 'text-slate-900',
+  body: 'text-slate-700',
+  muted: 'text-slate-500',
+  input:
+    'bg-slate-50 border-slate-200 text-slate-900 placeholder:text-slate-400 focus:bg-white focus:border-brand-500',
+  btnSecondary:
+    'bg-white hover:bg-slate-50 text-slate-800 border border-slate-200',
+  btnGhost: 'text-slate-600 hover:bg-slate-100 hover:text-slate-900',
+  navActive: 'bg-brand-50 text-brand-700 font-bold',
+  navIdle: 'text-slate-600 hover:bg-slate-100 hover:text-slate-900 font-medium',
+  chipActive: 'bg-slate-900 text-white border-slate-900',
+  chipIdle: 'bg-white text-slate-700 border-slate-200 hover:bg-slate-50',
+};
+
 export default function AdminDashboardPage() {
   const { user, loading: authLoading, openAuthModal, logout } = useAuth();
   const { showToast } = useToast();
@@ -66,27 +83,6 @@ export default function AdminDashboardPage() {
 
   const [activeTab, setActiveTab] = useState('overview');
   const [menuOpen, setMenuOpen] = useState(false);
-  // Light is the main default; user can toggle dark mode anytime
-  const [theme, setTheme] = useState(() => {
-    try {
-      return window.localStorage.getItem(ADMIN_THEME_KEY) === 'dark' ? 'dark' : 'light';
-    } catch {
-      return 'light';
-    }
-  });
-  const isDark = theme === 'dark';
-
-  const toggleTheme = () => {
-    setTheme((prev) => {
-      const next = prev === 'dark' ? 'light' : 'dark';
-      try {
-        window.localStorage.setItem(ADMIN_THEME_KEY, next);
-      } catch {
-        /* ignore */
-      }
-      return next;
-    });
-  };
 
   // Close mobile menu on Escape
   useEffect(() => {
@@ -158,49 +154,6 @@ export default function AdminDashboardPage() {
   });
 
   const isAdmin = user?.role === 'admin';
-
-  // Semantic theme tokens matching oBuy's clean light & neutral dark aesthetic
-  const t = isDark
-    ? {
-        page: 'bg-slate-950 text-slate-100',
-        surface: 'bg-slate-950',
-        subtleBg: 'bg-slate-900',
-        hoverBg: 'hover:bg-slate-900',
-        border: 'border-slate-800',
-        divide: 'divide-slate-800',
-        heading: 'text-slate-100',
-        body: 'text-slate-300',
-        muted: 'text-slate-400',
-        input:
-          'bg-slate-900 border-slate-800 text-slate-100 placeholder:text-slate-500 focus:border-brand-500',
-        btnSecondary:
-          'bg-slate-900 hover:bg-slate-800 text-slate-200 border border-slate-800',
-        btnGhost: 'text-slate-300 hover:bg-slate-900 hover:text-white',
-        navActive: 'bg-brand-600/15 text-brand-400 font-bold',
-        navIdle: 'text-slate-300 hover:bg-slate-900 hover:text-white font-medium',
-        chipActive: 'bg-slate-100 text-slate-950 border-slate-100',
-        chipIdle: 'bg-slate-900 text-slate-300 border-slate-800 hover:bg-slate-800',
-      }
-    : {
-        page: 'bg-white text-slate-900',
-        surface: 'bg-white',
-        subtleBg: 'bg-slate-50',
-        hoverBg: 'hover:bg-slate-50',
-        border: 'border-slate-200',
-        divide: 'divide-slate-200',
-        heading: 'text-slate-900',
-        body: 'text-slate-700',
-        muted: 'text-slate-500',
-        input:
-          'bg-slate-50 border-slate-200 text-slate-900 placeholder:text-slate-400 focus:bg-white focus:border-brand-500',
-        btnSecondary:
-          'bg-white hover:bg-slate-50 text-slate-800 border border-slate-200',
-        btnGhost: 'text-slate-600 hover:bg-slate-100 hover:text-slate-900',
-        navActive: 'bg-brand-50 text-brand-700 font-bold',
-        navIdle: 'text-slate-600 hover:bg-slate-100 hover:text-slate-900 font-medium',
-        chipActive: 'bg-slate-900 text-white border-slate-900',
-        chipIdle: 'bg-white text-slate-700 border-slate-200 hover:bg-slate-50',
-      };
 
   // Fetchers
   const fetchOverview = useCallback(async () => {
@@ -629,17 +582,8 @@ export default function AdminDashboardPage() {
       >
         <div className="max-w-7xl mx-auto px-4 sm:px-6 lg:px-8 h-14 flex items-center justify-between gap-3">
           <div className="flex items-center gap-2.5 min-w-0">
-            <button
-              type="button"
-              onClick={() => setMenuOpen(true)}
-              className={`lg:hidden p-2 -ml-1.5 rounded-xl transition cursor-pointer ${t.btnGhost}`}
-              aria-label="Open admin menu"
-            >
-              <Menu className="w-5 h-5" />
-            </button>
-
             <Link to="/admin" onClick={() => selectTab('overview')} className="flex items-center shrink-0">
-              <BrandLogo variant={isDark ? 'inverse' : 'default'} size="sm" />
+              <BrandLogo variant="default" size="sm" />
             </Link>
 
             <span className={`text-sm font-light select-none ${t.muted}`}>/</span>
@@ -649,16 +593,6 @@ export default function AdminDashboardPage() {
           </div>
 
           <div className="flex items-center gap-1.5 shrink-0">
-            <button
-              type="button"
-              onClick={toggleTheme}
-              className={`p-2 rounded-xl transition cursor-pointer ${t.btnGhost}`}
-              title={isDark ? 'Switch to light mode' : 'Switch to dark mode'}
-              aria-label={isDark ? 'Switch to light mode' : 'Switch to dark mode'}
-            >
-              {isDark ? <Sun className="w-4 h-4 text-brand-400" /> : <Moon className="w-4 h-4" />}
-            </button>
-
             <Link
               to="/market"
               className={`hidden sm:inline-flex items-center gap-1.5 px-3 py-1.5 rounded-xl text-xs font-bold transition ${t.btnSecondary}`}
@@ -666,6 +600,15 @@ export default function AdminDashboardPage() {
               <Store className="w-3.5 h-3.5 text-brand-600" />
               <span>Market</span>
             </Link>
+
+            <button
+              type="button"
+              onClick={() => setMenuOpen(true)}
+              className={`lg:hidden p-2 -mr-1.5 rounded-xl transition cursor-pointer ${t.btnGhost}`}
+              aria-label="Open admin menu"
+            >
+              <Menu className="w-5 h-5" />
+            </button>
           </div>
         </div>
       </header>
@@ -680,11 +623,11 @@ export default function AdminDashboardPage() {
               onClick={() => setMenuOpen(false)}
             />
             <aside
-              className={`fixed top-0 left-0 bottom-0 w-72 max-w-[82vw] border-r p-4 flex flex-col z-[10000] overflow-y-auto ${t.surface} ${t.border}`}
+              className={`fixed top-0 right-0 bottom-0 w-72 max-w-[82vw] border-l p-4 flex flex-col z-[10000] overflow-y-auto ${t.surface} ${t.border}`}
               style={{ paddingTop: 'max(1rem, env(safe-area-inset-top, 0px))' }}
             >
               <div className={`flex items-center justify-between pb-3 mb-4 border-b ${t.border}`}>
-                <BrandLogo variant={isDark ? 'inverse' : 'default'} size="sm" />
+                <BrandLogo variant="default" size="sm" />
                 <button
                   type="button"
                   onClick={() => setMenuOpen(false)}
