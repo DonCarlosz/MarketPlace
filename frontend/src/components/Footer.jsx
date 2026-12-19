@@ -22,6 +22,7 @@ export default function Footer() {
         { label: 'Second-Hand Goods', to: '/market?mode=second-hand' },
         { label: 'Brand-New Items', to: '/market?mode=new' },
         { label: 'Local Handwork & Services', to: '/market?mode=service' },
+        { label: 'Trusted Logistics', to: '/logistics' },
         { label: 'Saved Wishlist', to: '/favorites' },
       ],
     },

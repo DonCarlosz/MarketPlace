@@ -18,6 +18,7 @@ import PhotoLightbox from '../components/PhotoLightbox';
 import ResponsiveSheet from '../components/ResponsiveSheet';
 import { hapticTap } from '../utils/haptics';
 import MarkSoldSheet from '../components/MarkSoldSheet';
+import LogisticsMatchSheet from '../components/logistics/LogisticsMatchSheet';
 import SafetyLangToggle from '../components/SafetyLangToggle';
 import useSafetyLang from '../hooks/useSafetyLang';
 import { safetyCopy, safetyTipsFor } from '../utils/safetyCopy';
@@ -51,6 +52,7 @@ import {
  Link2,
  Loader2,
  Layers,
+ Truck,
 } from 'lucide-react';
 
 export default function ListingDetailPage() {
@@ -98,6 +100,8 @@ export default function ListingDetailPage() {
  const [shareSheetOpen, setShareSheetOpen] = useState(false);
  const [cardBusy, setCardBusy] = useState(false);
  const [markSoldOpen, setMarkSoldOpen] = useState(false);
+ const [logisticsSheetOpen, setLogisticsSheetOpen] = useState(false);
+ const [logisticsMeta, setLogisticsMeta] = useState(null);
  const [safetyLang] = useSafetyLang();
  const sc = safetyCopy(safetyLang);
  const [searchParams, setSearchParams] = useSearchParams();
@@ -113,6 +117,36 @@ export default function ListingDetailPage() {
  if (shareTimerRef.current) clearTimeout(shareTimerRef.current);
  };
  }, []);
+
+ // Fetch matched trusted logistics count for physical goods (independent of seller toggles)
+ useEffect(() => {
+ if (!listing?._id || !isPhysicalMode(listing.mode)) {
+ setLogisticsMeta(null);
+ return;
+ }
+ let cancelled = false;
+ API.get('/logistics/match', {
+ params: {
+ pickupState: listing.location?.state || '',
+ pickupCity: listing.location?.city || '',
+ limit: 1,
+ },
+ })
+ .then((res) => {
+ if (cancelled) return;
+ if (res.data?.success) {
+ setLogisticsMeta({
+ enabled: res.data.enabled !== false,
+ matchedCount: res.data.total || 0,
+ totalGlobal: res.data.totalActiveGlobal || 0,
+ });
+ }
+ })
+ .catch(() => {});
+ return () => {
+ cancelled = true;
+ };
+ }, [listing?._id, listing?.mode, listing?.location?.state, listing?.location?.city]);
 
  // Deep link from chat "Report an issue": /listing/:id?report=1 opens the report sheet once
  useEffect(() => {
@@ -726,8 +760,8 @@ export default function ListingDetailPage() {
  <MessageCircle className="w-4 h-4" />
  <span>
  {listing.mode === 'service'
- ? 'Message Provider to Book'
- : 'Message Seller to Meet'}
+ ? 'Message Provider'
+ : 'Message Seller'}
  </span>
  </button>
 
@@ -920,6 +954,37 @@ export default function ListingDetailPage() {
  </p>
  )}
  </section>
+
+ {/* Trusted Logistics Band (all physical goods, independent of seller toggles, hidden on services) */}
+ {isPhysicalMode(listing.mode) && logisticsMeta?.enabled && (
+ <section className="bg-white border-y border-slate-200 lg:border lg:rounded-2xl mt-2 lg:mt-0 px-4 sm:px-5 py-3.5">
+ <div className="flex items-center justify-between gap-3">
+ <div className="flex items-center gap-2.5 min-w-0">
+ <span className="w-9 h-9 rounded-xl bg-brand-50 border border-brand-200/80 text-brand-600 flex items-center justify-center shrink-0">
+ <Truck className="w-4 h-4" />
+ </span>
+ <div className="min-w-0">
+ <p className="text-xs font-black text-slate-900 truncate">Need Trusted Delivery?</p>
+ <p className="text-[11px] text-slate-500 truncate">
+ {logisticsMeta.matchedCount > 0
+ ? `${logisticsMeta.matchedCount} vetted agent${logisticsMeta.matchedCount === 1 ? '' : 's'} covering ${listing.location?.city || listing.location?.state || 'this area'}`
+ : 'Call oBuy vetted local or inter-state delivery agents'}
+ </p>
+ </div>
+ </div>
+ <button
+ type="button"
+ onClick={() => {
+ hapticTap();
+ setLogisticsSheetOpen(true);
+ }}
+ className="px-3 py-1.5 rounded-xl bg-slate-900 hover:bg-slate-800 text-white text-[11px] font-bold transition shrink-0 cursor-pointer"
+ >
+ View Agents
+ </button>
+ </div>
+ </section>
+ )}
 
  {/* Inspect Before You Pay Band (honest guidance, no escrow promise) */}
  <section className="bg-emerald-50/80 border-y border-emerald-200/80 lg:border lg:rounded-2xl mt-2 lg:mt-0 px-4 sm:px-5 py-4 space-y-2">
@@ -1373,6 +1438,14 @@ export default function ListingDetailPage() {
  </form>
  )}
  </ResponsiveSheet>
+
+ <LogisticsMatchSheet
+ open={logisticsSheetOpen}
+ onClose={() => setLogisticsSheetOpen(false)}
+ pickupState={listing?.location?.state || ''}
+ pickupCity={listing?.location?.city || ''}
+ itemTitle={listing?.title || ''}
+ />
  </div>
  );
 }

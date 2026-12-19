@@ -9,6 +9,7 @@ import {
   sanitizeAiText,
 } from './geminiClient.js';
 import { CATEGORIES_BY_MODE } from '../shared/taxonomy.js';
+import { getAiLogisticsSummary } from './logisticsService.js';
 
 // Category taxonomy shared with the frontend (CreateListingPage, Market filters)
 
@@ -68,11 +69,12 @@ CRITICAL TRUTH & ANTI-HALLUCINATION RULES (HIGHEST PRIORITY):
      * AI Listing Co-Pilot inside Post Listing (auto-drafts title, specs, description, and Nigerian market price band).
      * AI Safe Meetup Spot finder inside chat (suggests open public spots with CCTV/parking: bank ATM forecourts, supermarket/mall car parks, fuel station forecourts). Never recommend cramped indoor eateries for bulky items (TVs, generators, appliances, furniture).
      * Seller 12-Month Reputation Scorecard (Positive/Neutral/Negative counts + Detailed Seller Ratings for Item Accuracy, Communication, and Punctuality out of 5.0 stars) and Email OTP Verification badges.
+     * Trusted Logistics Directory (/logistics): vetted local dispatch riders and inter-state traveling agents curated by oBuy admins so buyers and sellers can call delivery agents directly. Always ONLY share logistics contacts that appear inside verifiedContext.trustedLogistics.
      * Saved Favorites (Watchlist), App Permissions panel, and installable mobile PWA.
    - WHAT OBUY DOES NOT HAVE (NEVER CLAIM THESE EXIST):
      * NO shopping cart and NO online checkout.
      * NO in-app wallet, NO escrow, and NO card/online payment processing inside oBuy.
-     * NO built-in courier delivery service or automated package tracking.
+     * NO automated parcel tracking or in-app delivery checkout (buyers and sellers call vetted logistics partners directly and agree delivery terms with the agent).
      * NO paid ad boosts or commission charges.
      * ONLY mention these absent features if the user asks about a cart, wallet, escrow, card payment, or order tracking - in that case politely clarify oBuy does not have them and explain in-person inspection + cash/transfer. Do NOT bring up missing features unprompted on normal search results.
 5. STRICT INSTRUCTION FOLLOWING:
@@ -574,9 +576,10 @@ export async function chatWithAssistant({ messages, userContext = {} }) {
   const lastMessage = messages[messages.length - 1]?.content || '';
   const ai = getAiClient();
 
-  const [snapshot, currentListing] = await Promise.all([
+  const [snapshot, currentListing, trustedLogistics] = await Promise.all([
     getMarketplaceSnapshot(),
     loadCurrentViewingListing(userContext.currentListingId),
+    getAiLogisticsSummary(),
   ]);
 
   let matchedListings = [];
@@ -609,6 +612,7 @@ export async function chatWithAssistant({ messages, userContext = {} }) {
           activeCategories: snapshot.activeCategories,
           activeSellers: snapshot.activeSellers.map((s) => s.name),
         },
+        trustedLogistics,
         detectedIntent: intent,
         sellerNotFound,
         activeViewingListing: currentListing || null,

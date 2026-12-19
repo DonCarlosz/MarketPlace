@@ -3,6 +3,8 @@ import Conversation, { buildThreadKey, buildListingSnapshot } from '../models/Co
 import Message from '../models/Message.js';
 import Listing from '../models/Listing.js';
 import User from '../models/User.js';
+import LogisticsPartner from '../models/LogisticsPartner.js';
+import { buildLogisticsCardSnapshot } from '../services/logisticsService.js';
 import { getSmartSafeMeetupSpots } from '../services/safePlacesService.js';
 import { sendPushToUser } from '../services/pushService.js';
 import { deleteMediaAssets, isTrustedVoiceUrl } from '../services/mediaStorageService.js';
@@ -715,11 +717,11 @@ export const getMessages = async (req, res, next) => {
 // @route   POST /api/chat/conversations/:id/messages
 export const sendMessage = async (req, res, next) => {
   try {
-    let { content, text, messageType = 'text', offer, meetup, voice, replyToId, clientTempId } = req.body;
+    let { content, text, messageType = 'text', offer, meetup, voice, partnerId, replyToId, clientTempId } = req.body;
     content = typeof content === 'string' ? content : typeof text === 'string' ? text : '';
     const conversationId = req.params.id;
 
-    const validMessageTypes = ['text', 'offer', 'meetup_proposal', 'voice'];
+    const validMessageTypes = ['text', 'offer', 'meetup_proposal', 'voice', 'logistics_card'];
     if (!validMessageTypes.includes(messageType)) {
       messageType = 'text';
     }
@@ -760,6 +762,7 @@ export const sendMessage = async (req, res, next) => {
     // Enforce real offer rules (active listing, acceptsOffers & minimumOfferPrice)
     let cleanOffer = undefined;
     let cleanVoice = undefined;
+    let cleanLogisticsCard = undefined;
     if (messageType === 'offer') {
       const amount = Number(offer?.amount);
       if (!Number.isFinite(amount) || amount <= 0) {
@@ -825,6 +828,24 @@ export const sendMessage = async (req, res, next) => {
         playedBy: [],
       };
       content = `Voice message (${Math.floor(duration / 60)}:${String(duration % 60).padStart(2, '0')})`;
+    } else if (messageType === 'logistics_card') {
+      // Server-hydrate from active LogisticsPartner so users cannot forge fake vetted contacts
+      const targetPartnerId = String(partnerId || req.body?.logisticsCard?.partnerId || '').trim();
+      if (!mongoose.Types.ObjectId.isValid(targetPartnerId)) {
+        return res.status(400).json({
+          success: false,
+          message: 'A valid oBuy vetted logistics partner ID is required.',
+        });
+      }
+      const partnerDoc = await LogisticsPartner.findOne({ _id: targetPartnerId, isActive: true }).lean();
+      if (!partnerDoc) {
+        return res.status(404).json({
+          success: false,
+          message: 'This logistics agent is no longer active on oBuy.',
+        });
+      }
+      cleanLogisticsCard = buildLogisticsCardSnapshot(partnerDoc);
+      content = `Trusted Logistics Agent: ${cleanLogisticsCard.name} (${cleanLogisticsCard.baseCity || cleanLogisticsCard.baseState}) - ${cleanLogisticsCard.phone}`;
     }
 
     if (!content || !content.trim()) {
@@ -953,7 +974,9 @@ export const sendMessage = async (req, res, next) => {
               ? `Price Offer: ₦${Number(targetMsg.offer?.amount || 0).toLocaleString()}`
               : targetMsg.messageType === 'meetup_proposal'
                 ? `Meetup: ${targetMsg.meetup?.spotName || 'Safe Public Spot'}`
-                : (targetMsg.content || '').slice(0, 160);
+                : targetMsg.messageType === 'logistics_card'
+                  ? `Logistics: ${targetMsg.logisticsCard?.name || 'Trusted Agent'}`
+                  : (targetMsg.content || '').slice(0, 160);
 
         cleanReplyTo = {
           messageId: targetMsg._id,
@@ -985,6 +1008,7 @@ export const sendMessage = async (req, res, next) => {
         offer: cleanOffer,
         meetup: messageType === 'meetup_proposal' ? meetup : undefined,
         voice: cleanVoice,
+        logisticsCard: cleanLogisticsCard,
         replyTo: cleanReplyTo,
         deliveredTo: initialDeliveredTo,
         readBy: [req.user._id],

@@ -9,6 +9,7 @@ import { transcodeVoiceToMp3, detectSilentAudio } from '../utils/audioTranscode.
 import { uploadImageAsset, uploadAudioAsset, deleteMediaAssets } from '../services/mediaStorageService.js';
 import Listing from '../models/Listing.js';
 import User from '../models/User.js';
+import LogisticsPartner from '../models/LogisticsPartner.js';
 
 const router = express.Router();
 
@@ -292,12 +293,13 @@ router.delete('/', protect, uploadLimiter, async (req, res) => {
       return res.json({ success: true, deletedCount: 0 });
     }
 
-    // Never purge a photo still referenced by any saved listing or user profile
-    const [usedByListings, usedByUsers] = await Promise.all([
+    // Never purge a photo still referenced by any saved listing, user profile, or logistics partner
+    const [usedByListings, usedByUsers, usedByLogistics] = await Promise.all([
       Listing.find({ 'images.url': { $in: urls } }).select('images.url').lean(),
       User.find({ $or: [{ avatar: { $in: urls } }, { coverImage: { $in: urls } }] })
         .select('avatar coverImage')
         .lean(),
+      LogisticsPartner.find({ avatar: { $in: urls } }).select('avatar').lean(),
     ]);
 
     const inUse = new Set();
@@ -309,6 +311,9 @@ router.delete('/', protect, uploadLimiter, async (req, res) => {
     usedByUsers.forEach((u) => {
       if (u.avatar) inUse.add(u.avatar);
       if (u.coverImage) inUse.add(u.coverImage);
+    });
+    usedByLogistics.forEach((p) => {
+      if (p.avatar) inUse.add(p.avatar);
     });
 
     const orphans = urls.filter((u) => !inUse.has(u));

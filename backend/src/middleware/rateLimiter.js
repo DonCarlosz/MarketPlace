@@ -169,3 +169,30 @@ export const pushTestLimiter = rateLimit({
     message: 'Too many test push requests. Please wait a few minutes.',
   },
 });
+
+// Admin control plane limiter (generous for interactive CMS work, bounded against abuse)
+export const adminLimiter = rateLimit({
+  windowMs: 15 * 60 * 1000,
+  max: 300,
+  keyGenerator: userOrIpKey,
+  standardHeaders: true,
+  legacyHeaders: false,
+  message: {
+    success: false,
+    message: 'Admin rate limit reached. Please wait a moment.',
+  },
+});
+
+// Public logistics contact click counter limiter (prevents click-count inflation)
+export const logisticsClickLimiter = rateLimit({
+  windowMs: 15 * 60 * 1000,
+  max: 60,
+  keyGenerator: userOrIpKey,
+  standardHeaders: true,
+  legacyHeaders: false,
+  message: {
+    success: false,
+    message: 'Too many requests. Please try again shortly.',
+  },
+});
+

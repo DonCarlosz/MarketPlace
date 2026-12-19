@@ -39,6 +39,8 @@ const loadCreateListingPage = () => import('./pages/CreateListingPage');
 const loadChatPage = () => import('./pages/ChatPage');
 const loadProfilePage = () => import('./pages/ProfilePage');
 const loadFavoritesPage = () => import('./pages/FavoritesPage');
+const loadLogisticsPage = () => import('./pages/LogisticsPage');
+const loadAdminDashboardPage = () => import('./pages/AdminDashboardPage');
 
 const LandingPage = lazy(loadLandingPage);
 const HomePage = lazy(loadHomePage);
@@ -47,6 +49,8 @@ const CreateListingPage = lazy(loadCreateListingPage);
 const ChatPage = lazy(loadChatPage);
 const ProfilePage = lazy(loadProfilePage);
 const FavoritesPage = lazy(loadFavoritesPage);
+const LogisticsPage = lazy(loadLogisticsPage);
+const AdminDashboardPage = lazy(loadAdminDashboardPage);
 
 // Native Shimmer Skeleton Loader (replaces generic spinning wheel)
 function PageLoader() {
@@ -73,13 +77,17 @@ function PageLoader() {
 }
 
 function AuthRouteRedirect({ view }) {
-  const { openAuthModal } = useAuth();
+  const { user, openAuthModal } = useAuth();
   const navigate = useNavigate();
 
   useEffect(() => {
+    if (user?.role === 'admin') {
+      navigate('/admin', { replace: true });
+      return;
+    }
     openAuthModal(view);
     navigate('/', { replace: true });
-  }, [view, openAuthModal, navigate]);
+  }, [user?.role, view, openAuthModal, navigate]);
 
   return null;
 }
@@ -218,6 +226,7 @@ function AppContent() {
   const location = useLocation();
   const navType = useNavigationType();
   const isChatRoute = location.pathname.startsWith('/messages');
+  const isAdminRoute = location.pathname.startsWith('/admin');
   const isDetailRoute = isDetailStackRoute(location.pathname);
 
   // Gentle bandwidth-aware prefetch of the 2 primary next routes only after initial content settles
@@ -249,6 +258,8 @@ function AppContent() {
       <Routes>
         <Route path="/" element={<LandingPage />} />
         <Route path="/market" element={<HomePage />} />
+        <Route path="/logistics" element={<LogisticsPage />} />
+        <Route path="/admin" element={<AdminDashboardPage />} />
         <Route path="/listing/:id" element={<ListingDetailPage />} />
         <Route path="/create" element={<CreateListingPage />} />
         <Route path="/edit/:id" element={<CreateListingPage />} />
@@ -268,12 +279,14 @@ function AppContent() {
   return (
     <div
       className={`flex flex-col text-slate-900 font-sans w-full max-w-full overflow-x-clip ${
-        isChatRoute
-          ? 'fixed inset-0 bg-white overflow-hidden pb-[calc(4rem+env(safe-area-inset-bottom,0px))] sm:pb-0'
-          : 'min-h-[100dvh] bg-slate-50 pb-[calc(4.5rem+env(safe-area-inset-bottom,0px))] sm:pb-0'
+        isAdminRoute
+          ? 'min-h-[100dvh] bg-slate-50'
+          : isChatRoute
+            ? 'fixed inset-0 bg-white overflow-hidden pb-[calc(4rem+env(safe-area-inset-bottom,0px))] sm:pb-0'
+            : 'min-h-[100dvh] bg-slate-50 pb-[calc(4.5rem+env(safe-area-inset-bottom,0px))] sm:pb-0'
       }`}
     >
-      <Navbar />
+      {!isAdminRoute && <Navbar />}
       <OfflineBanner />
       {isAuthModalOpen && (
         <Suspense fallback={null}>
@@ -295,12 +308,14 @@ function AppContent() {
           routeElement
         )}
       </div>
-      {!isChatRoute && <Footer />}
-      <BottomNav />
-      <Suspense fallback={null}>
-        <AIAssistantDrawer />
-        <IOSInstallModal />
-      </Suspense>
+      {!isChatRoute && !isAdminRoute && <Footer />}
+      {!isAdminRoute && <BottomNav />}
+      {!isAdminRoute && (
+        <Suspense fallback={null}>
+          <AIAssistantDrawer />
+          <IOSInstallModal />
+        </Suspense>
+      )}
     </div>
   );
 }

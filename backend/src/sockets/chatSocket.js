@@ -8,8 +8,8 @@ const resolveTokenAuth = async (token) => {
   const decoded = verifyAccessToken(token);
   const userId = decoded.id?.toString();
   if (!userId) throw new Error('unauthorized');
-  const user = await User.findById(userId).select('tokenVersion').lean();
-  if (!user || isTokenVersionStale(decoded, user)) throw new Error('unauthorized');
+  const user = await User.findById(userId).select('tokenVersion isSuspended').lean();
+  if (!user || user.isSuspended || isTokenVersionStale(decoded, user)) throw new Error('unauthorized');
   const expMs = typeof decoded.exp === 'number' ? decoded.exp * 1000 : null;
   return { userId, expMs };
 };

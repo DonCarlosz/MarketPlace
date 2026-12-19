@@ -98,8 +98,16 @@ export const rotateRefreshToken = async (token, now = Date.now()) => {
     throw new RefreshError(403, 'Invalid or expired refresh token. Please log in again.');
   }
 
-  const user = await User.findById(decoded.id).select('refreshTokens tokenVersion');
+  const user = await User.findById(decoded.id).select('refreshTokens tokenVersion isSuspended suspendedReason');
   if (!user) throw new RefreshError(401, 'User no longer exists');
+  if (user.isSuspended) {
+    throw new RefreshError(
+      403,
+      user.suspendedReason
+        ? `Your account has been suspended: ${user.suspendedReason}`
+        : 'Your account has been suspended. Please contact oBuy support.'
+    );
+  }
   if (isTokenVersionStale(decoded, user)) {
     throw new RefreshError(403, 'Session has been revoked. Please log in again.');
   }

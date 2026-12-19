@@ -24,6 +24,8 @@ import {
   UserPlus,
   Download,
   SlidersHorizontal,
+  Truck,
+  ShieldCheck,
 } from 'lucide-react';
 
 export default function Navbar() {
@@ -41,9 +43,11 @@ export default function Navbar() {
 
   const isHomeRoute = location.pathname === '/';
   const isMarketRoute = location.pathname === '/market';
+  const isLogisticsRoute = location.pathname.startsWith('/logistics');
   const isMessagesRoute = location.pathname.startsWith('/messages');
   const isFavoritesRoute = location.pathname === '/favorites';
   const isProfileRoute = location.pathname.startsWith('/profile');
+  const isAdminUser = user?.role === 'admin';
 
   // Close menus on route change
   useEffect(() => {
@@ -101,8 +105,8 @@ export default function Navbar() {
             </Link>
           </div>
 
-          {/* Desktop Center Area: Explore Market Nav Button (lg+) */}
-          <div className="hidden lg:flex items-center justify-center">
+          {/* Desktop Center Area: Explore Market & Logistics Nav Buttons (lg+) */}
+          <div className="hidden lg:flex items-center justify-center gap-2">
             <Link
               to="/market"
               className={`inline-flex items-center gap-1.5 text-xs sm:text-sm font-bold px-3.5 py-1.5 rounded-xl transition-colors border ${
@@ -113,6 +117,17 @@ export default function Navbar() {
             >
               <Compass className="w-4 h-4 text-blue-500 shrink-0" />
               <span>Explore Market</span>
+            </Link>
+            <Link
+              to="/logistics"
+              className={`inline-flex items-center gap-1.5 text-xs sm:text-sm font-bold px-3.5 py-1.5 rounded-xl transition-colors border ${
+                isLogisticsRoute
+                  ? 'bg-brand-50 text-brand-700 border-brand-200'
+                  : 'bg-slate-50 text-slate-700 hover:text-slate-900 hover:bg-slate-100 border-slate-200/80'
+              }`}
+            >
+              <Truck className="w-4 h-4 text-brand-600 shrink-0" />
+              <span>Logistics</span>
             </Link>
           </div>
 
@@ -189,6 +204,16 @@ export default function Navbar() {
                           <p className="text-xs font-bold text-slate-800 truncate">{user.name}</p>
                           <p className="text-[10px] text-slate-500 truncate">{user.email}</p>
                         </div>
+                        {isAdminUser && (
+                          <Link
+                            to="/admin"
+                            onClick={() => setDropdownOpen(false)}
+                            className="flex items-center gap-2 px-4 py-2 text-xs text-brand-700 bg-brand-50/70 hover:bg-brand-50 font-bold border-b border-slate-100"
+                          >
+                            <ShieldCheck className="w-4 h-4 text-brand-600" />
+                            Admin Dashboard
+                          </Link>
+                        )}
                         <Link
                           to="/profile"
                           onClick={() => setDropdownOpen(false)}
@@ -258,7 +283,31 @@ export default function Navbar() {
           </div>
 
           {/* Mobile & Tablet Top Header (< lg): Clean top bar (mobile relies on BottomNav; tablet sm..lg keeps menu button) */}
-          <div className="flex lg:hidden items-center gap-2">
+          <div className="flex lg:hidden items-center gap-1.5 sm:gap-2">
+            <Link
+              to="/logistics"
+              className={`inline-flex items-center gap-1 px-2.5 py-1.5 rounded-xl text-[11px] font-bold border transition-colors whitespace-nowrap ${
+                isLogisticsRoute
+                  ? 'bg-brand-50 text-brand-700 border-brand-200'
+                  : 'text-slate-700 bg-slate-100 border-slate-200 hover:bg-slate-200'
+              }`}
+              title="Trusted Logistics"
+            >
+              <Truck className="w-3.5 h-3.5 text-brand-600 shrink-0" />
+              <span>Delivery</span>
+            </Link>
+
+            {isAdminUser && (
+              <Link
+                to="/admin"
+                className="inline-flex items-center gap-1 px-2.5 py-1.5 rounded-xl text-[11px] font-bold text-white bg-slate-900 hover:bg-slate-800 transition-colors whitespace-nowrap"
+                title="Admin Dashboard"
+              >
+                <ShieldCheck className="w-3.5 h-3.5 text-brand-400 shrink-0" />
+                <span>Admin</span>
+              </Link>
+            )}
+
             {!isInstalled && (
               <button
                 type="button"
@@ -373,6 +422,30 @@ export default function Navbar() {
                     <Store className="w-5 h-5 text-slate-500 shrink-0" />
                     <span>Explore oBuy</span>
                   </Link>
+
+                  <Link
+                    to="/logistics"
+                    onClick={() => setMobileMenuOpen(false)}
+                    className={`flex items-center gap-3.5 px-4 py-3 rounded-2xl text-[15px] transition-colors ${
+                      isLogisticsRoute
+                        ? 'bg-brand-50 text-brand-700 font-bold'
+                        : 'text-slate-700 hover:bg-slate-50 font-semibold'
+                    }`}
+                  >
+                    <Truck className="w-5 h-5 text-brand-600 shrink-0" />
+                    <span>Trusted Logistics</span>
+                  </Link>
+
+                  {isAdminUser && (
+                    <Link
+                      to="/admin"
+                      onClick={() => setMobileMenuOpen(false)}
+                      className="flex items-center gap-3.5 px-4 py-3 rounded-2xl text-[15px] font-bold bg-slate-900 text-white hover:bg-slate-800 transition-colors"
+                    >
+                      <ShieldCheck className="w-5 h-5 text-brand-400 shrink-0" />
+                      <span>Admin Dashboard</span>
+                    </Link>
+                  )}
 
                   <button
                     type="button"

@@ -27,6 +27,8 @@ import aiRoutes from './routes/aiRoutes.js';
 import notificationRoutes from './routes/notificationRoutes.js';
 import seoRoutes from './routes/seoRoutes.js';
 import savedSearchRoutes from './routes/savedSearchRoutes.js';
+import logisticsRoutes from './routes/logisticsRoutes.js';
+import adminRoutes from './routes/adminRoutes.js';
 import { startBackgroundJobs } from './jobs/backgroundJobs.js';
 
 const __filename = fileURLToPath(import.meta.url);
@@ -204,6 +206,8 @@ app.use('/api/upload', uploadRoutes);
 app.use('/api/ai', aiRoutes);
 app.use('/api/notifications', notificationRoutes);
 app.use('/api/saved-searches', savedSearchRoutes);
+app.use('/api/logistics', logisticsRoutes);
+app.use('/api/admin', adminRoutes);
 
 // Error Handling Middlewares
 app.use(notFound);

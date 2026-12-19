@@ -43,6 +43,20 @@ const reportSchema = new mongoose.Schema(
       type: String,
       default: '',
     },
+    resolvedBy: {
+      type: mongoose.Schema.Types.ObjectId,
+      ref: 'User',
+      default: null,
+    },
+    resolvedAt: {
+      type: Date,
+      default: null,
+    },
+    actionTaken: {
+      type: String,
+      enum: ['none', 'listing_paused', 'listing_deleted', 'user_suspended', 'warning_noted'],
+      default: 'none',
+    },
   },
   {
     timestamps: true,

@@ -21,7 +21,7 @@ const messageSchema = new mongoose.Schema(
     },
     messageType: {
       type: String,
-      enum: ['text', 'offer', 'meetup_proposal', 'voice', 'system'],
+      enum: ['text', 'offer', 'meetup_proposal', 'voice', 'system', 'logistics_card'],
       default: 'text',
     },
     offer: {
@@ -88,6 +88,28 @@ const messageSchema = new mongoose.Schema(
             ],
             default: undefined,
           },
+        },
+        { _id: false }
+      ),
+      default: undefined,
+    },
+    // Server-hydrated snapshot of a vetted oBuy logistics partner shared into a chat
+    logisticsCard: {
+      type: new mongoose.Schema(
+        {
+          partnerId: { type: mongoose.Schema.Types.ObjectId, ref: 'LogisticsPartner', default: null },
+          name: { type: String, default: '' },
+          contactPerson: { type: String, default: '' },
+          badgeLabel: { type: String, default: 'oBuy Vetted' },
+          serviceScope: { type: String, enum: ['local', 'interstate', 'both'], default: 'local' },
+          baseState: { type: String, default: '' },
+          baseCity: { type: String, default: '' },
+          phone: { type: String, default: '' },
+          secondaryPhone: { type: String, default: '' },
+          whatsapp: { type: String, default: '' },
+          officeAddress: { type: String, default: '' },
+          priceGuide: { type: String, default: '' },
+          vehicleTypes: { type: [String], default: [] },
         },
         { _id: false }
       ),

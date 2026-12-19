@@ -150,6 +150,14 @@ export const getMessagePreview = (msg) => {
       label: msg.meetup?.spotName ? `Meetup: ${msg.meetup.spotName}` : 'Safe meetup spot',
     };
   }
+  if (msg.messageType === 'logistics_card') {
+    return {
+      type: 'logistics',
+      label: msg.logisticsCard?.name
+        ? `Logistics: ${msg.logisticsCard.name}`
+        : 'Trusted logistics agent',
+    };
+  }
   return { type: msg.messageType || 'text', label: msg.content || 'New message' };
 };
 

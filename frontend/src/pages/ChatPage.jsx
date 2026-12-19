@@ -25,6 +25,7 @@ import MessageTicks from '../components/chat/MessageTicks';
 import MessageActionSheet from '../components/chat/MessageActionSheet';
 import ListingStatusChip from '../components/chat/ListingStatusChip';
 import ListingThumb from '../components/chat/ListingThumb';
+import LogisticsMatchSheet from '../components/logistics/LogisticsMatchSheet';
 import SafetyLangToggle from '../components/SafetyLangToggle';
 import useSafetyLang from '../hooks/useSafetyLang';
 import { safetyCopy, chatFlagText } from '../utils/safetyCopy';
@@ -94,6 +95,8 @@ import {
   Clock,
   Copy,
   Flag,
+  Truck,
+  Phone,
 } from 'lucide-react';
 
 const DRAFTS_STORAGE_KEY = 'obuy_chat_drafts_v1';
@@ -310,6 +313,8 @@ export default function ChatPage() {
  // Safe Meetup Spot Preset Modal State
  const [meetupModalOpen, setMeetupModalOpen] = useState(false);
  const [meetupSubmitting, setMeetupSubmitting] = useState(false);
+ const [logisticsSheetOpen, setLogisticsSheetOpen] = useState(false);
+ const [sharingLogistics, setSharingLogistics] = useState(false);
  const [meetupWhen, setMeetupWhen] = useState('');
  const [meetupBusyId, setMeetupBusyId] = useState(null);
  const [shareMeetupMsg, setShareMeetupMsg] = useState(null);
@@ -2960,6 +2965,53 @@ export default function ChatPage() {
  }
  };
 
+ // Share an oBuy-vetted Logistics Partner card directly into the active chat
+ const handleShareLogisticsToChat = async (partner) => {
+ if (!partner?._id || !activeConvId || isSelfConversation || sharingLogistics) return;
+ const rawConvId = activeConvId;
+ setSharingLogistics(true);
+ try {
+ const convId = isDraftConvId(rawConvId) ? await ensureRealConversation(rawConvId) : rawConvId;
+ const res = await API.post(`/chat/conversations/${convId}/messages`, {
+ messageType: 'logistics_card',
+ partnerId: partner._id,
+ });
+ if (res.data?.success && res.data.message) {
+ const realMsg = res.data.message;
+ if (currentUserIdRef.current) {
+ applyLiveMessageToCache(currentUserIdRef.current, { ...realMsg, conversation: convId });
+ }
+ if (String(activeConvIdRef.current || '') === String(convId)) {
+ setMessages((prev) => {
+ if (prev.some((m) => m._id === realMsg._id)) return prev;
+ return [...prev, realMsg];
+ });
+ }
+ setConversations((prev) =>
+ sortConversations(
+ prev.map((c) =>
+ String(c._id) === String(convId)
+ ? {
+ ...c,
+ status: res.data.conversationStatus || c.status,
+ senderMessageCount: res.data.senderMessageCount ?? (c.senderMessageCount || 0) + 1,
+ lastMessage: realMsg,
+ lastMessageAt: realMsg.createdAt || new Date().toISOString(),
+ }
+ : c
+ )
+ )
+ );
+ setLogisticsSheetOpen(false);
+ showToast(`Shared ${partner.name} to chat.`, 'success');
+ }
+ } catch (err) {
+ showToast(err.response?.data?.message || err.message || 'Failed to share logistics agent.', 'error');
+ } finally {
+ setSharingLogistics(false);
+ }
+ };
+
  // Accept / decline, check-in: swap in the updated card and append the system pill once
  const applyMeetupResult = (data, convId) => {
  if (!data?.message?._id) return;
@@ -4975,6 +5027,69 @@ export default function ChatPage() {
  );
  }
 
+ // 3b. Trusted Logistics Agent Card (server-verified snapshot with 1-tap Call)
+ if (msg.messageType === 'logistics_card' && msg.logisticsCard) {
+ const card = msg.logisticsCard;
+ const cleanTel = String(card.phone || '').replace(/[^\d+]/g, '');
+ const scopeText =
+ card.serviceScope === 'both'
+ ? 'Local & Inter-State'
+ : card.serviceScope === 'interstate'
+ ? 'Inter-State'
+ : 'Local Dispatch';
+
+ return renderBubbleWrapper(
+ <div className="max-w-[270px] sm:max-w-[300px] bg-white border border-slate-200 rounded-2xl p-3 space-y-2 text-left">
+ <div className="flex items-center justify-between gap-2">
+ <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded-full bg-emerald-50 border border-emerald-200 text-emerald-800 text-[10px] font-bold">
+ <ShieldCheck className="w-3 h-3 text-emerald-600" />
+ {card.badgeLabel || 'oBuy Vetted'}
+ </span>
+ <span className="text-[10px] font-semibold text-slate-500">{scopeText}</span>
+ </div>
+
+ <div className="flex items-start gap-2">
+ <div className="w-8 h-8 rounded-xl bg-brand-50 border border-brand-200 text-brand-600 flex items-center justify-center shrink-0">
+ <Truck className="w-4 h-4" />
+ </div>
+ <div className="min-w-0 flex-1">
+ <p className="text-xs font-black text-slate-900 truncate">{card.name}</p>
+ <p className="text-[11px] text-slate-500 truncate">
+ {[card.baseCity, card.baseState].filter(Boolean).join(', ')}
+ </p>
+ {card.officeAddress && (
+ <p className="text-[10px] text-slate-400 truncate mt-0.5">{card.officeAddress}</p>
+ )}
+ </div>
+ </div>
+
+ {card.priceGuide && (
+ <p className="text-[11px] font-semibold text-slate-700 bg-slate-50 border border-slate-100 rounded-xl px-2.5 py-1.5">
+ {card.priceGuide}
+ </p>
+ )}
+
+ {cleanTel && (
+ <a
+ href={`tel:${cleanTel}`}
+ onClick={() => {
+ if (card.partnerId) API.post(`/logistics/${card.partnerId}/click`).catch(() => {});
+ }}
+ className="w-full inline-flex items-center justify-center gap-1.5 py-2 px-3 rounded-xl bg-brand-600 hover:bg-brand-700 text-white text-xs font-bold transition"
+ >
+ <Phone className="w-3.5 h-3.5" />
+ <span>Call {card.phone}</span>
+ </a>
+ )}
+
+ <div className="flex items-center justify-end gap-1 pt-0.5">
+ <span className="text-[10px] text-slate-400">{timeLabel}</span>
+ {isMe && <MessageTicks status={tickStatus} />}
+ </div>
+ </div>
+ );
+ }
+
  // 4. Phase 3 WhatsApp-Grade Voice Message Bubble (Waveform + 1x/1.5x/2x + Listened + Inline Ticks)
  if (msg.messageType === 'voice' && msg.voice?.url) {
  const playedList = Array.isArray(msg.voice.playedBy)
@@ -5244,6 +5359,17 @@ export default function ChatPage() {
  <MapPin className="w-3 h-3 text-blue-500" />
  <span>Suggest Meetup Spot</span>
  </button>
+
+ {activeConversation?.listing?.mode !== 'service' && (
+ <button
+ type="button"
+ onClick={() => setLogisticsSheetOpen(true)}
+ className="inline-flex items-center gap-1 px-2.5 py-1 rounded-lg bg-slate-100 hover:bg-slate-200 text-slate-800 font-bold border border-slate-200 text-[11px] shrink-0 transition cursor-pointer"
+ >
+ <Truck className="w-3 h-3 text-brand-600" />
+ <span>Logistics</span>
+ </button>
+ )}
  </div>
  )}
 
@@ -6312,6 +6438,17 @@ export default function ChatPage() {
  onEdit={handleStartEdit}
  onDeleteForMe={handleDeleteMessageForMe}
  onDeleteForEveryone={handleDeleteMessageForEveryone}
+ />
+
+ {/* Trusted Logistics Match Sheet (physical goods) */}
+ <LogisticsMatchSheet
+ open={logisticsSheetOpen}
+ onClose={() => setLogisticsSheetOpen(false)}
+ pickupState={activeConversation?.listing?.location?.state || ''}
+ pickupCity={activeConversation?.listing?.location?.city || ''}
+ itemTitle={activeConversation?.listing?.title || ''}
+ onShareToChat={!isSelfConversation && !isOtherUserBlocked && !isDeclined && !isSenderLimitReached ? handleShareLogisticsToChat : null}
+ sharing={sharingLogistics}
  />
 
  {/* Confirmation Modal */}

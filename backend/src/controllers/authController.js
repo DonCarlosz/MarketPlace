@@ -611,6 +611,16 @@ export const login = async (req, res, next) => {
       });
     }
 
+    if (user.isSuspended) {
+      return res.status(403).json({
+        success: false,
+        suspended: true,
+        message: user.suspendedReason
+          ? `Your account has been suspended: ${user.suspendedReason}`
+          : 'Your account has been suspended. Please contact oBuy support.',
+      });
+    }
+
     await clearThrottle(throttleKey);
     // Clear any legacy account-wide lock fields from the old lockout scheme
     await user.resetFailedLogin();

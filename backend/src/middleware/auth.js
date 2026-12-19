@@ -33,6 +33,16 @@ export const protect = async (req, res, next) => {
       });
     }
 
+    if (user.isSuspended) {
+      return res.status(403).json({
+        success: false,
+        suspended: true,
+        message: user.suspendedReason
+          ? `Your account has been suspended: ${user.suspendedReason}`
+          : 'Your account has been suspended. Please contact oBuy support.',
+      });
+    }
+
     req.user = user;
     next();
   } catch (error) {
@@ -59,7 +69,7 @@ export const optionalAuth = async (req, res, next) => {
     if (token) {
       const decoded = verifyAccessToken(token);
       const user = await User.findById(decoded.id).select('-refreshTokens');
-      if (user && !isTokenVersionStale(decoded, user)) req.user = user;
+      if (user && !user.isSuspended && !isTokenVersionStale(decoded, user)) req.user = user;
     }
   } catch {
     // Ignore invalid token for optional auth

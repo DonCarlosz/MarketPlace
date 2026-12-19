@@ -1,4 +1,5 @@
 import React, { useState, useEffect } from 'react';
+import { useNavigate } from 'react-router-dom';
 import { useAuth } from '../context/AuthContext';
 import BrandLogo from './BrandLogo';
 import ResponsiveSheet from './ResponsiveSheet';
@@ -15,6 +16,7 @@ import {
 } from 'lucide-react';
 
 export default function AuthModal() {
+ const navigate = useNavigate();
  const {
  isAuthModalOpen,
  authModalView,
@@ -76,7 +78,10 @@ export default function AuthModal() {
  setLoading(true);
 
  try {
- await login(email, password);
+ const data = await login(email, password);
+ if (data?.user?.role === 'admin') {
+ navigate('/admin', { replace: true });
+ }
  } catch (err) {
  setError(err.response?.data?.message || 'Login failed. Please check your credentials.');
  } finally {
