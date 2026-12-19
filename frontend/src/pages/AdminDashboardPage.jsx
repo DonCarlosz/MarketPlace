@@ -143,15 +143,51 @@ export default function AdminDashboardPage() {
   const [auditTypeFilter, setAuditTypeFilter] = useState('all');
   const [loadingAudit, setLoadingAudit] = useState(false);
 
-  // Generic confirm modal
+  // Generic confirm modal with busy guard and optional cancel restoration
+  const [confirmBusy, setConfirmBusy] = useState(false);
   const [confirmState, setConfirmState] = useState({
     isOpen: false,
     title: '',
     message: '',
     confirmText: 'Confirm',
     variant: 'danger',
-    onConfirm: () => {},
+    onConfirm: null,
+    onCancel: null,
   });
+
+  const openConfirm = ({
+    title,
+    message,
+    confirmText = 'Confirm',
+    variant = 'danger',
+    onConfirm,
+    onCancel = null,
+  }) => {
+    setConfirmState({
+      isOpen: true,
+      title,
+      message,
+      confirmText,
+      variant,
+      onConfirm: async () => {
+        setConfirmBusy(true);
+        try {
+          await onConfirm?.();
+        } finally {
+          setConfirmBusy(false);
+          setConfirmState((prev) => ({ ...prev, isOpen: false, onConfirm: null, onCancel: null }));
+        }
+      },
+      onCancel,
+    });
+  };
+
+  const closeConfirm = () => {
+    if (confirmBusy) return;
+    const cancelCb = confirmState.onCancel;
+    setConfirmState((prev) => ({ ...prev, isOpen: false, onConfirm: null, onCancel: null }));
+    cancelCb?.();
+  };
 
   const isAdmin = user?.role === 'admin';
 
@@ -275,33 +311,43 @@ export default function AdminDashboardPage() {
     else if (activeTab === 'audit') fetchAuditLogs();
   }, [isAdmin, activeTab, fetchPartners, fetchReports, fetchListings, fetchUsers, fetchAuditLogs]);
 
-  // Actions
+  // Actions (all critical/state-changing clicks verified via ConfirmModal)
   const selectTab = (tabId) => {
     setActiveTab(tabId);
     setMenuOpen(false);
   };
 
-  const handleTogglePartner = async (partner) => {
-    try {
-      const res = await API.patch(`/admin/logistics/${partner._id}/toggle`);
-      if (res.data?.success) {
-        setPartners((prev) =>
-          prev.map((p) => (p._id === partner._id ? { ...p, isActive: res.data.partner.isActive } : p))
-        );
-        showToast(
-          res.data.partner.isActive ? `${partner.name} is now active.` : `${partner.name} paused.`,
-          'success'
-        );
-        fetchOverview();
-      }
-    } catch (err) {
-      showToast(err.response?.data?.message || 'Failed to update partner status.', 'error');
-    }
+  const handleTogglePartner = (partner) => {
+    const willPause = Boolean(partner.isActive);
+    openConfirm({
+      title: willPause ? `Pause ${partner.name}?` : `Activate ${partner.name}?`,
+      message: willPause
+        ? 'This agent will be hidden from the delivery directory, listings, and chat until you activate them again.'
+        : 'This agent will become visible to buyers and sellers across oBuy immediately.',
+      confirmText: willPause ? 'Pause Agent' : 'Activate Agent',
+      variant: willPause ? 'warning' : 'primary',
+      onConfirm: async () => {
+        try {
+          const res = await API.patch(`/admin/logistics/${partner._id}/toggle`);
+          if (res.data?.success) {
+            setPartners((prev) =>
+              prev.map((p) => (p._id === partner._id ? { ...p, isActive: res.data.partner.isActive } : p))
+            );
+            showToast(
+              res.data.partner.isActive ? `${partner.name} is now active.` : `${partner.name} paused.`,
+              'success'
+            );
+            fetchOverview();
+          }
+        } catch (err) {
+          showToast(err.response?.data?.message || 'Failed to update partner status.', 'error');
+        }
+      },
+    });
   };
 
   const promptDeletePartner = (partner) => {
-    setConfirmState({
-      isOpen: true,
+    openConfirm({
       title: `Delete ${partner.name}?`,
       message: 'This removes the logistics partner from oBuy permanently. You can pause them instead if temporary.',
       confirmText: 'Delete Partner',
@@ -314,38 +360,47 @@ export default function AdminDashboardPage() {
           fetchOverview();
         } catch (err) {
           showToast(err.response?.data?.message || 'Failed to delete partner.', 'error');
-        } finally {
-          setConfirmState((prev) => ({ ...prev, isOpen: false }));
         }
       },
     });
   };
 
-  const handleSaveLogisticsSettings = async (e) => {
+  const handleSaveLogisticsSettings = (e) => {
     e.preventDefault();
     if (!logisticsSettings) return;
-    setSavingSettings(true);
-    try {
-      const res = await API.put('/admin/settings/logistics', logisticsSettings);
-      if (res.data?.success) {
-        setLogisticsSettings(res.data.settings);
-        showToast('Logistics settings updated live.', 'success');
-        fetchOverview();
-      }
-    } catch (err) {
-      showToast(err.response?.data?.message || 'Could not save settings.', 'error');
-    } finally {
-      setSavingSettings(false);
-    }
+    const isDisabling = !logisticsSettings.enabled;
+    openConfirm({
+      title: isDisabling ? 'Disable Logistics Globally?' : 'Save Global Logistics Settings?',
+      message: isDisabling
+        ? 'Turning off Logistics will hide delivery agents across /logistics, listing pages, and chat for all users until re-enabled.'
+        : 'These headline and safety notice changes will go live immediately for all oBuy users.',
+      confirmText: isDisabling ? 'Disable Logistics' : 'Save Settings',
+      variant: isDisabling ? 'danger' : 'primary',
+      onConfirm: async () => {
+        setSavingSettings(true);
+        try {
+          const res = await API.put('/admin/settings/logistics', logisticsSettings);
+          if (res.data?.success) {
+            setLogisticsSettings(res.data.settings);
+            showToast('Logistics settings updated live.', 'success');
+            fetchOverview();
+          }
+        } catch (err) {
+          showToast(err.response?.data?.message || 'Could not save settings.', 'error');
+        } finally {
+          setSavingSettings(false);
+        }
+      },
+    });
   };
 
-  const handleReportAction = async ({ status, action = 'none' }) => {
-    if (!selectedReport) return;
+  const executeReportAction = async (targetReport, notesText, { status, action = 'none' }) => {
+    if (!targetReport) return;
     setResolvingReport(true);
     try {
-      const res = await API.patch(`/admin/reports/${selectedReport._id}`, {
+      const res = await API.patch(`/admin/reports/${targetReport._id}`, {
         status,
-        resolutionNotes: reportNotes,
+        resolutionNotes: notesText,
         action,
       });
       if (res.data?.success) {
@@ -362,24 +417,89 @@ export default function AdminDashboardPage() {
     }
   };
 
-  const handleListingStatusChange = async (listing, nextStatus) => {
-    try {
-      const res = await API.patch(`/admin/listings/${listing._id}/status`, { status: nextStatus });
-      if (res.data?.success) {
-        setListings((prev) =>
-          prev.map((l) => (l._id === listing._id ? { ...l, status: nextStatus } : l))
-        );
-        showToast(`Listing marked as ${nextStatus}.`, 'success');
-        fetchOverview();
-      }
-    } catch (err) {
-      showToast(err.response?.data?.message || 'Could not update listing.', 'error');
+  const handleReportAction = ({ status, action = 'none' }) => {
+    if (!selectedReport) return;
+    // Non-destructive "Mark Investigating" updates right away; all closing/enforcement actions require confirmation
+    if (status === 'investigating' && action === 'none') {
+      executeReportAction(selectedReport, reportNotes, { status, action });
+      return;
     }
+
+    const snapshotReport = selectedReport;
+    const snapshotNotes = reportNotes;
+    const targetName =
+      snapshotReport.targetType === 'listing'
+        ? snapshotReport.targetId?.title || 'this listing'
+        : snapshotReport.targetId?.name || snapshotReport.targetId?.email || 'this account';
+
+    const copyMap = {
+      delete_listing: {
+        title: `Delete "${targetName}" and resolve report?`,
+        message: 'This permanently deletes the reported listing and cleans up its images. This cannot be undone.',
+        confirmText: 'Delete Listing',
+        variant: 'danger',
+      },
+      pause_listing: {
+        title: `Pause "${targetName}" and resolve report?`,
+        message: 'The listing will be hidden from the marketplace immediately until reactivated.',
+        confirmText: 'Pause Listing',
+        variant: 'warning',
+      },
+      suspend_user: {
+        title: 'Suspend account & pause all their listings?',
+        message: 'The reported user will be signed out immediately across all devices and all of their active listings will be paused.',
+        confirmText: 'Suspend Account',
+        variant: 'danger',
+      },
+      none: {
+        title: 'Dismiss this safety report?',
+        message: 'The report will be marked as dismissed without taking action on the listing or account.',
+        confirmText: 'Dismiss Report',
+        variant: 'warning',
+      },
+    };
+    const cfg = copyMap[action] || copyMap.none;
+
+    // Close the report sheet first so mobile drawers never stack, and restore if cancelled
+    setSelectedReport(null);
+    openConfirm({
+      ...cfg,
+      onConfirm: () => executeReportAction(snapshotReport, snapshotNotes, { status, action }),
+      onCancel: () => {
+        setSelectedReport(snapshotReport);
+        setReportNotes(snapshotNotes);
+      },
+    });
+  };
+
+  const handleListingStatusChange = (listing, nextStatus) => {
+    const isPausing = nextStatus === 'inactive';
+    openConfirm({
+      title: isPausing ? `Pause "${listing.title}"?` : `Activate "${listing.title}"?`,
+      message: isPausing
+        ? 'This listing will be hidden from the marketplace feed and search until reactivated.'
+        : 'This listing will be published live to the marketplace and renewed for a fresh lifecycle.',
+      confirmText: isPausing ? 'Pause Listing' : 'Activate Listing',
+      variant: isPausing ? 'warning' : 'primary',
+      onConfirm: async () => {
+        try {
+          const res = await API.patch(`/admin/listings/${listing._id}/status`, { status: nextStatus });
+          if (res.data?.success) {
+            setListings((prev) =>
+              prev.map((l) => (l._id === listing._id ? { ...l, status: nextStatus } : l))
+            );
+            showToast(`Listing marked as ${nextStatus}.`, 'success');
+            fetchOverview();
+          }
+        } catch (err) {
+          showToast(err.response?.data?.message || 'Could not update listing.', 'error');
+        }
+      },
+    });
   };
 
   const promptDeleteListing = (listing) => {
-    setConfirmState({
-      isOpen: true,
+    openConfirm({
       title: `Delete "${listing.title}"?`,
       message: 'This permanently deletes the listing and cleans up its media. Existing buyer chats are preserved with a "Listing removed" note.',
       confirmText: 'Delete Listing',
@@ -392,25 +512,34 @@ export default function AdminDashboardPage() {
           fetchOverview();
         } catch (err) {
           showToast(err.response?.data?.message || 'Could not delete listing.', 'error');
-        } finally {
-          setConfirmState((prev) => ({ ...prev, isOpen: false }));
         }
       },
     });
   };
 
-  const handleToggleUserVerify = async (u) => {
-    try {
-      const res = await API.patch(`/admin/users/${u._id}/verify`);
-      if (res.data?.success) {
-        setUsersList((prev) =>
-          prev.map((x) => (x._id === u._id ? { ...x, isVerified: res.data.user.isVerified } : x))
-        );
-        showToast(res.data.user.isVerified ? `${u.name} verified.` : `${u.name} unverified.`, 'success');
-      }
-    } catch (err) {
-      showToast(err.response?.data?.message || 'Could not update verification.', 'error');
-    }
+  const handleToggleUserVerify = (u) => {
+    const nextVerified = !u.isVerified;
+    openConfirm({
+      title: nextVerified ? `Verify ${u.name}?` : `Remove verification from ${u.name}?`,
+      message: nextVerified
+        ? `A verified badge will be shown on ${u.name}'s profile and listings.`
+        : `The verified badge will be removed from ${u.name}'s profile and listings.`,
+      confirmText: nextVerified ? 'Verify User' : 'Remove Verification',
+      variant: nextVerified ? 'primary' : 'warning',
+      onConfirm: async () => {
+        try {
+          const res = await API.patch(`/admin/users/${u._id}/verify`);
+          if (res.data?.success) {
+            setUsersList((prev) =>
+              prev.map((x) => (x._id === u._id ? { ...x, isVerified: res.data.user.isVerified } : x))
+            );
+            showToast(res.data.user.isVerified ? `${u.name} verified.` : `${u.name} unverified.`, 'success');
+          }
+        } catch (err) {
+          showToast(err.response?.data?.message || 'Could not update verification.', 'error');
+        }
+      },
+    });
   };
 
   const handleConfirmSuspend = async (e) => {
@@ -445,24 +574,45 @@ export default function AdminDashboardPage() {
     }
   };
 
-  const handleRoleChange = async (u, nextRole) => {
-    try {
-      const res = await API.patch(`/admin/users/${u._id}/role`, { role: nextRole });
-      if (res.data?.success) {
-        setUsersList((prev) =>
-          prev.map((x) => (x._id === u._id ? { ...x, role: res.data.user.role } : x))
-        );
-        showToast(`${u.name} role updated to ${nextRole}.`, 'success');
-      }
-    } catch (err) {
-      showToast(err.response?.data?.message || 'Could not change role.', 'error');
-    }
+  const handleRoleChange = (u, nextRole) => {
+    const currentRole = u.role || 'user';
+    if (nextRole === currentRole) return;
+    const isAdminGrant = nextRole === 'admin';
+    openConfirm({
+      title: `Change ${u.name}'s role to ${nextRole}?`,
+      message: isAdminGrant
+        ? `Granting Admin gives ${u.email} full control over oBuy (logistics, reports, listings, users, and roles).`
+        : `This updates ${u.email} from ${currentRole} to ${nextRole}.`,
+      confirmText: `Set as ${nextRole.charAt(0).toUpperCase() + nextRole.slice(1)}`,
+      variant: isAdminGrant ? 'danger' : 'warning',
+      onConfirm: async () => {
+        try {
+          const res = await API.patch(`/admin/users/${u._id}/role`, { role: nextRole });
+          if (res.data?.success) {
+            setUsersList((prev) =>
+              prev.map((x) => (x._id === u._id ? { ...x, role: res.data.user.role } : x))
+            );
+            showToast(`${u.name} role updated to ${nextRole}.`, 'success');
+          }
+        } catch (err) {
+          showToast(err.response?.data?.message || 'Could not change role.', 'error');
+        }
+      },
+    });
   };
 
-  const handleLogout = async () => {
+  const handleLogout = () => {
     setMenuOpen(false);
-    await logout();
-    navigate('/', { replace: true });
+    openConfirm({
+      title: 'Log out of Admin?',
+      message: 'You will be signed out of your administrator session on this device.',
+      confirmText: 'Log Out',
+      variant: 'danger',
+      onConfirm: async () => {
+        await logout();
+        navigate('/', { replace: true });
+      },
+    });
   };
 
   // Auth Gate
@@ -1789,13 +1939,14 @@ export default function AdminDashboardPage() {
 
       <ConfirmModal
         isOpen={confirmState.isOpen}
-        onClose={() => setConfirmState((prev) => ({ ...prev, isOpen: false }))}
+        onClose={closeConfirm}
         onConfirm={confirmState.onConfirm}
         title={confirmState.title}
         message={confirmState.message}
         confirmText={confirmState.confirmText}
         variant={confirmState.variant}
         icon={AlertTriangle}
+        loading={confirmBusy}
       />
     </div>
   );
