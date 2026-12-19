@@ -59,7 +59,7 @@ function bumpDaysLeft(listing, now = Date.now()) {
 
 export default function ProfilePage() {
  const { userId } = useParams();
- const { user: currentUser, updateUser, logout, openAuthModal } = useAuth();
+ const { user: currentUser, updateUser, refreshUser, logout, openAuthModal } = useAuth();
  const { favoriteListings, fetchFavorites } = useFavorites();
  const { showToast } = useToast();
  const { openPermissionsCenter, states: permStates } = usePermissions();
@@ -754,24 +754,35 @@ export default function ProfilePage() {
 
  const handlePullRefresh = async () => {
  if (!targetUserId) return;
- try {
+ const freshCfg = { params: { _t: Date.now() }, skipDedupe: true };
  const requests = [
- API.get(`/users/${targetUserId}/profile`),
- isOwnProfile ? API.get('/listings/user/my-listings') : API.get(`/users/${targetUserId}/listings`),
- API.get(`/users/${targetUserId}/reviews`),
+ API.get(`/users/${targetUserId}/profile`, freshCfg),
+ isOwnProfile
+ ? API.get('/listings/user/my-listings', freshCfg)
+ : API.get(`/users/${targetUserId}/listings`, freshCfg),
+ API.get(`/users/${targetUserId}/reviews`, freshCfg),
  ];
  const [profRes, listRes, revRes] = await Promise.all([
  ...requests,
- ...(isOwnProfile ? [fetchFavorites()] : []),
+ ...(isOwnProfile ? [fetchFavorites({ forceFresh: true }).catch(() => {}), refreshUser()] : []),
  ]);
+ const nextProfile = profRes.data?.success ? profRes.data.user : profileData;
+ const nextReputation = profRes.data?.success ? profRes.data.reputation : reputation;
+ const nextListings = listRes.data?.success ? listRes.data.listings || [] : listings;
+ const nextReviews = revRes.data?.success ? revRes.data.reviews || [] : reviews;
  if (profRes.data?.success) {
- setProfileData(profRes.data.user);
- setReputation(profRes.data.reputation);
+ setProfileData(nextProfile);
+ setReputation(nextReputation);
  }
- if (listRes.data?.success) setListings(listRes.data.listings || []);
- if (revRes.data?.success) setReviews(revRes.data.reviews || []);
- } catch {
- // Ignore transient refresh failure
+ if (listRes.data?.success) setListings(nextListings);
+ if (revRes.data?.success) setReviews(nextReviews);
+ if (profileCacheKey) {
+ profileRouteCache.set(profileCacheKey, {
+ profileData: nextProfile,
+ reputation: nextReputation,
+ listings: nextListings,
+ reviews: nextReviews,
+ });
  }
  };
 

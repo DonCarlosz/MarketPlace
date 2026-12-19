@@ -242,6 +242,32 @@ export const AuthProvider = ({ children }) => {
     safeAuthStorageSet('user', JSON.stringify(normalized));
   }, []);
 
+  const refreshUser = useCallback(async () => {
+    let token = null;
+    try {
+      token = localStorage.getItem('accessToken');
+    } catch {
+      token = null;
+    }
+    if (!token) return null;
+    const epoch = getSessionEpoch();
+    try {
+      const res = await API.get('/auth/me', {
+        params: { _t: Date.now() },
+        skipDedupe: true,
+      });
+      if (getSessionEpoch() === epoch && res.data?.success && res.data.user) {
+        const normalized = normalizeUser(res.data.user);
+        setUser(normalized);
+        safeAuthStorageSet('user', JSON.stringify(normalized));
+        return normalized;
+      }
+    } catch {
+      // Keep current session intact on transient network failure
+    }
+    return null;
+  }, []);
+
   const value = useMemo(
     () => ({
       user,
@@ -254,6 +280,7 @@ export const AuthProvider = ({ children }) => {
       resendOtp,
       logout,
       updateUser,
+      refreshUser,
       isAuthModalOpen,
       authModalView,
       openAuthModal,
@@ -271,6 +298,7 @@ export const AuthProvider = ({ children }) => {
       resendOtp,
       logout,
       updateUser,
+      refreshUser,
       isAuthModalOpen,
       authModalView,
       openAuthModal,

@@ -4,6 +4,7 @@ import { useFavorites } from '../context/FavoritesContext';
 import { useAuth } from '../context/AuthContext';
 import ListingCard from '../components/ListingCard';
 import SavedSearchesPanel from '../components/SavedSearchesPanel';
+import PullToRefresh from '../components/PullToRefresh';
 import { Heart, Compass, ArrowRight, ShieldCheck, ShoppingBag } from 'lucide-react';
 
 export default function FavoritesPage() {
@@ -56,6 +57,7 @@ export default function FavoritesPage() {
  }
 
  return (
+ <PullToRefresh onRefresh={() => fetchFavorites({ forceFresh: true })}>
  <div className="min-h-screen bg-slate-50 pb-10">
  {/* Flat Edge-to-Edge Header Band (no nested box margins) */}
  <div className="bg-white border-b border-slate-200 px-4 sm:px-6 lg:px-8 py-5 sm:py-6">
@@ -174,5 +176,6 @@ export default function FavoritesPage() {
  </div>
  </div>
  </div>
+ </PullToRefresh>
  );
 }

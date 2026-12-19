@@ -176,13 +176,20 @@ export default function LandingPage() {
  return () => clearInterval(interval);
  }, [isPlaying]);
 
- const fetchListingsData = async (cat, term, silent = false) => {
+ const fetchListingsData = async (cat, term, silent = false, forceFresh = false) => {
  try {
  if (!silent) setLoading(true);
  const params = { limit: 12, sort: 'newest' };
  if (cat && cat !== 'All') params.category = cat;
  if (term) params.search = term;
- const res = await API.get('/listings', { params });
+ if (forceFresh) {
+ params.fresh = '1';
+ params._t = Date.now();
+ }
+ const res = await API.get('/listings', {
+ params,
+ ...(forceFresh ? { skipDedupe: true } : {}),
+ });
  if (res.data?.success) {
  const fresh = res.data.listings || [];
  if (!cat && !term) {
@@ -192,6 +199,7 @@ export default function LandingPage() {
  }
  } catch (err) {
  console.error('Failed to load listings:', err);
+ if (forceFresh) throw err;
  } finally {
  setLoading(false);
  }
@@ -520,6 +528,7 @@ export default function LandingPage() {
  fetchListingsData(
  selectedSearchCat !== 'All' ? selectedSearchCat : undefined,
  localSearch || undefined,
+ true,
  true
  )
  }

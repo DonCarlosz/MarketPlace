@@ -16,6 +16,7 @@ import SafetyBanner from '../components/SafetyBanner';
 import ListingCard from '../components/ListingCard';
 import PhotoLightbox from '../components/PhotoLightbox';
 import ResponsiveSheet from '../components/ResponsiveSheet';
+import PullToRefresh from '../components/PullToRefresh';
 import { hapticTap } from '../utils/haptics';
 import MarkSoldSheet from '../components/MarkSoldSheet';
 import LogisticsMatchSheet from '../components/logistics/LogisticsMatchSheet';
@@ -334,6 +335,43 @@ export default function ListingDetailPage() {
  };
  }, [id]);
 
+ const handlePullRefresh = async () => {
+ if (!id) return;
+ try {
+ const res = await API.get(`/listings/${id}`, {
+ params: { fresh: '1', _t: Date.now() },
+ skipDedupe: true,
+ });
+ if (res.data?.success) {
+ const fetchedListing = res.data.listing;
+ const fetchedStats = res.data.sellerStats || null;
+ const fetchedBatch = Array.isArray(res.data.batchItems) ? res.data.batchItems : [];
+ const related = Array.isArray(res.data.relatedListings) ? res.data.relatedListings : relatedListings;
+ setListing(fetchedListing);
+ setSellerStats(fetchedStats);
+ setBatchItems(fetchedBatch);
+ setRelatedListings(related);
+ setUnavailableReason(null);
+ listingDetailCache.set(id, {
+ listing: fetchedListing,
+ related,
+ sellerStats: fetchedStats,
+ batchItems: fetchedBatch,
+ });
+ }
+ } catch (err) {
+ const status = err?.response?.status;
+ const code = err?.response?.data?.code;
+ if (status === 404) {
+ listingDetailCache.delete(id);
+ setListing(null);
+ setUnavailableReason(code === 'listing_unavailable' ? 'unavailable' : 'not-found');
+ return;
+ }
+ throw err;
+ }
+ };
+
  const handleStartChat = () => {
  if (!user) {
  openAuthModal('login');
@@ -526,6 +564,17 @@ export default function ListingDetailPage() {
  ];
 
  return (
+ <PullToRefresh
+ onRefresh={handlePullRefresh}
+ disabled={
+ lightboxOpen ||
+ offerModalOpen ||
+ reportModalOpen ||
+ shareSheetOpen ||
+ markSoldOpen ||
+ logisticsSheetOpen
+ }
+ >
  <div className="min-h-screen bg-slate-50 pb-20">
  <SafetyBanner />
 
@@ -1447,5 +1496,6 @@ export default function ListingDetailPage() {
  itemTitle={listing?.title || ''}
  />
  </div>
+ </PullToRefresh>
  );
 }

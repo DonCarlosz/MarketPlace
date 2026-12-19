@@ -314,9 +314,9 @@ export default function HomePage() {
  };
  }, []);
 
- const fetchListings = async (silent = false, targetPage = 1, append = false) => {
+ const fetchListings = async (silent = false, targetPage = 1, append = false, forceFresh = false) => {
  const cacheKey = getCacheKey();
- const cachedFeed = !append ? unpackCachedFeed(listingsCache.get(cacheKey)) : null;
+ const cachedFeed = !append && !forceFresh ? unpackCachedFeed(listingsCache.get(cacheKey)) : null;
 
  // Cancel any superseded non-append request so rapid tab/filter clicks never race
  if (!append && fetchAbortRef.current) {
@@ -352,6 +352,11 @@ export default function HomePage() {
  limit: PAGE_SIZE,
  };
 
+ if (forceFresh) {
+ params.fresh = '1';
+ params._t = Date.now();
+ }
+
  if (searchQuery.trim()) params.search = searchQuery.trim();
  if (selectedCategory && selectedCategory !== 'All') params.category = selectedCategory;
  if (priceFilter.min) params.minPrice = priceFilter.min;
@@ -374,6 +379,7 @@ export default function HomePage() {
 
  const res = await API.get('/listings', {
  params,
+ ...(forceFresh ? { skipDedupe: true } : {}),
  ...(controller ? { signal: controller.signal } : {}),
  });
  if (controller?.signal.aborted) return;
@@ -446,6 +452,7 @@ export default function HomePage() {
  if (!cachedFeed && !append) {
  setError('Could not load listings. Please check if backend is running.');
  }
+ if (forceFresh) throw err;
  } finally {
  if (!controller || fetchAbortRef.current === controller) {
  setLoading(false);
@@ -791,7 +798,7 @@ export default function HomePage() {
  : '';
 
  return (
- <PullToRefresh onRefresh={() => fetchListings(true)}>
+ <PullToRefresh onRefresh={() => fetchListings(true, 1, false, true)}>
  <div className="min-h-screen bg-slate-50 flex flex-col w-full max-w-full overflow-x-clip">
  <SafetyBanner />
 

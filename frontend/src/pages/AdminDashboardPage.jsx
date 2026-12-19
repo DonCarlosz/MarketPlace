@@ -7,6 +7,7 @@ import { useToast } from '../context/ToastContext';
 import BrandLogo from '../components/BrandLogo';
 import ConfirmModal from '../components/ConfirmModal';
 import ResponsiveSheet from '../components/ResponsiveSheet';
+import PullToRefresh from '../components/PullToRefresh';
 import LogisticsPartnerModal from '../components/admin/LogisticsPartnerModal';
 import { NIGERIA_STATES } from '../shared/nigeria';
 import { formatPrice } from '../utils/format';
@@ -723,7 +724,28 @@ export default function AdminDashboardPage() {
     </div>
   );
 
+  const handleAdminPullRefresh = async () => {
+    const tasks = [fetchOverview()];
+    if (activeTab === 'logistics') tasks.push(fetchPartners());
+    else if (activeTab === 'reports') tasks.push(fetchReports());
+    else if (activeTab === 'listings') tasks.push(fetchListings());
+    else if (activeTab === 'users') tasks.push(fetchUsers());
+    else if (activeTab === 'audit') tasks.push(fetchAuditLogs());
+    await Promise.all(tasks);
+  };
+
   return (
+    <PullToRefresh
+      onRefresh={handleAdminPullRefresh}
+      disabled={
+        menuOpen ||
+        partnerModalOpen ||
+        Boolean(selectedReport) ||
+        Boolean(suspendTarget) ||
+        confirmState.isOpen
+      }
+      topOffset="calc(3.85rem + env(safe-area-inset-top, 0px))"
+    >
     <div className={`min-h-screen flex flex-col transition-colors ${t.page}`}>
       {/* Clean Minimal Top Bar (matches oBuy header height & restraint, zero crowding) */}
       <header
@@ -1949,5 +1971,6 @@ export default function AdminDashboardPage() {
         loading={confirmBusy}
       />
     </div>
+    </PullToRefresh>
   );
 }

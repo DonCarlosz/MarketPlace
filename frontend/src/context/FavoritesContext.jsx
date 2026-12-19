@@ -41,15 +41,18 @@ export const FavoritesProvider = ({ children }) => {
     }
   }, [user]);
 
-  const fetchFavorites = useCallback(async () => {
+  const fetchFavorites = useCallback(async ({ forceFresh = false } = {}) => {
     const capturedUserId = userIdRef.current;
     if (!capturedUserId) return;
-    // Only show skeleton on first load for this user; revisit updates silently in background
-    if (fetchedForUserRef.current !== capturedUserId && favoriteListingsRef.current.length === 0) {
+    // Only show skeleton on first load for this user; revisit & pull-to-refresh update cleanly in place
+    if (!forceFresh && fetchedForUserRef.current !== capturedUserId && favoriteListingsRef.current.length === 0) {
       setLoading(true);
     }
     try {
-      const res = await API.get('/listings/user/favorites');
+      const res = await API.get(
+        '/listings/user/favorites',
+        forceFresh ? { params: { _t: Date.now() }, skipDedupe: true } : {}
+      );
       if (userIdRef.current !== capturedUserId) return;
       if (res.data?.success) {
         const items = res.data.listings || [];
@@ -60,6 +63,7 @@ export const FavoritesProvider = ({ children }) => {
       }
     } catch (err) {
       console.error('Failed to fetch favorite listings:', err);
+      if (forceFresh) throw err;
     } finally {
       if (userIdRef.current === capturedUserId) {
         setLoading(false);

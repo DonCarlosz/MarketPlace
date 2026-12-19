@@ -378,19 +378,22 @@ export const getListings = async (req, res, next) => {
       ...(excludeSellerInQuery ? { ex: viewerId } : {}),
     });
     const hotCacheKey = `${queryKey}|${safePage}|${safeLimit}`;
+    const bypassCache = req.query.fresh === '1' || req.query.fresh === 'true';
 
     const finalize = (payload) => {
       const visible =
         viewerId && !excludeSellerInQuery
           ? payload.listings.filter((l) => String(l.seller?._id || l.seller) !== viewerId)
           : payload.listings;
-      if (!req.user) {
+      if (bypassCache) {
+        res.set('Cache-Control', 'no-store');
+      } else if (!req.user) {
         res.set('Cache-Control', 'public, max-age=15, stale-while-revalidate=60');
       }
       return res.json({ ...payload, count: visible.length, listings: visible });
     };
 
-    if (!excludeSellerInQuery) {
+    if (!excludeSellerInQuery && !bypassCache) {
       const cachedPayload = getHotCache(listingsHotCache, hotCacheKey);
       if (cachedPayload) return finalize(cachedPayload);
     }
@@ -406,7 +409,8 @@ export const getListings = async (req, res, next) => {
     // Exact totals are computed at most once per query per minute and capped, instead of a
     // full countDocuments on every page. hasMore comes from the limit + 1 probe.
     const countCacheKey = `count|${queryKey}`;
-    const cachedTotal = excludeSellerInQuery ? null : getHotCache(listingsHotCache, countCacheKey);
+    const cachedTotal =
+      excludeSellerInQuery || bypassCache ? null : getHotCache(listingsHotCache, countCacheKey);
     const [pageDocs, countedTotal] = await Promise.all([
       findQuery,
       cachedTotal !== null && cachedTotal !== undefined
@@ -479,6 +483,7 @@ export const getListingById = async (req, res, next) => {
     const listingIdStr = String(req.params.id || '');
     const cacheKey = listingIdStr.toLowerCase();
     const viewerId = req.user?._id?.toString();
+    const bypassCache = req.query.fresh === '1' || req.query.fresh === 'true';
 
     // Non-blocking unique view tracker helper (never delays HTTP response)
     const trackViewAsync = (docId, sellerIdStr) => {
@@ -496,7 +501,7 @@ export const getListingById = async (req, res, next) => {
 
     // Fast path: serve hot cached detail + stats + related listings (<2ms!)
     // Inactive/expired listings are never stored in detailHotCache.
-    const cachedDetail = getHotCache(detailHotCache, cacheKey);
+    const cachedDetail = bypassCache ? null : getHotCache(detailHotCache, cacheKey);
     if (cachedDetail) {
       const cachedSellerId = (cachedDetail.listing?.seller?._id || cachedDetail.listing?.seller)?.toString();
       trackViewAsync(cachedDetail.listing._id, cachedSellerId);
@@ -542,7 +547,7 @@ export const getListingById = async (req, res, next) => {
       category: listing.category,
     };
 
-    const cachedSellerStats = sellerId ? getHotCache(sellerStatsHotCache, sellerId) : null;
+    const cachedSellerStats = !bypassCache && sellerId ? getHotCache(sellerStatsHotCache, sellerId) : null;
 
     // Bulk post siblings: the other active items the seller published in the same batch
     const batchQuery =
@@ -642,7 +647,9 @@ export const getListingById = async (req, res, next) => {
 
     if (listing.status !== 'inactive') {
       setHotCache(detailHotCache, cacheKey, detailPayload, DETAIL_CACHE_TTL_MS);
-      if (!req.user) {
+      if (bypassCache) {
+        res.set('Cache-Control', 'no-store');
+      } else if (!req.user) {
         res.set('Cache-Control', 'public, max-age=15, stale-while-revalidate=60');
       }
     } else {

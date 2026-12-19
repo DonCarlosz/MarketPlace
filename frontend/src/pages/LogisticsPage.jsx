@@ -3,6 +3,7 @@ import { useSearchParams, Link } from 'react-router-dom';
 import API from '../services/api';
 import { NIGERIA_STATES } from '../shared/nigeria';
 import LogisticsPartnerCard from '../components/logistics/LogisticsPartnerCard';
+import PullToRefresh from '../components/PullToRefresh';
 import {
   Truck,
   Search,
@@ -48,31 +49,38 @@ export default function LogisticsPage() {
     return () => clearTimeout(t);
   }, [searchInput]);
 
-  const fetchLogistics = useCallback(async () => {
-    setLoading(true);
-    try {
-      const res = await API.get('/logistics', {
-        params: {
+  const fetchLogistics = useCallback(
+    async ({ silent = false, forceFresh = false } = {}) => {
+      if (!silent) setLoading(true);
+      try {
+        const params = {
           state: stateFilter || undefined,
           destinationState: destFilter || undefined,
           scope: scope !== 'all' ? scope : undefined,
           vehicle: vehicle !== 'all' ? vehicle : undefined,
           search: debouncedSearch || undefined,
-        },
-      });
-      if (res.data?.success) {
-        setEnabled(res.data.enabled !== false);
-        setSettings(res.data.settings || null);
-        setPartners(res.data.partners || []);
-        setCoveredStates(res.data.coveredStates || []);
-        setTotalGlobal(res.data.totalActiveGlobal || 0);
+        };
+        if (forceFresh) params._t = Date.now();
+        const res = await API.get('/logistics', {
+          params,
+          ...(forceFresh ? { skipDedupe: true } : {}),
+        });
+        if (res.data?.success) {
+          setEnabled(res.data.enabled !== false);
+          setSettings(res.data.settings || null);
+          setPartners(res.data.partners || []);
+          setCoveredStates(res.data.coveredStates || []);
+          setTotalGlobal(res.data.totalActiveGlobal || 0);
+        }
+      } catch (err) {
+        if (forceFresh) throw err;
+        setPartners([]);
+      } finally {
+        setLoading(false);
       }
-    } catch {
-      setPartners([]);
-    } finally {
-      setLoading(false);
-    }
-  }, [stateFilter, destFilter, scope, vehicle, debouncedSearch]);
+    },
+    [stateFilter, destFilter, scope, vehicle, debouncedSearch]
+  );
 
   useEffect(() => {
     fetchLogistics();
@@ -91,6 +99,7 @@ export default function LogisticsPage() {
   const hasFilters = Boolean(stateFilter || destFilter || scope !== 'all' || vehicle !== 'all' || debouncedSearch);
 
   return (
+    <PullToRefresh onRefresh={() => fetchLogistics({ silent: true, forceFresh: true })}>
     <div className="min-h-screen bg-white w-full">
       {/* Flat Editorial Header Band (no rounded floating cards, no shadows) */}
       <section className="bg-white border-b border-slate-200">
@@ -309,5 +318,6 @@ export default function LogisticsPage() {
         </>
       )}
     </div>
+    </PullToRefresh>
   );
 }
