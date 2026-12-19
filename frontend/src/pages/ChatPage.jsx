@@ -289,7 +289,6 @@ export default function ChatPage() {
   const [inChatSearchOpen, setInChatSearchOpen] = useState(false);
   const [inChatSearchQuery, setInChatSearchQuery] = useState('');
   const [inChatMatchIdx, setInChatMatchIdx] = useState(0);
-  const [safetyExpanded, setSafetyExpanded] = useState(false);
 
   // Swipe-to-Reply Touch State
   const [swipingMsgId, setSwipingMsgId] = useState(null);
@@ -1100,7 +1099,6 @@ export default function ChatPage() {
     setUnreadDividerCount(0);
     setShowScrollDown(false);
     setNewMessagesBelow(0);
-    setSafetyExpanded(false);
     setRecordedPreview(null);
     setPreviewPlaying(false);
     isNearBottomRef.current = true;
@@ -4146,112 +4144,6 @@ export default function ChatPage() {
  )}
  </div>
  </div>
- </div>
-
- {/* Compact Sticky Listing Context Strip + Safety Tools */}
- <div className="px-3 sm:px-4 py-2 bg-emerald-50/85 border-b border-emerald-200/80 shrink-0 space-y-1.5">
- <div className="flex items-center justify-between gap-2">
- {activeListingId ? (
- <Link
- to={`/listing/${activeListingId}`}
- className="flex items-center gap-2 min-w-0 group"
- >
- <div className="w-7 h-7 rounded-lg bg-white border border-emerald-200 overflow-hidden shrink-0">
- {activeConversation.listing?.images?.[0]?.url ? (
- <img
- src={resolveMediaUrl(activeConversation.listing.images[0].url)}
- alt=""
- className="w-full h-full object-cover"
- />
- ) : (
- <div className="w-full h-full flex items-center justify-center text-[9px] text-slate-400">
- Item
- </div>
- )}
- </div>
- <div className="min-w-0">
- <div className="flex items-center gap-1.5 min-w-0">
- <p
- className={`text-[11px] font-bold truncate group-hover:underline ${
- isActiveListingUnavailable || isActiveListingSold ? 'text-slate-500' : 'text-slate-900'
- }`}
- >
- {activeConversation.listing?.title || 'Listing'}
- </p>
- {isActiveListingUnavailable && (
- <span className="text-[9px] font-bold text-amber-800 bg-amber-100 px-1.5 py-0.5 rounded-full border border-amber-200 shrink-0">
- Unavailable
- </span>
- )}
- {isActiveListingSold && (
- <span className="text-[9px] font-bold text-rose-700 bg-rose-50 px-1.5 py-0.5 rounded-full border border-rose-200 shrink-0">
- {activeListingStatus === 'completed' ? 'Completed' : 'Sold'}
- </span>
- )}
- </div>
- <p className="text-[10px] font-extrabold text-emerald-800 truncate">
- {isActiveListingUnavailable
- ? isListingSeller
- ? 'Expired or paused. Tap to open and renew'
- : 'This listing is currently unavailable'
- : formatPrice(
- activeConversation.listing?.price,
- activeConversation.listing?.priceType
- )}
- </p>
- </div>
- </Link>
- ) : (
- <div className="flex items-center gap-2 min-w-0">
- <div className="w-7 h-7 rounded-lg bg-white border border-slate-200 overflow-hidden shrink-0 flex items-center justify-center text-[8px] font-bold text-slate-400">
- N/A
- </div>
- <div className="min-w-0">
- <p className="text-[11px] font-bold text-slate-500 truncate">
- Listing removed{activeConversation.listingSnapshot?.title ? `: ${activeConversation.listingSnapshot.title}` : ''}
- </p>
- <p className="text-[10px] font-semibold text-slate-400">The seller deleted this listing. Your messages are kept.</p>
- </div>
- </div>
- )}
-
- <div className="flex items-center gap-1.5 shrink-0">
- <button
- type="button"
- onClick={() => setAiSafetyModalOpen(true)}
- className="text-[10px] sm:text-[11px] font-bold text-slate-900 bg-white border border-emerald-200/90 hover:border-emerald-400 px-2 py-1 rounded-full flex items-center gap-1 cursor-pointer transition"
- >
- <Sparkles className="w-3 h-3 text-emerald-600 shrink-0" />
- <span>AI Tips</span>
- </button>
- <button
- type="button"
- onClick={() => setMeetupModalOpen(true)}
- className="text-[10px] sm:text-[11px] font-bold text-emerald-900 bg-white/80 border border-emerald-200/90 hover:border-emerald-400 px-2 py-1 rounded-full flex items-center gap-1 cursor-pointer transition"
- >
- <MapPin className="w-3 h-3 text-blue-500 shrink-0" />
- <span>Safe Spot</span>
- </button>
- <button
- type="button"
- onClick={() => setSafetyExpanded((v) => !v)}
- aria-label="Toggle safety rule details"
- className="p-1 rounded-full text-emerald-700 hover:bg-emerald-100 cursor-pointer transition"
- title="Safety rule"
- >
- <ShieldCheck className="w-3.5 h-3.5" />
- </button>
- </div>
- </div>
-
- {safetyExpanded && (
- <div className="flex items-start justify-between gap-2 pt-1 border-t border-emerald-200/70">
- <p className="text-[11px] text-emerald-900 leading-snug">
- <strong>{sc.chatRuleLabel}</strong> {sc.chatRule}
- </p>
- <SafetyLangToggle tone="emerald" className="shrink-0 mt-0.5" />
- </div>
- )}
  </div>
 
  {/* In-Chat Search Bar (WhatsApp-style jump-to-match) */}
