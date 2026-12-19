@@ -1,5 +1,5 @@
 import React, { useState, useEffect, useLayoutEffect, useRef, useMemo, useCallback } from 'react';
-import { useSearchParams, useNavigate, Link } from 'react-router-dom';
+import { useSearchParams, useNavigate, useLocation, Link } from 'react-router-dom';
 import API, { resolveMediaUrl } from '../services/api';
 import { getSocket } from '../services/socket';
 import { useAuth } from '../context/AuthContext';
@@ -168,19 +168,83 @@ const readDismissedFollowUps = () => {
   }
 };
 
+const isDraftConvId = (id) => String(id || '').startsWith('draft_');
+
+const buildDraftConversation = (listing, currentUser) => {
+  if (!listing?._id || !currentUser) return null;
+  const sellerObj =
+    listing.seller && typeof listing.seller === 'object'
+      ? listing.seller
+      : listing.seller
+      ? { _id: listing.seller, name: 'Seller' }
+      : null;
+  const buyerId = (currentUser._id || currentUser.id)?.toString();
+  const sellerId = (sellerObj?._id || sellerObj?.id)?.toString();
+  if (!buyerId || !sellerId || buyerId === sellerId) return null;
+
+  const buyerObj = {
+    _id: buyerId,
+    name: currentUser.name || 'You',
+    avatar: currentUser.avatar || '',
+  };
+
+  return {
+    _id: `draft_${listing._id}`,
+    _isDraft: true,
+    participants: [buyerObj, sellerObj],
+    listing,
+    listingSnapshot: {
+      title: listing.title || '',
+      price: listing.price ?? null,
+      priceType: listing.priceType || 'fixed',
+      mode: listing.mode || 'product',
+      imageUrl: listing.images?.[0]?.url || '',
+    },
+    initiator: buyerObj,
+    receiver: sellerObj,
+    status: 'pending',
+    senderMessageCount: 0,
+    lastMessage: null,
+    unreadCount: 0,
+    isPinned: false,
+  };
+};
+
 export default function ChatPage() {
   const { user, openAuthModal } = useAuth();
   const [searchParams, setSearchParams] = useSearchParams();
   const navigate = useNavigate();
+  const location = useLocation();
   const initialConversationId = searchParams.get('conversationId');
+  const composeListingParam = searchParams.get('composeListing');
   const currentUserId = (user?._id || user?.id)?.toString();
   const cachedInbox = getCachedInbox(currentUserId);
   // Only the desktop split view restores the last open thread; on mobile /messages opens the inbox
   const isDesktopViewport = typeof window !== 'undefined' && window.innerWidth >= 768;
   const startingConvId =
-    initialConversationId || (isDesktopViewport ? cachedInbox?.lastActiveConvId : null) || null;
-  const cachedInitialMsgs = getCachedMessages(currentUserId, startingConvId);
+    initialConversationId ||
+    (composeListingParam ? `draft_${composeListingParam}` : null) ||
+    (isDesktopViewport ? cachedInbox?.lastActiveConvId : null) ||
+    null;
+  const cachedInitialMsgs =
+    startingConvId && !isDraftConvId(startingConvId)
+      ? getCachedMessages(currentUserId, startingConvId)
+      : null;
 
+  const [draftConversation, setDraftConversation] = useState(() => {
+    const stateListing = location.state?.composeListing;
+    if (composeListingParam && stateListing && String(stateListing._id) === String(composeListingParam)) {
+      return buildDraftConversation(stateListing, user);
+    }
+    return null;
+  });
+  const [loadingDraftListing, setLoadingDraftListing] = useState(() =>
+    Boolean(
+      composeListingParam &&
+        (!location.state?.composeListing ||
+          String(location.state.composeListing._id) !== String(composeListingParam))
+    )
+  );
   const [conversations, setConversations] = useState(() =>
     sortConversations(cachedInbox?.conversations || [])
   );
@@ -201,7 +265,7 @@ export default function ChatPage() {
   );
   const [loadingConvs, setLoadingConvs] = useState(() => !cachedInbox);
   const [loadingMessages, setLoadingMessages] = useState(() =>
-    Boolean(startingConvId && !cachedInitialMsgs)
+    Boolean(startingConvId && !isDraftConvId(startingConvId) && !cachedInitialMsgs)
   );
   const [partnerTyping, setPartnerTyping] = useState(false);
   const [partnerRecording, setPartnerRecording] = useState(false);
@@ -299,6 +363,11 @@ export default function ChatPage() {
   const currentUserIdRef = useRef(currentUserId);
   const conversationsRef = useRef(conversations);
   conversationsRef.current = conversations;
+  const draftConversationRef = useRef(draftConversation);
+  draftConversationRef.current = draftConversation;
+  const promotedConvIdRef = useRef(null);
+  const promotedHadHistoryRef = useRef(false);
+  const creatingConvPromiseRef = useRef(null);
   const typingTimeoutRef = useRef(null);
   const isNearBottomRef = useRef(true);
   const forceScrollNextRef = useRef(true);
@@ -899,7 +968,7 @@ export default function ChatPage() {
         lastRun = Date.now();
         fetchConversationsList(true);
         const cid = activeConvIdRef.current;
-        if (!cid) return;
+        if (!cid || isDraftConvId(cid)) return;
         API.get(`/chat/conversations/${cid}/messages`)
           .then((res) => {
             if (!res.data?.success) return;
@@ -918,7 +987,7 @@ export default function ChatPage() {
     // After every (re)connect the server has forgotten our rooms: rejoin the open thread
     const rejoinActive = (attempt = 0) => {
       const cid = activeConvIdRef.current;
-      if (!cid) return;
+      if (!cid || isDraftConvId(cid)) return;
       socket.emit('join_conversation', { conversationId: cid }, (ack) => {
         if (ack && ack.ok === false && ack.error === 'unauthorized' && attempt < 2) {
           setTimeout(() => rejoinActive(attempt + 1), 1500);
@@ -947,7 +1016,12 @@ export default function ChatPage() {
   // Mark active thread read immediately when user returns to browser tab
   useEffect(() => {
     const onVisibilityChange = () => {
-      if (!document.hidden && activeConvIdRef.current && socketRef.current) {
+      if (
+        !document.hidden &&
+        activeConvIdRef.current &&
+        !isDraftConvId(activeConvIdRef.current) &&
+        socketRef.current
+      ) {
         socketRef.current.emit('mark_read', { conversationId: activeConvIdRef.current });
       }
     };
@@ -961,12 +1035,12 @@ export default function ChatPage() {
     saveInboxSnapshot(currentUserId, {
       conversations,
       blockedUsers,
-      lastActiveConvId: activeConvId,
+      lastActiveConvId: isDraftConvId(activeConvId) ? null : activeConvId,
     });
   }, [currentUserId, conversations, blockedUsers, activeConvId, loadingConvs]);
 
   useEffect(() => {
-    if (!activeConvId || loadingMessages) return;
+    if (!activeConvId || isDraftConvId(activeConvId) || loadingMessages) return;
     // Never cache optimistic/failed placeholders
     // The active id changes one render before the message-loading effect replaces `messages`.
     // Skip the write if the displayed messages still belong to the previous chat, otherwise
@@ -994,6 +1068,11 @@ export default function ChatPage() {
 
   // Restore saved draft & reset transient UI state when switching active conversation
   useEffect(() => {
+    // When promoting a draft thread to a real DB conversation mid-send, keep composer/recording/optimistic state intact
+    if (promotedConvIdRef.current && String(promotedConvIdRef.current) === String(activeConvId || '')) {
+      return;
+    }
+
     // Discard any active voice recording so audio from one thread never leaks into another
     if (mediaRecorderRef.current && mediaRecorderRef.current.state !== 'inactive') {
       recordingActionRef.current = 'cancel';
@@ -1042,6 +1121,29 @@ export default function ChatPage() {
   useEffect(() => {
     if (!activeConvId) return;
 
+    if (isDraftConvId(activeConvId)) {
+      messagesConvIdRef.current = activeConvId;
+      hasOlderRef.current = false;
+      loadingOlderRef.current = false;
+      olderScrollAnchorRef.current = null;
+      setHasOlderMessages(false);
+      setLoadingOlderMessages(false);
+      setPartnerTyping(false);
+      setPartnerRecording(false);
+      setMessages([]);
+      setLoadingMessages(false);
+      return;
+    }
+
+    const wasPromotedFromDraft =
+      Boolean(promotedConvIdRef.current) &&
+      String(promotedConvIdRef.current) === String(activeConvId);
+    const shouldFetchPromotedHistory = wasPromotedFromDraft && promotedHadHistoryRef.current;
+    if (wasPromotedFromDraft) {
+      promotedConvIdRef.current = null;
+      promotedHadHistoryRef.current = false;
+    }
+
     let cancelled = false;
     setPartnerTyping(false);
     setPartnerRecording(false);
@@ -1053,12 +1155,17 @@ export default function ChatPage() {
     olderScrollAnchorRef.current = null;
     setHasOlderMessages(false);
     setLoadingOlderMessages(false);
-    if (cachedMsgs) {
-      setMessages(cachedMsgs);
-      setLoadingMessages(false);
+
+    if (!wasPromotedFromDraft) {
+      if (cachedMsgs) {
+        setMessages(cachedMsgs);
+        setLoadingMessages(false);
+      } else {
+        setMessages([]);
+        setLoadingMessages(true);
+      }
     } else {
-      setMessages([]);
-      setLoadingMessages(true);
+      setLoadingMessages(false);
     }
 
     const socket = socketRef.current || getSocket();
@@ -1124,7 +1231,9 @@ export default function ChatPage() {
       }
     };
 
-    fetchMessages();
+    if (!wasPromotedFromDraft || shouldFetchPromotedHistory) {
+      fetchMessages();
+    }
 
     return () => {
       cancelled = true;
@@ -1137,7 +1246,7 @@ export default function ChatPage() {
   // Load the previous page of history when the user scrolls near the top of the thread
   const loadOlderMessages = useCallback(async () => {
     const cid = activeConvIdRef.current;
-    if (!cid || loadingOlderRef.current || !hasOlderRef.current) return;
+    if (!cid || isDraftConvId(cid) || loadingOlderRef.current || !hasOlderRef.current) return;
     const oldest = messages.find((m) => m && !m._optimisticStatus && m.createdAt);
     if (!oldest) return;
     loadingOlderRef.current = true;
@@ -1223,7 +1332,12 @@ export default function ChatPage() {
     [conversations, getOtherParticipant, currentUserId]
   );
 
-  const activeConversation = validConversations.find((c) => c._id === activeConvId);
+  const isActiveDraft = isDraftConvId(activeConvId);
+  const activeConversation = isActiveDraft
+    ? draftConversation && String(draftConversation._id) === String(activeConvId)
+      ? draftConversation
+      : null
+    : validConversations.find((c) => c._id === activeConvId);
   // Only link to a listing that still exists (prevents /listing/undefined links)
   const activeListingId = (() => {
     const l = activeConversation?.listing;
@@ -1395,16 +1509,20 @@ export default function ChatPage() {
   // Back button returns to the inbox instead of leaving /messages. Switching between chats
   // replaces that entry so history never fills up with duplicates.
   const openConversation = useCallback(
-    (convId) => {
+    (convId, { replace = false } = {}) => {
       if (!convId) return;
       const id = String(convId);
+      setDraftConversation(null);
+      setLoadingDraftListing(false);
       setActiveConvId(id);
       const current = new URLSearchParams(window.location.search);
       const currentId = current.get('conversationId');
-      if (currentId === id) return;
+      const hadCompose = Boolean(current.get('composeListing'));
+      if (currentId === id && !hadCompose) return;
+      current.delete('composeListing');
       current.set('conversationId', id);
-      if (currentId) {
-        // Already inside a chat entry: swap it in place and keep its "pushed" marker
+      if (replace || currentId || hadCompose) {
+        // Already inside a chat/compose entry: swap it in place and keep its "pushed" marker
         setSearchParams(current, { replace: true, state: window.history.state?.usr || null });
       } else {
         setSearchParams(current, { state: { obuyChatPushed: true } });
@@ -1416,14 +1534,17 @@ export default function ChatPage() {
   // In-app Back: ALWAYS return to the /messages inbox, never to the previous route
   const closeConversation = useCallback(() => {
     setActiveConvId(null);
+    setDraftConversation(null);
+    setLoadingDraftListing(false);
     const current = new URLSearchParams(window.location.search);
-    if (!current.get('conversationId')) return;
+    if (!current.get('conversationId') && !current.get('composeListing')) return;
     if (window.history.state?.usr?.obuyChatPushed) {
       // We pushed this entry ourselves, so popping it lands exactly on the inbox
       navigate(-1);
     } else {
       // Deep link (notification, listing page): strip the param but stay on /messages
       current.delete('conversationId');
+      current.delete('composeListing');
       setSearchParams(current, { replace: true });
     }
   }, [navigate, setSearchParams]);
@@ -1436,11 +1557,145 @@ export default function ChatPage() {
     lastConversationParamRef.current = conversationParam;
     if (prev === conversationParam) return;
     if (conversationParam) {
+      setDraftConversation(null);
+      setLoadingDraftListing(false);
       if (String(activeConvIdRef.current || '') !== conversationParam) setActiveConvId(conversationParam);
-    } else if (prev && String(activeConvIdRef.current || '') === prev) {
+    } else if (prev && String(activeConvIdRef.current || '') === prev && !composeListingParam) {
       setActiveConvId(null);
     }
-  }, [conversationParam]);
+  }, [conversationParam, composeListingParam]);
+
+  // Hydrate local draft thread from ?composeListing=<id> without creating a DB conversation until first send.
+  // If an existing real conversation already exists for this listing, seamlessly open that instead.
+  useEffect(() => {
+    if (!composeListingParam || !user) {
+      setLoadingDraftListing(false);
+      return;
+    }
+
+    const existing = validConversations.find((c) => {
+      const lid = (c.listing?._id || c.listing?.id || c.listing)?.toString();
+      return lid && lid === String(composeListingParam);
+    });
+    if (existing) {
+      openConversation(existing._id, { replace: true });
+      return;
+    }
+
+    const expectedDraftId = `draft_${composeListingParam}`;
+    if (String(activeConvIdRef.current || '') !== expectedDraftId) {
+      setActiveConvId(expectedDraftId);
+    }
+
+    const currentDraftListingId = (
+      draftConversationRef.current?.listing?._id || draftConversationRef.current?.listing?.id
+    )?.toString();
+    if (currentDraftListingId === String(composeListingParam)) {
+      setLoadingDraftListing(false);
+      return;
+    }
+
+    const stateListing = location.state?.composeListing;
+    if (stateListing && String(stateListing._id) === String(composeListingParam)) {
+      const built = buildDraftConversation(stateListing, user);
+      if (built) {
+        setDraftConversation(built);
+        setLoadingDraftListing(false);
+        return;
+      }
+    }
+
+    let cancelled = false;
+    setLoadingDraftListing(true);
+    API.get(`/listings/${composeListingParam}`)
+      .then((res) => {
+        if (cancelled) return;
+        const fetched = res.data?.listing;
+        const built = buildDraftConversation(fetched, user);
+        if (!built) {
+          showToast('You cannot start a conversation on this listing.', 'info');
+          closeConversation();
+          return;
+        }
+        setDraftConversation(built);
+      })
+      .catch((err) => {
+        if (cancelled) return;
+        showToast(err.response?.data?.message || 'This listing is no longer available.', 'error');
+        closeConversation();
+      })
+      .finally(() => {
+        if (!cancelled) setLoadingDraftListing(false);
+      });
+
+    return () => {
+      cancelled = true;
+    };
+  }, [composeListingParam, user, validConversations, location.state, openConversation, closeConversation, showToast]);
+
+  // Promote a local draft thread to a real DB conversation on the user's first actual send
+  const ensureRealConversation = useCallback(
+    async (targetConvId) => {
+      if (!targetConvId || !isDraftConvId(targetConvId)) {
+        return targetConvId;
+      }
+
+      if (creatingConvPromiseRef.current) {
+        return creatingConvPromiseRef.current;
+      }
+
+      const draft = draftConversationRef.current;
+      const listingId =
+        (draft?.listing?._id || draft?.listing?.id)?.toString() ||
+        String(targetConvId).replace(/^draft_/, '');
+      if (!listingId) {
+        throw new Error('Could not find the listing for this chat.');
+      }
+
+      const promise = (async () => {
+        const res = await API.post('/chat/conversations', { listingId });
+        const realConv = res.data?.conversation;
+        if (!res.data?.success || !realConv?._id) {
+          throw new Error(res.data?.message || 'Could not start conversation.');
+        }
+
+        const realId = String(realConv._id);
+        promotedConvIdRef.current = realId;
+        promotedHadHistoryRef.current = Boolean(realConv.lastMessage);
+        activeConvIdRef.current = realId;
+        messagesConvIdRef.current = realId;
+        lastConversationParamRef.current = realId;
+
+        setDraftConversation(null);
+        setLoadingDraftListing(false);
+        setConversations((prev) => {
+          const exists = prev.some((c) => String(c._id) === realId);
+          const updated = exists
+            ? prev.map((c) => (String(c._id) === realId ? { ...c, ...realConv } : c))
+            : [realConv, ...prev];
+          return sortConversations(updated);
+        });
+        setActiveConvId(realId);
+
+        const nextParams = new URLSearchParams(window.location.search);
+        nextParams.delete('composeListing');
+        nextParams.set('conversationId', realId);
+        setSearchParams(nextParams, { replace: true });
+
+        return realId;
+      })();
+
+      creatingConvPromiseRef.current = promise;
+      try {
+        return await promise;
+      } finally {
+        if (creatingConvPromiseRef.current === promise) {
+          creatingConvPromiseRef.current = null;
+        }
+      }
+    },
+    [setSearchParams]
+  );
 
   // Follow ?person=<userId> when it changes (for example when coming from a profile)
   useEffect(() => {
@@ -1516,14 +1771,14 @@ export default function ChatPage() {
       return;
     }
 
-    const convId = activeConvId;
+    const rawConvId = activeConvId;
 
     // 1. Inline Edit Mode
     if (editingMessage && !retryTempId) {
       const targetEdit = editingMessage;
       setEditingMessage(null);
       setMessageText('');
-      updateConversationDraft(convId, '');
+      updateConversationDraft(rawConvId, '');
       if (textareaRef.current) textareaRef.current.style.height = 'auto';
 
       // Optimistic edit update
@@ -1538,7 +1793,7 @@ export default function ChatPage() {
       try {
         const res = await API.patch(`/chat/messages/${targetEdit._id}`, { content: text });
         if (res.data?.success && res.data.message) {
-          if (String(activeConvIdRef.current || '') === String(convId)) {
+          if (String(activeConvIdRef.current || '') === String(rawConvId)) {
             setMessages((prev) =>
               prev.map((m) => (m._id === targetEdit._id ? res.data.message : m))
             );
@@ -1551,12 +1806,22 @@ export default function ChatPage() {
         }
       } catch (err) {
         // Rollback on error
-        if (String(activeConvIdRef.current || '') === String(convId)) {
+        if (String(activeConvIdRef.current || '') === String(rawConvId)) {
           setMessages((prev) => prev.map((m) => (m._id === targetEdit._id ? targetEdit : m)));
         }
         showToast(err.response?.data?.message || 'Could not edit message.', 'error');
       }
       return;
+    }
+
+    let convId = rawConvId;
+    if (isDraftConvId(rawConvId)) {
+      try {
+        convId = await ensureRealConversation(rawConvId);
+      } catch (err) {
+        showToast(err.response?.data?.message || err.message || 'Could not start conversation.', 'error');
+        return;
+      }
     }
 
     // 2. Optimistic Instant New Message (zero network wait!)
@@ -1598,7 +1863,8 @@ export default function ChatPage() {
 
     if (!retryTempId) {
       setMessageText('');
-      updateConversationDraft(convId, '');
+      updateConversationDraft(rawConvId, '');
+      if (convId !== rawConvId) updateConversationDraft(convId, '');
       setReplyTarget(null);
       if (textareaRef.current) {
         textareaRef.current.style.height = 'auto';
@@ -1623,7 +1889,7 @@ export default function ChatPage() {
       )
     );
 
-    if (socketRef.current && convId) {
+    if (socketRef.current && convId && !isDraftConvId(convId)) {
       socketRef.current.emit('stop_typing', { conversationId: convId });
     }
     requestNotificationPermission();
@@ -1700,7 +1966,7 @@ export default function ChatPage() {
       textareaRef.current.style.height = 'auto';
       textareaRef.current.style.height = `${Math.min(textareaRef.current.scrollHeight, 120)}px`;
     }
-    if (!socketRef.current || !activeConvId) return;
+    if (!socketRef.current || !activeConvId || isDraftConvId(activeConvId)) return;
     if (val.trim()) {
       socketRef.current.emit('typing', { conversationId: activeConvId, userName: user?.name });
       if (typingTimeoutRef.current) clearTimeout(typingTimeoutRef.current);
@@ -1869,7 +2135,7 @@ export default function ChatPage() {
 
   // Phase 1: Pin & Mark-as-Unread Handlers (Inbox Action Sheet)
   const handleTogglePinChat = async (conv) => {
-    if (!conv?._id) return;
+    if (!conv?._id || isDraftConvId(conv._id)) return;
     setChatActionSheetConv(null);
     hapticTap();
     const nextPinned = !conv.isPinned;
@@ -1905,7 +2171,7 @@ export default function ChatPage() {
   };
 
   const handleToggleMarkUnread = async (conv) => {
-    if (!conv?._id) return;
+    if (!conv?._id || isDraftConvId(conv._id)) return;
     setChatActionSheetConv(null);
     hapticTap();
     const currentlyUnread = (conv.unreadCount || 0) > 0 || Boolean(conv.isMarkedUnread);
@@ -2050,7 +2316,7 @@ export default function ChatPage() {
     // Recording finished: return the iOS audio session to playback so voice notes play out loud
     setAudioSessionType(AUDIO_SESSION_PLAYBACK);
     const stopConvId = recordingConvIdRef.current || activeConvIdRef.current;
-    if (socketRef.current && stopConvId) {
+    if (socketRef.current && stopConvId && !isDraftConvId(stopConvId)) {
       socketRef.current.emit('stop_recording_voice', { conversationId: stopConvId });
     }
     recordingConvIdRef.current = null;
@@ -2065,8 +2331,20 @@ export default function ChatPage() {
   };
 
   const uploadAndSendVoiceBlob = async ({ blob, duration, mimeType, waveform, convId: explicitConvId }) => {
-    const convId = explicitConvId || activeConvIdRef.current;
-    if (!convId || !blob) return;
+    const rawConvId = explicitConvId || activeConvIdRef.current;
+    if (!rawConvId || !blob) return;
+
+    let convId = rawConvId;
+    if (isDraftConvId(rawConvId)) {
+      setUploadingVoice(true);
+      try {
+        convId = await ensureRealConversation(rawConvId);
+      } catch (err) {
+        setUploadingVoice(false);
+        showToast(err.response?.data?.message || err.message || 'Could not start conversation.', 'error');
+        return;
+      }
+    }
 
     const tempId = `temp_voice_${Date.now()}_${Math.random().toString(36).slice(2, 7)}`;
     const localBlobUrl = URL.createObjectURL(blob);
@@ -2403,7 +2681,7 @@ export default function ChatPage() {
         recorder.start(250);
       }
 
-      if (socketRef.current && targetConvId) {
+      if (socketRef.current && targetConvId && !isDraftConvId(targetConvId)) {
         socketRef.current.emit('recording_voice', { conversationId: targetConvId, userName: user?.name });
       }
 
@@ -2443,13 +2721,13 @@ export default function ChatPage() {
     if (rec.state === 'recording' && typeof rec.pause === 'function') {
       rec.pause();
       setIsRecordingPaused(true);
-      if (socketRef.current && targetConvId) {
+      if (socketRef.current && targetConvId && !isDraftConvId(targetConvId)) {
         socketRef.current.emit('stop_recording_voice', { conversationId: targetConvId });
       }
     } else if (rec.state === 'paused' && typeof rec.resume === 'function') {
       rec.resume();
       setIsRecordingPaused(false);
-      if (socketRef.current && targetConvId) {
+      if (socketRef.current && targetConvId && !isDraftConvId(targetConvId)) {
         socketRef.current.emit('recording_voice', { conversationId: targetConvId, userName: user?.name });
       }
     } else {
@@ -2512,10 +2790,11 @@ export default function ChatPage() {
  const handleMakeOffer = async (e) => {
  e.preventDefault();
  if (!offerAmount || Number(offerAmount) <= 0 || !activeConvId || isSelfConversation) return;
- const convId = activeConvId;
+ const rawConvId = activeConvId;
 
  setOfferSubmitting(true);
  try {
+ const convId = isDraftConvId(rawConvId) ? await ensureRealConversation(rawConvId) : rawConvId;
  const res = await API.post(`/chat/conversations/${convId}/messages`, {
  messageType: 'offer',
  offer: {
@@ -2525,24 +2804,40 @@ export default function ChatPage() {
  });
 
  if (res.data?.success && res.data.message) {
+ const realMsg = res.data.message;
  if (currentUserIdRef.current) {
- applyLiveMessageToCache(currentUserIdRef.current, { ...res.data.message, conversation: convId });
+ applyLiveMessageToCache(currentUserIdRef.current, { ...realMsg, conversation: convId });
  }
  if (String(activeConvIdRef.current || '') === String(convId)) {
  setMessages((prev) => {
- if (prev.some((m) => m._id === res.data.message._id)) return prev;
- return [...prev, res.data.message];
+ if (prev.some((m) => m._id === realMsg._id)) return prev;
+ return [...prev, realMsg];
  });
  }
+ setConversations((prev) =>
+ sortConversations(
+ prev.map((c) =>
+ String(c._id) === String(convId)
+ ? {
+ ...c,
+ status: res.data.conversationStatus || c.status,
+ senderMessageCount: res.data.senderMessageCount ?? (c.senderMessageCount || 0) + 1,
+ lastMessage: realMsg,
+ lastMessageAt: realMsg.createdAt || new Date().toISOString(),
+ }
+ : c
+ )
+ )
+ );
  setMakeOfferModalOpen(false);
  setOfferAmount('');
  setOfferNote('');
- if (res.data.message.offer?.status === 'declined') {
+ if (realMsg.offer?.status === 'declined') {
  showToast('Offer was automatically declined (below seller minimum).', 'error');
  }
  }
  } catch (err) {
- showToast(err.response?.data?.message || 'Failed to send offer.', 'error');
+ showToast(err.response?.data?.message || err.message || 'Failed to send offer.', 'error');
  } finally {
  setOfferSubmitting(false);
  }
@@ -2606,10 +2901,11 @@ export default function ChatPage() {
  // Submit In-Chat Safe Meetup Proposal
  const handleSendMeetupProposal = async (spot) => {
  if (!activeConvId || isSelfConversation) return;
- const convId = activeConvId;
+ const rawConvId = activeConvId;
 
  setMeetupSubmitting(true);
  try {
+ const convId = isDraftConvId(rawConvId) ? await ensureRealConversation(rawConvId) : rawConvId;
  const res = await API.post(`/chat/conversations/${convId}/messages`, {
  messageType: 'meetup_proposal',
  meetup: {
@@ -2629,20 +2925,36 @@ export default function ChatPage() {
  });
 
  if (res.data?.success && res.data.message) {
+ const realMsg = res.data.message;
  if (currentUserIdRef.current) {
- applyLiveMessageToCache(currentUserIdRef.current, { ...res.data.message, conversation: convId });
+ applyLiveMessageToCache(currentUserIdRef.current, { ...realMsg, conversation: convId });
  }
  if (String(activeConvIdRef.current || '') === String(convId)) {
  setMessages((prev) => {
- if (prev.some((m) => m._id === res.data.message._id)) return prev;
- return [...prev, res.data.message];
+ if (prev.some((m) => m._id === realMsg._id)) return prev;
+ return [...prev, realMsg];
  });
  }
+ setConversations((prev) =>
+ sortConversations(
+ prev.map((c) =>
+ String(c._id) === String(convId)
+ ? {
+ ...c,
+ status: res.data.conversationStatus || c.status,
+ senderMessageCount: res.data.senderMessageCount ?? (c.senderMessageCount || 0) + 1,
+ lastMessage: realMsg,
+ lastMessageAt: realMsg.createdAt || new Date().toISOString(),
+ }
+ : c
+ )
+ )
+ );
  setMeetupModalOpen(false);
  setMeetupWhen('');
  }
  } catch (err) {
- showToast(err.response?.data?.message || 'Failed to send meetup proposal.', 'error');
+ showToast(err.response?.data?.message || err.message || 'Failed to send meetup proposal.', 'error');
  } finally {
  setMeetupSubmitting(false);
  }
@@ -2916,6 +3228,7 @@ export default function ChatPage() {
 
  // Accept Message Request
  const handleAcceptRequest = async () => {
+ if (!activeConvId || isDraftConvId(activeConvId)) return;
  setActionLoading(true);
  try {
  const res = await API.patch(`/chat/conversations/${activeConvId}/accept`);
@@ -2934,6 +3247,7 @@ export default function ChatPage() {
 
  // Decline Message Request
  const handleDeclineRequest = () => {
+ if (!activeConvId || isDraftConvId(activeConvId)) return;
  setConfirmModalConfig({
  isOpen: true,
  title: 'Decline Message Request?',
@@ -3024,7 +3338,7 @@ export default function ChatPage() {
 
  // Delete Chat (Removes thread from current user's inbox; purges fully when both users delete)
  const promptDeleteConversation = (conv) => {
- if (!conv?._id) return;
+ if (!conv?._id || isDraftConvId(conv._id)) return;
  const partner = getOtherParticipant(conv);
  setChatActionSheetConv(null);
  setMoreMenuOpen(false);
@@ -3732,6 +4046,7 @@ export default function ChatPage() {
  </Link>
  )}
 
+ {!isActiveDraft && (
  <button
  type="button"
  onClick={() => {
@@ -3752,6 +4067,7 @@ export default function ChatPage() {
  </>
  )}
  </button>
+ )}
 
  {!isOtherUserBlocked ? (
  <button
@@ -3776,6 +4092,7 @@ export default function ChatPage() {
  </button>
  )}
 
+ {!isActiveDraft && (
  <button
  type="button"
  onClick={() => promptDeleteConversation(activeConversation)}
@@ -3784,6 +4101,7 @@ export default function ChatPage() {
  <Trash2 className="w-3.5 h-3.5 text-rose-500" />
  Delete Chat
  </button>
+ )}
  </div>
  </>
  )}
@@ -3949,7 +4267,7 @@ export default function ChatPage() {
  )}
 
  {/* TikTok-style Request Status Alert */}
- {isPending && amIInitiator && (
+ {!isActiveDraft && isPending && amIInitiator && senderMessageCount > 0 && (
  <div className="bg-slate-100 border-b border-slate-200 px-4 py-1.5 text-[11px] text-slate-700 flex items-center gap-2 shrink-0">
  <span className="w-2 h-2 rounded-full bg-brand-500 animate-pulse shrink-0" />
  <span>
@@ -5105,6 +5423,11 @@ export default function ChatPage() {
  </div>
  )}
  </>
+ ) : loadingDraftListing ? (
+ <div className="flex-1 flex flex-col items-center justify-center p-6 text-slate-400 space-y-3">
+ <Loader2 className="w-6 h-6 text-brand-500 animate-spin" />
+ <p className="text-xs font-semibold text-slate-500">Preparing chat...</p>
+ </div>
  ) : (
  <div className="flex-1 flex flex-col items-center justify-center p-6 text-slate-400 space-y-3">
  <div className="w-14 h-14 rounded-2xl bg-brand-50 border border-brand-200/80 text-brand-500 flex items-center justify-center">

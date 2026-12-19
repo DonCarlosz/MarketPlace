@@ -108,7 +108,7 @@ const SAFE_MEETUP_PRESETS = [
 ];
 
 const SINGLE_STEPS = [{ label: 'Item' }, { label: 'Specifics' }, { label: 'Pricing' }];
-const SERVICE_STEPS = [{ label: 'Service' }, { label: 'Details' }, { label: 'Rates & Area' }];
+const SERVICE_STEPS = [{ label: 'Service' }, { label: 'Details' }, { label: 'Rate' }];
 const SERVICE_FORMAT_PRESETS = [
  'In-Shop / Studio',
  'Home / Mobile Visits',

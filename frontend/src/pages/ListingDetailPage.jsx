@@ -92,7 +92,6 @@ export default function ListingDetailPage() {
  const [reportDetails, setReportDetails] = useState('');
  const [reportSubmitting, setReportSubmitting] = useState(false);
  const [reportSuccess, setReportSuccess] = useState(false);
- const [actionLoading, setActionLoading] = useState(false);
  const [shareFeedback, setShareFeedback] = useState(false);
  const [statusUpdating, setStatusUpdating] = useState(false);
  const [safetyTipsOpen, setSafetyTipsOpen] = useState(false);
@@ -301,7 +300,7 @@ export default function ListingDetailPage() {
  };
  }, [id]);
 
- const handleStartChat = async () => {
+ const handleStartChat = () => {
  if (!user) {
  openAuthModal('login');
  return;
@@ -315,17 +314,10 @@ export default function ListingDetailPage() {
  return;
  }
 
- setActionLoading(true);
- try {
- const res = await API.post('/chat/conversations', { listingId: listing._id });
- if (res.data?.success && res.data.conversation?._id) {
- navigate(`/messages?conversationId=${res.data.conversation._id}`);
- }
- } catch (err) {
- showToast(err.response?.data?.message || 'Failed to open chat.', 'error');
- } finally {
- setActionLoading(false);
- }
+ // Open a local draft thread first so no conversation or message request is created until a message is sent
+ navigate(`/messages?composeListing=${listing._id}`, {
+ state: { composeListing: listing },
+ });
  };
 
  const handleOpenOfferModal = () => {
@@ -729,14 +721,11 @@ export default function ListingDetailPage() {
  <button
  type="button"
  onClick={handleStartChat}
- disabled={actionLoading}
  className="w-full flex items-center justify-center gap-2 py-3 px-4 bg-brand-600 hover:bg-brand-700 text-white font-bold text-xs sm:text-sm rounded-xl transition-colors cursor-pointer"
  >
  <MessageCircle className="w-4 h-4" />
  <span>
- {actionLoading
- ? 'Connecting...'
- : listing.mode === 'service'
+ {listing.mode === 'service'
  ? 'Message Provider to Book'
  : 'Message Seller to Meet'}
  </span>

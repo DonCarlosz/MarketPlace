@@ -148,12 +148,13 @@ export const getUnreadSummary = async (req, res, next) => {
       participants: userId,
       deletedBy: { $ne: userId },
       status: { $ne: 'declined' },
+      lastMessage: { $ne: null },
     })
-      .select('_id status receiver clearedAt markedUnreadBy')
+      .select('_id status receiver lastMessage clearedAt markedUnreadBy')
       .lean();
 
     const pendingRequests = conversations.filter(
-      (c) => c.status === 'pending' && c.receiver?.toString() === userIdStr
+      (c) => c.status === 'pending' && Boolean(c.lastMessage) && c.receiver?.toString() === userIdStr
     ).length;
 
     const unreadByConv = new Map();
@@ -188,7 +189,7 @@ export const getUnreadSummary = async (req, res, next) => {
       if (isMarked) {
         markedUnreadCount += 1;
         if (!hasUnreadMsgs) markedUnreadExtra += 1;
-      } else if (c.status === 'pending' && c.receiver?.toString() === userIdStr && !hasUnreadMsgs) {
+      } else if (c.status === 'pending' && Boolean(c.lastMessage) && c.receiver?.toString() === userIdStr && !hasUnreadMsgs) {
         pendingRequestsExtra += 1;
       }
     }
@@ -215,7 +216,8 @@ export const getConversations = async (req, res, next) => {
     const userIdStr = userId.toString();
     const rawLimit = Number.parseInt(req.query.limit, 10);
     const limit = Number.isFinite(rawLimit) && rawLimit > 0 ? Math.min(rawLimit, 200) : 100;
-    const baseFilter = { participants: userId, deletedBy: { $ne: userId } };
+    // Never surface empty 0-message ghost conversations in inbox or Message Requests
+    const baseFilter = { participants: userId, deletedBy: { $ne: userId }, lastMessage: { $ne: null } };
     const withPopulate = (q) =>
       q
         .populate('participants', 'name avatar location isVerified lastSeenAt')
@@ -352,6 +354,7 @@ export const getConversationsWithUser = async (req, res, next) => {
     const conversations = await Conversation.find({
       participants: { $all: [userId, otherId] },
       deletedBy: { $ne: userId },
+      lastMessage: { $ne: null },
     })
       .select('_id status receiver')
       .lean();

@@ -8,7 +8,7 @@ import { Check, ChevronRight } from 'lucide-react';
  */
 export default function WizardStepper({ steps, current, isReachable, isDone, onSelect, className = '' }) {
   return (
-    <div className={`flex items-center gap-2 select-none ${className}`}>
+    <div className={`flex items-center gap-1.5 sm:gap-2 max-w-full overflow-x-auto no-scrollbar select-none ${className}`}>
       {steps.map((s, idx) => {
         const n = idx + 1;
         const active = current === n;
@@ -23,7 +23,7 @@ export default function WizardStepper({ steps, current, isReachable, isDone, onS
               onClick={() => reachable && onSelect?.(n)}
               aria-current={active ? 'step' : undefined}
               aria-disabled={!active && !reachable ? 'true' : undefined}
-              className={`flex items-center gap-2 px-3 py-1.5 rounded-xl text-xs font-bold transition whitespace-nowrap ${
+              className={`flex items-center gap-1.5 sm:gap-2 px-2.5 sm:px-3 py-1.5 rounded-xl text-xs font-bold transition whitespace-nowrap shrink-0 ${
                 active
                   ? 'bg-brand-500 text-white '
                   : reachable
