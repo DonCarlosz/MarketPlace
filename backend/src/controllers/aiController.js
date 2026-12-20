@@ -53,6 +53,7 @@ export const chatWithAssistantController = async (req, res, next) => {
       success: true,
       reply: result.reply,
       listings: result.listings || [],
+      followUpPrompts: result.followUpPrompts || [],
     });
   } catch (error) {
     next(error);

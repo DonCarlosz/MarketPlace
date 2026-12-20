@@ -85,10 +85,17 @@ CRITICAL TRUTH & ANTI-HALLUCINATION RULES (HIGHEST PRIORITY):
    - Format prices with the Naira sign and commas (e.g. ₦45,000).
    - NEVER use em dashes or en dashes. Use standard hyphens (-), colons (:), or bullet points (- ).
    - When matching listings are returned, briefly highlight the exact matching items (title, exact price, city, seller) and let the user know they can tap the cards below to open details or chat.
+   - If totalMatchingListings is larger than the number of matchedListings shown, mention how many total matching listings exist and invite the user to refine by city, budget, or condition.
+7. BROAD / HIGH-DEMAND PROMPTS (needsNarrowing === true):
+   - When needsNarrowing is true (for example, the user asked broadly what is available on oBuy or asked to see all listings without specifying an item, category, city, mode, seller, or budget), NEVER try to dump or list everything in the marketplace.
+   - Give a short overview using marketplaceOverview (total active listings if greater than 0, top active categories, top cities, and the three modes: Second-Hand Goods, Brand-New Items, and Local Services).
+   - Ask the user to narrow down by telling you what item or category they want, their city or state, their budget (for example, under ₦50,000), or whether they want second-hand, brand-new, or a local service. Mention that they can also tap one of the quick options below.
 `.trim();
 
-// Short-lived cached snapshot of live active marketplace inventory (30 seconds)
+// Short-lived cached snapshot of live active marketplace inventory (60 seconds)
 let snapshotCache = { data: null, expiresAt: 0 };
+
+const GENERIC_PLACE_WORDS = new Set(['nigeria', 'all', 'anywhere', 'everywhere', 'any', 'nationwide']);
 
 async function getMarketplaceSnapshot() {
   const now = Date.now();
@@ -97,65 +104,217 @@ async function getMarketplaceSnapshot() {
   }
 
   try {
-    const activeListings = await Listing.find({ status: 'active' })
-      .populate('seller', 'name isVerified location')
-      .select('title price priceType mode category condition location.city seller createdAt')
-      .sort({ createdAt: -1 })
-      .limit(50)
-      .lean();
+    const [facet] = await Listing.aggregate([
+      { $match: { status: 'active' } },
+      {
+        $facet: {
+          total: [{ $count: 'count' }],
+          byMode: [{ $group: { _id: '$mode', count: { $sum: 1 } } }],
+          topCategories: [
+            { $match: { category: { $type: 'string', $ne: '' } } },
+            { $group: { _id: '$category', count: { $sum: 1 } } },
+            { $sort: { count: -1, _id: 1 } },
+            { $limit: 8 },
+          ],
+          topCities: [
+            { $match: { 'location.city': { $type: 'string', $ne: '' } } },
+            { $group: { _id: '$location.city', count: { $sum: 1 } } },
+            { $sort: { count: -1, _id: 1 } },
+            { $limit: 8 },
+          ],
+        },
+      },
+    ]);
 
-    const totalActive = await Listing.countDocuments({ status: 'active' });
+    const totalActive = facet?.total?.[0]?.count || 0;
     const countsByMode = { 'second-hand': 0, new: 0, service: 0 };
-    const citySet = new Set();
-    const categorySet = new Set();
-    const sellerMap = new Map();
-
-    const catalogIndex = activeListings.map((l) => {
-      if (countsByMode[l.mode] !== undefined) countsByMode[l.mode] += 1;
-      const city = l.location?.city || 'Nigeria';
-      citySet.add(city);
-      if (l.category) categorySet.add(l.category);
-      const sellerName = l.seller?.name || 'Local Seller';
-      if (!sellerMap.has(sellerName)) {
-        sellerMap.set(sellerName, {
-          name: sellerName,
-          verified: Boolean(l.seller?.isVerified),
-          city: l.seller?.location?.city || city,
-        });
+    for (const entry of facet?.byMode || []) {
+      if (entry?._id && countsByMode[entry._id] !== undefined) {
+        countsByMode[entry._id] = entry.count;
       }
-      return {
-        id: l._id.toString(),
-        title: l.title,
-        price: l.price,
-        mode: l.mode,
-        category: l.category,
-        city,
-        sellerName,
-      };
-    });
+    }
+
+    const topCategories = (facet?.topCategories || []).map((c) => ({
+      name: c._id,
+      count: c.count,
+    }));
+    const topCities = (facet?.topCities || []).map((c) => ({
+      name: c._id,
+      count: c.count,
+    }));
 
     const data = {
       totalActive,
       countsByMode,
-      activeCities: [...citySet],
-      activeCategories: [...categorySet],
-      activeSellers: [...sellerMap.values()],
-      catalogIndex: catalogIndex.slice(0, 35),
+      topCategories,
+      topCities,
+      activeCities: topCities.map((c) => c.name),
+      activeCategories: topCategories.map((c) => c.name),
+      activeSellers: [],
     };
 
-    snapshotCache = { data, expiresAt: now + 30 * 1000 };
+    snapshotCache = { data, expiresAt: now + 60 * 1000 };
     return data;
   } catch (err) {
     console.warn('Marketplace snapshot error:', err.message);
     return {
       totalActive: 0,
       countsByMode: { 'second-hand': 0, new: 0, service: 0 },
+      topCategories: [],
+      topCities: [],
       activeCities: [],
       activeCategories: [],
       activeSellers: [],
-      catalogIndex: [],
     };
   }
+}
+
+function isMeaningfulPlace(value) {
+  if (typeof value !== 'string') return false;
+  const normalized = value.trim().toLowerCase();
+  return normalized.length >= 2 && !GENERIC_PLACE_WORDS.has(normalized);
+}
+
+/**
+ * Determine whether a user search/browse intent is too broad to dump listings directly.
+ * Broad prompts (e.g. "What items are currently available on oBuy?") should guide the user
+ * to narrow down by category, location, mode, or budget instead of dumping random items.
+ */
+export function isBroadUnfilteredIntent(intent) {
+  if (!intent) return false;
+  if (intent.intentType !== 'browse_all' && intent.intentType !== 'search') return false;
+
+  const hasKeyword = buildKeywordPatterns(intent.query).length > 0;
+  const hasCategory = typeof intent.category === 'string' && intent.category.trim().length > 0;
+  const hasMode = ['second-hand', 'new', 'service'].includes(intent.mode);
+  const hasCity = isMeaningfulPlace(intent.city);
+  const hasPrice = intent.maxPrice != null || intent.minPrice != null;
+  const hasSeller = typeof intent.sellerName === 'string' && intent.sellerName.trim().length > 0;
+
+  return !(hasKeyword || hasCategory || hasMode || hasCity || hasPrice || hasSeller);
+}
+
+/**
+ * Build up to 4 clickable narrowing prompts grounded in live marketplace categories, cities, and modes.
+ */
+export function buildNarrowingFollowUps(snapshot = {}, userContext = {}) {
+  const suggestions = [];
+  const addUnique = (text) => {
+    const clean = typeof text === 'string' ? text.trim() : '';
+    if (!clean) return;
+    if (!suggestions.some((s) => s.toLowerCase() === clean.toLowerCase())) {
+      suggestions.push(clean);
+    }
+  };
+
+  const categories = (snapshot.topCategories || []).map((c) => c.name || c).filter(Boolean);
+  const cities = (snapshot.topCities || []).map((c) => c.name || c).filter(Boolean);
+  const countsByMode = snapshot.countsByMode || {};
+
+  if (categories[0]) {
+    addUnique(`Show me ${categories[0]}`);
+  }
+  if (categories[1]) {
+    addUnique(`${categories[1]} under ₦100,000`);
+  } else if (categories[0]) {
+    addUnique(`${categories[0]} under ₦100,000`);
+  }
+
+  const preferredCity = isMeaningfulPlace(userContext.city)
+    ? userContext.city.trim()
+    : cities.find((c) => isMeaningfulPlace(c));
+  if (preferredCity) {
+    addUnique(`Items available in ${preferredCity}`);
+  }
+
+  if (countsByMode.service > 0) {
+    addUnique('Local services available now');
+  } else if (countsByMode['second-hand'] > 0) {
+    addUnique('Second-hand deals under ₦50,000');
+  } else if (countsByMode.new > 0) {
+    addUnique('Brand-new items available');
+  }
+
+  const defaults = [
+    'Phones under ₦150,000',
+    'Electronics in Lagos',
+    'Local services near me',
+    'Second-hand items under ₦50,000',
+  ];
+  for (const fallback of defaults) {
+    if (suggestions.length >= 4) break;
+    addUnique(fallback);
+  }
+
+  return suggestions.slice(0, 4);
+}
+
+/**
+ * Build up to 3 refinement chips when a targeted search matches more listings than shown.
+ */
+export function buildRefinementFollowUps(intent = {}, snapshot = {}, userContext = {}) {
+  const suggestions = [];
+  const addUnique = (text) => {
+    const clean = typeof text === 'string' ? text.trim() : '';
+    if (!clean) return;
+    if (!suggestions.some((s) => s.toLowerCase() === clean.toLowerCase())) {
+      suggestions.push(clean);
+    }
+  };
+
+  const rawSubject = (intent.query || intent.category || (intent.mode === 'service' ? 'Services' : 'Items')).trim();
+  const subject = rawSubject.length > 32 ? rawSubject.slice(0, 32).trim() : rawSubject;
+  const lowerSubject = subject.toLowerCase();
+
+  if (!isMeaningfulPlace(intent.city)) {
+    const cities = (snapshot.topCities || []).map((c) => c.name || c).filter(Boolean);
+    const city = isMeaningfulPlace(userContext.city)
+      ? userContext.city.trim()
+      : cities.find((c) => isMeaningfulPlace(c));
+    if (city) {
+      addUnique(`${subject} in ${city}`);
+    }
+  }
+
+  if (intent.maxPrice == null) {
+    addUnique(`${subject} under ₦100,000`);
+  }
+
+  if (!intent.mode) {
+    addUnique(`Second-hand ${lowerSubject}`);
+  }
+
+  return suggestions.slice(0, 3);
+}
+
+export function buildBroadNarrowingFallbackReply(snapshot = {}) {
+  const total = Number(snapshot.totalActive || 0);
+  const categories = (snapshot.topCategories || []).slice(0, 4).map((c) => c.name || c).filter(Boolean);
+  const cities = (snapshot.topCities || []).slice(0, 4).map((c) => c.name || c).filter(Boolean);
+
+  const lines = [];
+  if (total > 0) {
+    lines.push(
+      `There are currently **${total.toLocaleString()}** active listings on oBuy across Second-Hand Goods, Brand-New Items, and Local Services.`
+    );
+  } else {
+    lines.push(
+      `oBuy covers Second-Hand Goods, Brand-New Items, and Local Services across Nigeria.`
+    );
+  }
+
+  if (categories.length > 0) {
+    lines.push(`Popular categories right now: ${categories.join(', ')}.`);
+  }
+  if (cities.length > 0) {
+    lines.push(`Active locations include: ${cities.join(', ')}.`);
+  }
+
+  lines.push(
+    `To help you find the right match quickly, narrow it down by telling me:\n- **Item or category** (for example: phones, laptops, solar repair)\n- **City or state** (for example: Lagos, Abuja, Benin City)\n- **Budget** (for example: under ₦100,000)\n- **Type** (second-hand, brand-new, or local service)\n\nYou can also tap one of the quick options below.`
+  );
+
+  return lines.join('\n\n');
 }
 
 function serializeListingForAi(l, includeDetails = false) {
@@ -468,6 +627,7 @@ async function queryDatabaseListings(intent) {
       if (sellerUsers.length === 0) {
         return {
           listings: [],
+          totalMatches: 0,
           sellerNotFound: intent.sellerName.trim(),
           crossCityAlternatives: [],
         };
@@ -478,21 +638,27 @@ async function queryDatabaseListings(intent) {
     const primaryFilter = buildFilter({ includeCity: true });
     if (sellerIds) primaryFilter.seller = { $in: sellerIds };
 
-    let rawListings = await Listing.find(primaryFilter)
-      .populate('seller', 'name location isVerified feedbackScore avatar')
-      .sort(sortSpec)
-      .limit(8)
-      .lean();
+    let [rawListings, totalMatches] = await Promise.all([
+      Listing.find(primaryFilter)
+        .populate('seller', 'name location isVerified feedbackScore avatar')
+        .sort(sortSpec)
+        .limit(8)
+        .lean(),
+      Listing.countDocuments(primaryFilter),
+    ]);
 
     // If category filter was overly narrow (e.g. AI guessed 'Phones & Tablets' when DB uses 'Electronics') and keywords were present, retry without category
     if (rawListings.length === 0 && intent.category && intent.query) {
       const relaxed = { ...primaryFilter };
       delete relaxed.category;
-      rawListings = await Listing.find(relaxed)
-        .populate('seller', 'name location isVerified feedbackScore avatar')
-        .sort(sortSpec)
-        .limit(8)
-        .lean();
+      [rawListings, totalMatches] = await Promise.all([
+        Listing.find(relaxed)
+          .populate('seller', 'name location isVerified feedbackScore avatar')
+          .sort(sortSpec)
+          .limit(8)
+          .lean(),
+        Listing.countDocuments(relaxed),
+      ]);
     }
 
     // Strict price verification safety net
@@ -526,14 +692,16 @@ async function queryDatabaseListings(intent) {
         .map((l) => serializeListingForAi(l, true));
     }
 
+    const serializedListings = rawListings.slice(0, 6).map((l) => serializeListingForAi(l, true));
     return {
-      listings: rawListings.slice(0, 6).map((l) => serializeListingForAi(l, true)),
+      listings: serializedListings,
+      totalMatches: Math.max(totalMatches, serializedListings.length),
       sellerNotFound: null,
       crossCityAlternatives,
     };
   } catch (err) {
     console.error('Error querying listings for AI assistant:', err);
-    return { listings: [], sellerNotFound: null, crossCityAlternatives: [] };
+    return { listings: [], totalMatches: 0, sellerNotFound: null, crossCityAlternatives: [] };
   }
 }
 
@@ -583,19 +751,29 @@ export async function chatWithAssistant({ messages, userContext = {} }) {
   ]);
 
   let matchedListings = [];
+  let totalMatchingListings = 0;
   let sellerNotFound = null;
   let crossCityAlternatives = [];
+  let followUpPrompts = [];
   let intent = null;
 
   if (ai) {
     try {
       intent = await extractSearchIntent(messages, snapshot, currentListing);
+      const needsNarrowing = isBroadUnfilteredIntent(intent);
 
-      if (intent.intentType === 'search' || intent.intentType === 'browse_all') {
+      if (needsNarrowing) {
+        followUpPrompts = buildNarrowingFollowUps(snapshot, userContext);
+      } else if (intent.intentType === 'search' || intent.intentType === 'browse_all') {
         const dbResult = await queryDatabaseListings(intent);
         matchedListings = dbResult.listings;
+        totalMatchingListings = dbResult.totalMatches;
         sellerNotFound = dbResult.sellerNotFound;
         crossCityAlternatives = dbResult.crossCityAlternatives;
+
+        if (totalMatchingListings > matchedListings.length) {
+          followUpPrompts = buildRefinementFollowUps(intent, snapshot, userContext);
+        }
       }
 
       // Build compact, strictly factual database payload for this turn
@@ -608,18 +786,20 @@ export async function chatWithAssistant({ messages, userContext = {} }) {
         marketplaceOverview: {
           totalActiveListings: snapshot.totalActive,
           countsByMode: snapshot.countsByMode,
+          topCategories: snapshot.topCategories,
+          topCities: snapshot.topCities,
           activeCities: snapshot.activeCities,
           activeCategories: snapshot.activeCategories,
-          activeSellers: snapshot.activeSellers.map((s) => s.name),
         },
         trustedLogistics,
         detectedIntent: intent,
+        needsNarrowing,
+        suggestedFollowUpPrompts: followUpPrompts,
         sellerNotFound,
         activeViewingListing: currentListing || null,
+        totalMatchingListings,
         matchedListings,
         crossCityAlternatives,
-        // Include compact live catalog index so general/comparison/follow-up questions never hallucinate
-        liveCatalogIndex: snapshot.catalogIndex,
       };
 
       // Convert prior conversation history into true multi-turn Gemini contents
@@ -661,6 +841,7 @@ export async function chatWithAssistant({ messages, userContext = {} }) {
       return {
         reply: sanitizeAiText(text),
         listings: cardListings,
+        followUpPrompts,
       };
     } catch (err) {
       console.error('AI chat error, using verified database fallback:', err.message);
@@ -669,10 +850,24 @@ export async function chatWithAssistant({ messages, userContext = {} }) {
 
   // Honest fallback if Gemini API is completely unreachable
   const fallbackIntent = heuristicIntentFallback(lastMessage, snapshot);
+  const fallbackNeedsNarrowing = isBroadUnfilteredIntent(fallbackIntent);
+
+  if (fallbackNeedsNarrowing) {
+    return {
+      reply: buildBroadNarrowingFallbackReply(snapshot),
+      listings: [],
+      followUpPrompts: buildNarrowingFollowUps(snapshot, userContext),
+    };
+  }
+
   if (fallbackIntent.intentType === 'search' || fallbackIntent.intentType === 'browse_all') {
     const dbRes = await queryDatabaseListings(fallbackIntent);
     matchedListings = dbRes.listings;
+    totalMatchingListings = dbRes.totalMatches;
     sellerNotFound = dbRes.sellerNotFound;
+    if (totalMatchingListings > matchedListings.length) {
+      followUpPrompts = buildRefinementFollowUps(fallbackIntent, snapshot, userContext);
+    }
   }
 
   const cardListings = matchedListings.map(
@@ -682,9 +877,13 @@ export async function chatWithAssistant({ messages, userContext = {} }) {
 
   let fallbackReply;
   if (sellerNotFound) {
-    fallbackReply = `I could not find any active seller named "${sellerNotFound}" on oBuy right now. You can browse all active listings on the Market tab.`;
+    fallbackReply = `I could not find any active seller named "${sellerNotFound}" on oBuy right now. You can browse active listings on the Market tab.`;
   } else if (cardListings.length > 0) {
-    fallbackReply = `I found ${cardListings.length} active listing${cardListings.length > 1 ? 's' : ''} matching your request on oBuy. Tap any card below to view full details, chat with the seller, or make an offer.`;
+    const moreNote =
+      totalMatchingListings > cardListings.length
+        ? ` Showing ${cardListings.length} of ${totalMatchingListings.toLocaleString()} matching listings. Narrow by city, budget, or condition to see closer matches.`
+        : '';
+    fallbackReply = `I found ${cardListings.length} active listing${cardListings.length > 1 ? 's' : ''} matching your request on oBuy.${moreNote} Tap any card below to view full details, chat with the seller, or make an offer.`;
   } else {
     fallbackReply = `Our AI engine is momentarily busy, so I could not generate a full custom answer right now. You can browse active items directly on the Market tab, or try asking again in a few seconds.`;
   }
@@ -692,6 +891,7 @@ export async function chatWithAssistant({ messages, userContext = {} }) {
   return {
     reply: fallbackReply,
     listings: cardListings,
+    followUpPrompts,
   };
 }
 

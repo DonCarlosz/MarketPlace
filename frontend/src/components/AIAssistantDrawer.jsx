@@ -17,8 +17,8 @@ import {
 } from 'lucide-react';
 
 const SUGGESTED_PROMPTS = [
-  'What items are currently available on oBuy?',
   'Find electronics under ₦100,000',
+  'Find local services near me',
   'How does the zero-fee peer-to-peer policy work?',
   'Where is the safest place to meet a buyer for a TV?',
 ];
@@ -299,6 +299,9 @@ export default function AIAssistantDrawer() {
             role: 'assistant',
             content: res.data.reply,
             listings: res.data.listings || [],
+            followUpPrompts: Array.isArray(res.data.followUpPrompts)
+              ? res.data.followUpPrompts
+              : [],
           },
         ]);
       } else {
@@ -557,6 +560,26 @@ export default function AIAssistantDrawer() {
                       </div>
                     </div>
                   )}
+
+                  {/* Clickable Narrowing / Refinement Chips on Latest Assistant Reply */}
+                  {!isUser &&
+                    index === messages.length - 1 &&
+                    Array.isArray(msg.followUpPrompts) &&
+                    msg.followUpPrompts.length > 0 && (
+                      <div className="flex flex-wrap gap-1.5 pt-1">
+                        {msg.followUpPrompts.map((prompt, fIdx) => (
+                          <button
+                            key={fIdx}
+                            type="button"
+                            onClick={() => handleSend(prompt)}
+                            disabled={loading}
+                            className="px-2.5 py-1.5 rounded-xl bg-brand-50 hover:bg-brand-100 border border-brand-200 text-brand-800 text-[11px] font-semibold transition cursor-pointer text-left disabled:opacity-50"
+                          >
+                            {prompt}
+                          </button>
+                        ))}
+                      </div>
+                    )}
                 </div>
               </div>
             );
