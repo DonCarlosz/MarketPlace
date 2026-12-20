@@ -802,62 +802,56 @@ export default function HomePage() {
  <div className="min-h-screen bg-slate-50 flex flex-col w-full max-w-full overflow-x-clip">
  <SafetyBanner />
 
- {/* Compact Native Market Header: Mode Switcher + Full-Width Search + Scrollable Category Pills */}
- <section className="bg-white border-b border-slate-200 pt-4 pb-3.5 sm:pt-5 sm:pb-4 px-4 sm:px-6 lg:px-8">
- <div className="max-w-7xl mx-auto space-y-3">
- <div className="flex flex-col md:flex-row md:items-center md:justify-between gap-3">
- {/* Mode Switcher Tabs (Calm unified light-theme active pill with zero jumpy color flashes) */}
- <div className="w-full md:w-auto md:min-w-[360px] max-w-md mx-auto md:mx-0 p-1 bg-slate-100/90 rounded-2xl sm:rounded-full border border-slate-200/90 grid grid-cols-3 gap-1 shrink-0">
+ {/* Compact Native Market Header: Underline Mode Nav + Search + Category Pills */}
+ <section className="bg-white border-b border-slate-200 px-4 sm:px-6 lg:px-8 pb-2.5 sm:pb-3.5 md:pt-3">
+ <div className="max-w-7xl mx-auto space-y-2 sm:space-y-2.5">
+ <div className="flex flex-col md:flex-row md:items-center md:justify-between gap-2.5 md:gap-5">
+ {/* Mode Switcher Tabs: Slim flush underline tabs on mobile, inline tabs on desktop */}
+ <nav
+ aria-label="Marketplace mode"
+ className="-mx-4 px-2 sm:mx-0 sm:px-0 border-b border-slate-200/80 md:border-b-0 grid grid-cols-3 md:flex md:items-center md:gap-1 shrink-0"
+ >
+ {[
+ { id: 'second-hand', label: 'Second-Hand', Icon: RefreshCw },
+ { id: 'new', label: 'Brand-New', Icon: Sparkles },
+ { id: 'service', label: 'Services', Icon: Wrench },
+ ].map(({ id, label, Icon }) => {
+ const isActive = mode === id;
+ return (
  <button
+ key={id}
  type="button"
  onClick={() => {
- setMode('second-hand');
+ setMode(id);
  setSelectedCategory('All');
  }}
- className={`flex items-center justify-center gap-1 sm:gap-1.5 py-2 px-1 sm:px-3 rounded-xl sm:rounded-full text-[11px] sm:text-xs font-bold transition whitespace-nowrap cursor-pointer ${
- mode === 'second-hand'
- ? 'bg-white text-brand-600 border border-brand-200/90'
- : 'text-slate-600 hover:text-slate-900 hover:bg-white/60 border border-transparent'
+ aria-pressed={isActive}
+ className={`relative flex items-center justify-center gap-1.5 py-2 md:py-2 px-1.5 md:px-3 text-xs font-bold whitespace-nowrap transition-colors cursor-pointer ${
+ isActive
+ ? 'text-brand-600'
+ : 'text-slate-500 hover:text-slate-900'
  }`}
  >
- <RefreshCw className={`w-3.5 h-3.5 shrink-0 ${mode === 'second-hand' ? 'text-brand-500' : 'text-slate-400'}`} />
- <span>Second-Hand</span>
- </button>
- <button
- type="button"
- onClick={() => {
- setMode('new');
- setSelectedCategory('All');
- }}
- className={`flex items-center justify-center gap-1 sm:gap-1.5 py-2 px-1 sm:px-3 rounded-xl sm:rounded-full text-[11px] sm:text-xs font-bold transition whitespace-nowrap cursor-pointer ${
- mode === 'new'
- ? 'bg-white text-brand-600 border border-brand-200/90'
- : 'text-slate-600 hover:text-slate-900 hover:bg-white/60 border border-transparent'
+ <Icon
+ className={`w-3.5 h-3.5 shrink-0 ${
+ isActive ? 'text-brand-500' : 'text-slate-400'
  }`}
- >
- <Sparkles className={`w-3.5 h-3.5 shrink-0 ${mode === 'new' ? 'text-brand-500' : 'text-slate-400'}`} />
- <span>Brand-New</span>
- </button>
- <button
- type="button"
- onClick={() => {
- setMode('service');
- setSelectedCategory('All');
- }}
- className={`flex items-center justify-center gap-1 sm:gap-1.5 py-2 px-1 sm:px-3 rounded-xl sm:rounded-full text-[11px] sm:text-xs font-bold transition whitespace-nowrap cursor-pointer ${
- mode === 'service'
- ? 'bg-white text-brand-600 border border-brand-200/90'
- : 'text-slate-600 hover:text-slate-900 hover:bg-white/60 border border-transparent'
+ />
+ <span>{label}</span>
+ <span
+ aria-hidden="true"
+ className={`absolute bottom-0 left-2 right-2 md:left-1.5 md:right-1.5 h-0.5 rounded-full transition-colors ${
+ isActive ? 'bg-brand-600' : 'bg-transparent'
  }`}
- >
- <Wrench className={`w-3.5 h-3.5 shrink-0 ${mode === 'service' ? 'text-brand-500' : 'text-slate-400'}`} />
- <span>Services</span>
+ />
  </button>
- </div>
+ );
+ })}
+ </nav>
 
- {/* Full-Width Clean Search Bar (Zero Cramped Category Dropdown Inside Input) */}
+ {/* Full-Width Clean Search Bar */}
  <form onSubmit={handleSearchSubmit} className="w-full md:flex-1 md:max-w-2xl">
- <div className="flex items-center bg-slate-50/70 rounded-full border border-slate-300 focus-within:bg-white focus-within:border-brand-500 focus-within:ring-2 focus-within:ring-brand-100 transition p-1">
+ <div className="flex items-center bg-slate-50/70 rounded-full border border-slate-300 focus-within:bg-white focus-within:border-brand-500 focus-within:ring-2 focus-within:ring-brand-100 transition p-0.5 sm:p-1">
  <Search className="w-4 h-4 text-slate-400 ml-3 mr-2 shrink-0" />
  <input
  type="text"
@@ -882,7 +876,7 @@ export default function HomePage() {
  )}
  <button
  type="submit"
- className="px-4 sm:px-5 py-1.5 sm:py-2 bg-brand-600 hover:bg-brand-700 text-white font-bold text-xs sm:text-sm rounded-full transition shrink-0 cursor-pointer"
+ className="px-4 sm:px-5 py-1.5 bg-brand-600 hover:bg-brand-700 text-white font-bold text-xs sm:text-sm rounded-full transition shrink-0 cursor-pointer"
  >
  Search
  </button>
@@ -890,7 +884,7 @@ export default function HomePage() {
  </form>
  </div>
 
- {/* Horizontal 1-Tap Category Pill Strip (Replaces Cramped Select Inside Search Box) */}
+ {/* Horizontal 1-Tap Category Pill Strip */}
  <div className="flex items-center gap-1.5 overflow-x-auto no-scrollbar pb-0.5 -mx-4 px-4 sm:mx-0 sm:px-0">
  {categories.map((cat) => {
  const active = selectedCategory === cat;
@@ -899,7 +893,7 @@ export default function HomePage() {
  key={cat}
  type="button"
  onClick={() => setSelectedCategory(cat)}
- className={`px-3 py-1.5 rounded-full text-xs font-semibold whitespace-nowrap border transition-colors shrink-0 cursor-pointer ${
+ className={`px-3 py-1 rounded-full text-xs font-semibold whitespace-nowrap border transition-colors shrink-0 cursor-pointer ${
  active
  ? 'bg-brand-50 text-brand-700 border-brand-300'
  : 'bg-white text-slate-600 border-slate-200 hover:border-slate-300 hover:text-slate-900'
