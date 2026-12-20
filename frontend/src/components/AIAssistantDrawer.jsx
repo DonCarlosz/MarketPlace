@@ -441,19 +441,9 @@ export default function AIAssistantDrawer() {
             <div className="w-8 h-8 rounded-xl bg-brand-50 border border-brand-200 text-brand-600 flex items-center justify-center shrink-0">
               <Sparkles className="w-4 h-4 text-brand-500" />
             </div>
-            <div>
-              <div className="flex items-center gap-2">
-                <h3 className="font-black text-slate-900 text-sm tracking-tight">
-                  oBuy AI
-                </h3>
-                <span className="px-2 py-0.5 rounded-full bg-brand-50 text-brand-700 font-bold text-[10px] border border-brand-200">
-                  Assistant
-                </span>
-              </div>
-              <p className="text-[11px] text-slate-500">
-                Platform Guide & Conversational Sourcing
-              </p>
-            </div>
+            <h3 className="font-black text-slate-900 text-sm tracking-tight">
+              oBuy AI
+            </h3>
           </div>
 
           <div className="flex items-center gap-1.5">
