@@ -1432,7 +1432,6 @@ export default function AdminDashboardPage() {
                         {r.targetType === 'listing' && r.targetId?._id && (
                           <Link
                             to={`/listing/${r.targetId._id}`}
-                            target="_blank"
                             className={`inline-flex items-center gap-1 px-3 py-1.5 rounded-xl text-xs font-bold ${t.btnSecondary}`}
                           >
                             <ExternalLink className="w-3.5 h-3.5" />
@@ -1555,7 +1554,6 @@ export default function AdminDashboardPage() {
                       <div className="flex flex-wrap items-center gap-1.5 shrink-0">
                         <Link
                           to={`/listing/${l._id}`}
-                          target="_blank"
                           className={`px-2.5 py-1.5 rounded-xl text-[11px] font-bold ${t.btnSecondary}`}
                         >
                           Open
