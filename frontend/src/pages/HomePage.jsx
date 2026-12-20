@@ -804,8 +804,8 @@ export default function HomePage() {
 
  {/* Compact Native Market Header: Underline Mode Nav + Search + Category Pills */}
  <section className="bg-white border-b border-slate-200 px-4 sm:px-6 lg:px-8 pb-2.5 sm:pb-3.5 md:pt-3">
- <div className="max-w-7xl mx-auto space-y-2 sm:space-y-2.5">
- <div className="flex flex-col md:flex-row md:items-center md:justify-between gap-2.5 md:gap-5">
+ <div className="max-w-7xl mx-auto space-y-[9px] sm:space-y-[11px]">
+ <div className="flex flex-col md:flex-row md:items-center md:justify-between gap-[11px] md:gap-5">
  {/* Mode Switcher Tabs: Slim flush underline tabs on mobile, inline tabs on desktop */}
  <nav
  aria-label="Marketplace mode"
@@ -908,7 +908,7 @@ export default function HomePage() {
  </section>
 
  {/* Main Faceted 2-Column Marketplace Layout */}
- <main className="max-w-7xl mx-auto px-4 sm:px-6 lg:px-8 py-6 sm:py-8 flex-grow w-full">
+ <main className="max-w-7xl mx-auto px-4 sm:px-6 lg:px-8 pt-3 pb-6 sm:pt-5 sm:pb-8 flex-grow w-full">
  <div className="flex gap-8 items-start">
  {/* Left Faceted Filter Sidebar (Desktop lg+) */}
  <aside className="hidden lg:block w-64 xl:w-72 shrink-0 sticky top-20 max-h-[calc(100vh-6rem)]">
@@ -944,7 +944,7 @@ export default function HomePage() {
  {/* Right Results Column */}
  <div className="flex-1 min-w-0">
  {/* Top Toolbar: Results count, Mobile Filter trigger, Sort Dropdown & Grid/List View Toggles */}
- <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3 mb-4 pb-4 border-b border-slate-200">
+ <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-2.5 sm:gap-3 mb-3 pb-3 sm:mb-4 sm:pb-3.5 border-b border-slate-200">
  <div>
  <h2 className="text-lg sm:text-xl font-black text-slate-900 capitalize">
  {selectedCategory && selectedCategory !== 'All' ? selectedCategory : 'Available Listings'}
