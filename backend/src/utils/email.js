@@ -8,6 +8,10 @@ dotenv.config({ path: path.join(__dirname, '../../.env') });
 
 const BREVO_API_URL = 'https://api.brevo.com/v3/smtp/email';
 const BREVO_TIMEOUT_MS = 10000;
+const RESEND_API_URL = 'https://api.resend.com/emails';
+const RESEND_TIMEOUT_MS = 10000;
+const DEFAULT_RESEND_FROM = 'oBuy <noreply@obuy.com.ng>';
+const BREVO_VERIFIED_SENDER = 'denrichy111@gmail.com';
 
 const escapeHtml = (value) =>
   String(value ?? '')
@@ -18,11 +22,12 @@ const escapeHtml = (value) =>
     .replace(/'/g, '&#39;');
 
 export const sendOtpEmail = async ({ toEmail, toName = 'Member', otp, purpose = 'signup' }) => {
+  const RESEND_API_KEY = (process.env.RESEND_API_KEY || '').trim();
   const BREVO_API_KEY = (process.env.BREVO_API_KEY || '').trim();
-  if (!BREVO_API_KEY) {
-    throw new Error('Email delivery service is not configured (BREVO_API_KEY missing).');
+  if (!RESEND_API_KEY && !BREVO_API_KEY) {
+    throw new Error('Email delivery service is not configured (RESEND_API_KEY and BREVO_API_KEY missing).');
   }
-  const SENDER_EMAIL = process.env.BREVO_SENDER_EMAIL || 'denrichy111@gmail.com';
+  const SENDER_EMAIL = process.env.BREVO_SENDER_EMAIL || BREVO_VERIFIED_SENDER;
   const SENDER_NAME = process.env.BREVO_SENDER_NAME || 'oBuy';
   const isForgotPassword = purpose === 'forgot_password';
 
@@ -106,46 +111,107 @@ oBuy - Safe, direct neighborhood buying & selling
     </html>
   `.trim();
 
-  const payload = {
-    sender: { name: SENDER_NAME, email: SENDER_EMAIL },
-    to: [{ email: toEmail, name: cleanName }],
-    replyTo: { email: SENDER_EMAIL, name: SENDER_NAME },
+  // Primary: Resend (verified obuy.com.ng domain). Falls back to Brevo on any failure.
+  if (RESEND_API_KEY) {
+    try {
+      const resendResult = await sendViaResend({
+        apiKey: RESEND_API_KEY,
+        from: (process.env.RESEND_FROM_EMAIL || '').trim() || DEFAULT_RESEND_FROM,
+        toEmail,
+        toName: cleanName,
+        subject,
+        textContent,
+        htmlContent,
+        replyTo: process.env.RESEND_REPLY_TO || undefined,
+      });
+      console.log(`[Resend Email] OTP sent to ${toEmail} successfully (Id: ${resendResult.messageId})`);
+      return resendResult;
+    } catch (err) {
+      if (!BREVO_API_KEY) {
+        console.error('[Resend Email] Failed and Brevo fallback is not configured:', err?.message || err);
+        throw err;
+      }
+      console.warn(`[Resend Email] Failed (${err?.message || err}); falling back to Brevo...`);
+    }
+  }
+
+  if (!BREVO_API_KEY) {
+    throw new Error('Email delivery service is not configured (BREVO_API_KEY missing).');
+  }
+
+  return sendViaBrevo({
+    apiKey: BREVO_API_KEY,
+    senderEmail: SENDER_EMAIL,
+    senderName: SENDER_NAME,
+    toEmail,
+    toName: cleanName,
     subject,
     textContent,
     htmlContent,
-  };
+  });
+};
 
-  const response = await fetch(BREVO_API_URL, {
+async function sendViaResend({ apiKey, from, toEmail, toName, subject, textContent, htmlContent, replyTo }) {
+  const payload = {
+    from,
+    to: [toEmail],
+    subject,
+    text: textContent,
+    html: htmlContent,
+  };
+  if (replyTo) payload.reply_to = replyTo;
+
+  const response = await fetch(RESEND_API_URL, {
     method: 'POST',
-    signal: AbortSignal.timeout(BREVO_TIMEOUT_MS),
+    signal: AbortSignal.timeout(RESEND_TIMEOUT_MS),
     headers: {
-      accept: 'application/json',
-      'api-key': BREVO_API_KEY,
+      Authorization: `Bearer ${apiKey}`,
       'content-type': 'application/json',
     },
     body: JSON.stringify(payload),
   });
 
   const data = await response.json().catch(() => ({}));
+  if (!response.ok) {
+    throw new Error(data?.message || `Resend API error (Status ${response.status})`);
+  }
+  return { success: true, messageId: data.id };
+}
+
+async function sendViaBrevo({ apiKey, senderEmail, senderName, toEmail, toName, subject, textContent, htmlContent }) {
+  const payload = {
+    sender: { name: senderName, email: senderEmail },
+    to: [{ email: toEmail, name: toName }],
+    replyTo: { email: senderEmail, name: senderName },
+    subject,
+    textContent,
+    htmlContent,
+  };
+
+  const post = () =>
+    fetch(BREVO_API_URL, {
+      method: 'POST',
+      signal: AbortSignal.timeout(BREVO_TIMEOUT_MS),
+      headers: {
+        accept: 'application/json',
+        'api-key': apiKey,
+        'content-type': 'application/json',
+      },
+      body: JSON.stringify(payload),
+    });
+
+  const response = await post();
+  const data = await response.json().catch(() => ({}));
 
   if (!response.ok) {
     const isSenderIssue =
       (response.status === 400 || response.status === 403) &&
       /sender|domain|not valid|unverified/i.test(String(data?.message || data?.code || ''));
-    if (isSenderIssue && SENDER_EMAIL !== 'denrichy111@gmail.com') {
-      console.warn(`[Brevo Email] Sender ${SENDER_EMAIL} rejected, falling back to verified sender...`);
-      payload.sender.email = 'denrichy111@gmail.com';
-      payload.replyTo.email = 'denrichy111@gmail.com';
-      const fallbackRes = await fetch(BREVO_API_URL, {
-        method: 'POST',
-        signal: AbortSignal.timeout(BREVO_TIMEOUT_MS),
-        headers: {
-          accept: 'application/json',
-          'api-key': BREVO_API_KEY,
-          'content-type': 'application/json',
-        },
-        body: JSON.stringify(payload),
-      });
+    if (isSenderIssue && senderEmail !== BREVO_VERIFIED_SENDER) {
+      console.warn(`[Brevo Email] Sender ${senderEmail} rejected, falling back to verified sender...`);
+      payload.sender.email = BREVO_VERIFIED_SENDER;
+      payload.replyTo.email = BREVO_VERIFIED_SENDER;
+      const fallbackRes = await post();
       const fallbackData = await fallbackRes.json().catch(() => ({}));
       if (fallbackRes.ok) {
         console.log(`[Brevo Email] OTP sent to ${toEmail} successfully via fallback (MessageId: ${fallbackData.messageId})`);
@@ -159,4 +225,4 @@ oBuy - Safe, direct neighborhood buying & selling
 
   console.log(`[Brevo Email] OTP sent to ${toEmail} successfully (MessageId: ${data.messageId})`);
   return { success: true, messageId: data.messageId };
-};
+}

@@ -31,7 +31,7 @@ import {
 export default function Navbar() {
   const { user, logout, openAuthModal } = useAuth();
   const { count: favoritesCount } = useFavorites();
-  const { isInstalled, installApp } = usePWAInstall();
+  const { isInstallable, isInstalled, installApp } = usePWAInstall();
   const { unreadCount } = useNotifications();
   const { openPermissionsCenter, states: permStates } = usePermissions();
   const hasBlockedPermission = Object.values(permStates || {}).includes('denied');
@@ -142,7 +142,7 @@ export default function Navbar() {
               <span>Post Listing</span>
             </Link>
 
-            {!isInstalled && (
+            {isInstallable && !isInstalled && (
               <button
                 type="button"
                 onClick={installApp}
@@ -308,7 +308,7 @@ export default function Navbar() {
               </Link>
             )}
 
-            {!isInstalled && (
+            {isInstallable && !isInstalled && (
               <button
                 type="button"
                 onClick={installApp}
@@ -533,7 +533,7 @@ export default function Navbar() {
                     )}
                   </button>
 
-                  {!isInstalled && (
+                  {isInstallable && !isInstalled && (
                     <button
                       type="button"
                       onClick={() => {

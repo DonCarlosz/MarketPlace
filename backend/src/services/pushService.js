@@ -8,7 +8,7 @@ const webpush = require('web-push');
 let cachedVapid = null;
 let configured = false;
 
-const getVapidSubject = () => (process.env.VAPID_SUBJECT || 'mailto:support@obuy.ng').trim();
+const getVapidSubject = () => (process.env.VAPID_SUBJECT || 'mailto:support@obuy.com.ng').trim();
 
 /**
  * Resolves persistent VAPID keys:
