@@ -1,14 +1,25 @@
 {
   "redirects": [
     {
-      "source": "/:path*",
+      "source": "/",
       "has": [
         {
           "type": "host",
           "value": "obuy.vercel.app"
         }
       ],
-      "destination": "https://obuy.com.ng/:path*",
+      "destination": "https://obuy.com.ng/",
+      "permanent": true
+    },
+    {
+      "source": "/:path+",
+      "has": [
+        {
+          "type": "host",
+          "value": "obuy.vercel.app"
+        }
+      ],
+      "destination": "https://obuy.com.ng/:path+",
       "permanent": true
     }
   ],
