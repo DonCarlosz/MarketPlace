@@ -6,7 +6,7 @@
 import { refreshSession, clearStoredSession } from './api';
 
 const DEFAULT_SOCKET_URL = import.meta.env.PROD
-  ? 'https://marketplace-5wy3.onrender.com'
+  ? 'https://api.obuy.com.ng'
   : 'http://localhost:5000';
 
 const SOCKET_URL = import.meta.env.VITE_SOCKET_URL || DEFAULT_SOCKET_URL;

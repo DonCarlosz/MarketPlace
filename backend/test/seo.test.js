@@ -59,7 +59,7 @@ test('humans get an instant redirect with nonce script', () => {
 test('media URLs become crawler-safe JPEG renditions', () => {
   assert.equal(
     toOgImageUrl('/api/media/listing-1795433557751-49a324c1c46ff84d.webp'),
-    'https://marketplace-5wy3.onrender.com/og/image/listing-1795433557751-49a324c1c46ff84d.jpg'
+    'https://api.obuy.com.ng/og/image/listing-1795433557751-49a324c1c46ff84d.jpg'
   );
   assert.equal(toOgImageUrl('javascript:alert(1)'), null);
   assert.equal(toOgImageUrl(''), null);

@@ -19,10 +19,7 @@ import Media from '../models/Media.js';
 const router = express.Router();
 
 export const SITE_URL = String(process.env.PUBLIC_SITE_URL || 'https://obuy.com.ng').replace(/\/+$/, '');
-const API_PUBLIC_URL = String(
-  process.env.PUBLIC_API_URL ||
-    (process.env.RENDER_EXTERNAL_HOSTNAME ? `https://${process.env.RENDER_EXTERNAL_HOSTNAME}` : 'https://marketplace-5wy3.onrender.com')
-).replace(/\/+$/, '');
+const API_PUBLIC_URL = String(process.env.PUBLIC_API_URL || 'https://api.obuy.com.ng').replace(/\/+$/, '');
 const DEFAULT_OG_IMAGE = `${SITE_URL}/og-default.png`;
 const SITE_NAME = 'oBuy';
 const DEFAULT_DESCRIPTION =

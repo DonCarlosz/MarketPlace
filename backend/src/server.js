@@ -74,6 +74,7 @@ const isOriginAllowed = (origin) => {
         host.endsWith('.obuy.com.ng') ||
         host === 'obuy.ng' ||
         host.endsWith('.obuy.ng') ||
+        host === 'api.obuy.com.ng' ||
         host === 'marketplace-5wy3.onrender.com' ||
         (process.env.RENDER_EXTERNAL_HOSTNAME &&
           host === String(process.env.RENDER_EXTERNAL_HOSTNAME).toLowerCase()))

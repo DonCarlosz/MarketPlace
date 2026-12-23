@@ -89,7 +89,7 @@
           "value": ".*(WhatsApp|whatsapp|Twitterbot|twitterbot|facebookexternalhit|Facebot|meta-externalagent|TelegramBot|Telegrambot|Discordbot|Slackbot|LinkedInBot|linkedinbot|Googlebot|Google-InspectionTool|bingbot|Bingbot|Applebot|Pinterest|pinterest|redditbot|Embedly|SkypeUriPreview|Snapchat|DuckDuckBot|YandexBot|Iframely|vkShare|Viber).*"
         }
       ],
-      "destination": "https://marketplace-5wy3.onrender.com/og/listing/:id"
+      "destination": "https://api.obuy.com.ng/og/listing/:id"
     },
     {
       "source": "/usr/:userId",
@@ -100,7 +100,7 @@
           "value": ".*(WhatsApp|whatsapp|Twitterbot|twitterbot|facebookexternalhit|Facebot|meta-externalagent|TelegramBot|Telegrambot|Discordbot|Slackbot|LinkedInBot|linkedinbot|Googlebot|Google-InspectionTool|bingbot|Bingbot|Applebot|Pinterest|pinterest|redditbot|Embedly|SkypeUriPreview|Snapchat|DuckDuckBot|YandexBot|Iframely|vkShare|Viber).*"
         }
       ],
-      "destination": "https://marketplace-5wy3.onrender.com/og/user/:userId"
+      "destination": "https://api.obuy.com.ng/og/user/:userId"
     },
     {
       "source": "/profile/:userId",
@@ -111,11 +111,11 @@
           "value": ".*(WhatsApp|whatsapp|Twitterbot|twitterbot|facebookexternalhit|Facebot|meta-externalagent|TelegramBot|Telegrambot|Discordbot|Slackbot|LinkedInBot|linkedinbot|Googlebot|Google-InspectionTool|bingbot|Bingbot|Applebot|Pinterest|pinterest|redditbot|Embedly|SkypeUriPreview|Snapchat|DuckDuckBot|YandexBot|Iframely|vkShare|Viber).*"
         }
       ],
-      "destination": "https://marketplace-5wy3.onrender.com/og/user/:userId"
+      "destination": "https://api.obuy.com.ng/og/user/:userId"
     },
     {
       "source": "/sitemap.xml",
-      "destination": "https://marketplace-5wy3.onrender.com/sitemap.xml"
+      "destination": "https://api.obuy.com.ng/sitemap.xml"
     },
     {
       "source": "/((?!assets/).*)",

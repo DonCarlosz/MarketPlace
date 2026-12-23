@@ -299,7 +299,7 @@ export function isTrustedVoiceUrl(rawUrl) {
   const host = parsed.hostname.toLowerCase();
 
   // Absolute URL pointing to our own API /api/media/voice-...
-  const selfHosts = new Set(['marketplace-5wy3.onrender.com', 'localhost', '127.0.0.1']);
+  const selfHosts = new Set(['api.obuy.com.ng', 'marketplace-5wy3.onrender.com', 'localhost', '127.0.0.1']);
   for (const candidate of [process.env.PUBLIC_API_URL, process.env.API_PUBLIC_URL, process.env.CLIENT_URL]) {
     if (!candidate) continue;
     try {

@@ -60,7 +60,7 @@ oBuy - Safe, direct neighborhood buying & selling
 `.trim();
 
   const brandIconUrl = escapeHtml(
-    process.env.BRAND_ICON_URL || 'https://marketplace-5wy3.onrender.com/brand-icon.png'
+    process.env.BRAND_ICON_URL || 'https://api.obuy.com.ng/brand-icon.png'
   );
 
   const htmlContent = `

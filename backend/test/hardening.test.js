@@ -230,6 +230,7 @@ test('isValidPushEndpoint allows trusted browser push services and blocks SSRF t
 test('isTrustedVoiceUrl accepts oBuy media/Cloudinary voice URLs and blocks arbitrary third-party hosts', () => {
   assert.equal(isTrustedVoiceUrl('/api/media/voice-1710000000-abc.m4a'), true);
   assert.equal(isTrustedVoiceUrl('https://marketplace-5wy3.onrender.com/api/media/voice-123.webm'), true);
+  assert.equal(isTrustedVoiceUrl('https://api.obuy.com.ng/api/media/voice-123.webm'), true);
   assert.equal(
     isTrustedVoiceUrl('https://res.cloudinary.com/demo/video/upload/v1710000/obuy/voice/voice-123.m4a'),
     true

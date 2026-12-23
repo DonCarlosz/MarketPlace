@@ -22,7 +22,7 @@ const MEDIA_PATH_RE = /^\/api\/media\/([a-zA-Z0-9._-]+)$/;
 const REMOTE_IMAGE_HOSTS = new Set(['res.cloudinary.com', 'images.unsplash.com']);
 const getSelfApiHosts = () =>
   new Set(
-    ['marketplace-5wy3.onrender.com', process.env.RENDER_EXTERNAL_HOSTNAME]
+    ['api.obuy.com.ng', 'marketplace-5wy3.onrender.com', process.env.RENDER_EXTERNAL_HOSTNAME]
       .filter(Boolean)
       .map((h) => String(h).trim().toLowerCase())
   );
