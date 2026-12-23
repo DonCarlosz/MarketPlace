@@ -34,6 +34,27 @@ export function useIsMobileViewport() {
 }
 
 /**
+ * Tracks the visible viewport height (shrinks while the on-screen keyboard is open on Android)
+ * so the sheet can cap itself to the space actually visible, and grows back to full size the
+ * moment the keyboard closes. Replaces Vaul's repositionInputs, which writes an inline height
+ * while the keyboard is open and restores that stale (short) value after it closes.
+ */
+function useVisibleViewportHeight(active) {
+  const [height, setHeight] = useState(null);
+
+  useEffect(() => {
+    if (!active || typeof window === 'undefined' || !window.visualViewport) return undefined;
+    const vv = window.visualViewport;
+    const update = () => setHeight(Math.round(vv.height));
+    update();
+    vv.addEventListener('resize', update);
+    return () => vv.removeEventListener('resize', update);
+  }, [active]);
+
+  return height;
+}
+
+/**
  * Native-grade Responsive Sheet:
  * - Mobile (< 640px): Draggable iOS/Android bottom sheet powered by Vaul with velocity swipe-to-dismiss.
  * - Desktop (>= 640px): Crisp centered dialog modal with Escape key & backdrop dismiss.
@@ -52,6 +73,7 @@ export default function ResponsiveSheet({
 }) {
   const isMobile = useIsMobileViewport();
   const isIOS = useMemo(() => detectIOSDevice(), []);
+  const visibleHeight = useVisibleViewportHeight(Boolean(open) && isMobile && !isIOS);
 
   const handleClose = useCallback(() => {
     if (typeof document !== 'undefined' && document.activeElement instanceof HTMLElement) {
@@ -91,13 +113,16 @@ export default function ResponsiveSheet({
           if (!nextOpen) handleClose();
         }}
         shouldScaleBackground={false}
-        repositionInputs={!isIOS}
+        repositionInputs={false}
       >
         <Drawer.Portal>
           <Drawer.Overlay className="fixed inset-0 z-[100] bg-slate-900/55" />
           <Drawer.Content
-            className="fixed inset-x-0 bottom-0 z-[101] flex flex-col bg-white rounded-t-3xl border-t border-slate-200 max-h-[92dvh] outline-none"
-            style={{ paddingBottom: 'env(safe-area-inset-bottom, 0px)' }}
+            className="fixed inset-x-0 bottom-0 z-[101] flex flex-col bg-white rounded-t-3xl border-t border-slate-200 outline-none"
+            style={{
+              paddingBottom: 'env(safe-area-inset-bottom, 0px)',
+              maxHeight: visibleHeight ? 'min(92dvh, ' + (visibleHeight - 8) + 'px)' : '92dvh',
+            }}
           >
             {/* Native Drag Pill */}
             <div className="pt-2.5 pb-1.5 flex justify-center shrink-0">
