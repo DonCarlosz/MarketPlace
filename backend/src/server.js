@@ -70,6 +70,8 @@ const isOriginAllowed = (origin) => {
     if (
       isHttps &&
       (host === 'obuy.vercel.app' ||
+        host === 'obuy.com.ng' ||
+        host.endsWith('.obuy.com.ng') ||
         host === 'obuy.ng' ||
         host.endsWith('.obuy.ng') ||
         host === 'marketplace-5wy3.onrender.com' ||

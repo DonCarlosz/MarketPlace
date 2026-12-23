@@ -1,7 +1,8 @@
 import { resolveMediaUrl } from '../services/api';
 import { formatPrice } from './format';
 
-export const SITE_URL = 'https://obuy.vercel.app';
+export const SITE_URL =
+  (import.meta.env.VITE_SITE_URL || '').replace(/\/+$/, '') || 'https://obuy.com.ng';
 const JSON_LD_ID = 'obuy-listing-jsonld';
 
 const collapse = (text) => String(text || '').replace(/\s+/g, ' ').trim();

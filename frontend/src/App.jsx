@@ -177,7 +177,7 @@ function ScrollManager() {
     const canonical = document.getElementById('canonical-link');
     if (canonical) {
       const origin =
-        (import.meta.env.VITE_SITE_URL || '').replace(/\/+$/, '') || 'https://obuy.vercel.app';
+        (import.meta.env.VITE_SITE_URL || '').replace(/\/+$/, '') || 'https://obuy.com.ng';
       canonical.setAttribute('href', `${origin}${pathname || '/'}`);
     }
   }, [pathname]);

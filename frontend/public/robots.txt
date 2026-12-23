@@ -11,4 +11,4 @@ Disallow: /edit/
 Disallow: /favorites
 Disallow: /profile$
 
-Sitemap: https://obuy.vercel.app/sitemap.xml
+Sitemap: https://obuy.com.ng/sitemap.xml

@@ -52,8 +52,8 @@ test('service listings use Service schema and no item condition', () => {
 
 test('humans get an instant redirect with nonce script', () => {
   const html = renderPreviewHtml({ ...buildListingPreview(listing), redirect: true, nonce: 'abc' });
-  assert.ok(html.includes('<meta http-equiv="refresh" content="0;url=https://obuy.vercel.app/listing/6b1f24411674f6815015b02a">'));
-  assert.ok(html.includes('<script nonce="abc">window.location.replace("https://obuy.vercel.app/listing/6b1f24411674f6815015b02a");</script>'));
+  assert.ok(html.includes('<meta http-equiv="refresh" content="0;url=https://obuy.com.ng/listing/6b1f24411674f6815015b02a">'));
+  assert.ok(html.includes('<script nonce="abc">window.location.replace("https://obuy.com.ng/listing/6b1f24411674f6815015b02a");</script>'));
 });
 
 test('media URLs become crawler-safe JPEG renditions', () => {
@@ -83,7 +83,7 @@ test('sitemap is valid XML with listing and seller URLs', () => {
     sellers: [{ _id: 's1', lastListedAt: new Date('2026-12-02T00:00:00Z') }],
   });
   assert.ok(xml.startsWith('<?xml version="1.0" encoding="UTF-8"?>'));
-  assert.ok(xml.includes('<loc>https://obuy.vercel.app/listing/l1</loc>'));
-  assert.ok(xml.includes('<loc>https://obuy.vercel.app/usr/s1</loc>'));
+  assert.ok(xml.includes('<loc>https://obuy.com.ng/listing/l1</loc>'));
+  assert.ok(xml.includes('<loc>https://obuy.com.ng/usr/s1</loc>'));
   assert.ok(xml.includes('<lastmod>2026-12-01T00:00:00.000Z</lastmod>'));
 });
