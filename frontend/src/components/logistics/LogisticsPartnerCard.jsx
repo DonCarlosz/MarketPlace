@@ -49,6 +49,14 @@ const formatPriceGuide = (value) => {
   });
 };
 
+// Display-only tidy of working hours (e.g. "Mon-Sat,8am to 10pm" -> "Mon-Sat, 8am to 10pm").
+// Stored data is not changed.
+const formatWorkingHours = (value) =>
+  String(value || '')
+    .replace(/\s+/g, ' ')
+    .replace(/\s*,\s*/g, ', ')
+    .trim();
+
 const normalizeText = (v) => String(v || '').trim().toLowerCase().replace(/\s+/g, ' ');
 
 const toTelHref = (phone) => {
@@ -198,7 +206,7 @@ export default function LogisticsPartnerCard({
             </p>
           )}
 
-          {(vehiclesAndPrice || partner.workingHours) && (
+          {(vehiclesAndPrice || formatWorkingHours(partner.workingHours)) && (
             <div className="flex flex-wrap items-center gap-x-3 gap-y-1 text-[11px] text-slate-500 pt-0.5">
               {vehiclesAndPrice && (
                 <span className="font-medium text-slate-700">
@@ -207,10 +215,10 @@ export default function LogisticsPartnerCard({
                   {priceText && <span className="font-semibold text-slate-800">{priceText}</span>}
                 </span>
               )}
-              {partner.workingHours && (
+              {formatWorkingHours(partner.workingHours) && (
                 <span className="inline-flex items-center gap-1">
                   <Clock className="w-3 h-3 text-slate-400" />
-                  {partner.workingHours}
+                  {formatWorkingHours(partner.workingHours)}
                 </span>
               )}
             </div>
