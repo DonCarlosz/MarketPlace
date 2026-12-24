@@ -24,6 +24,33 @@ const VEHICLE_LABELS = {
   truck: 'Truck',
 };
 
+const nairaFormat = new Intl.NumberFormat('en-NG', { maximumFractionDigits: 2 });
+const formatNaira = (n) => '₦' + nairaFormat.format(n);
+
+// priceGuide is free text set by admins (e.g. "1500" or "From ₦1,500 within town").
+// Bare amounts get the naira sign and thousands separators; text that already has a
+// currency sign is kept as written, and other text only has its 4+ digit amounts formatted.
+const formatPriceGuide = (value) => {
+  if (value === null || value === undefined) return '';
+  const raw = String(value).trim();
+  if (!raw) return '';
+  const bare = raw.replace(/^(?:₦|NGN|N)\s*/i, '').replace(/\s*(?:naira|NGN)$/i, '').trim();
+  if (/^\d[\d,]*(?:\.\d+)?$/.test(bare)) {
+    const n = Number(bare.replace(/,/g, ''));
+    if (Number.isFinite(n)) return formatNaira(n);
+  }
+  if (/₦|\bNGN\b|naira/i.test(raw)) return raw;
+  return raw.replace(/\b\d{1,3}(?:,\d{3})+(?:\.\d+)?\b|\b\d{4,}(?:\.\d+)?\b/g, (m) => {
+    const digits = m.replace(/,/g, '');
+    // Skip phone-like numbers (leading 0, or 10+ digits).
+    if (digits.startsWith('0') || digits.replace(/\..*$/, '').length >= 10) return m;
+    const n = Number(digits);
+    return Number.isFinite(n) ? formatNaira(n) : m;
+  });
+};
+
+const normalizeText = (v) => String(v || '').trim().toLowerCase().replace(/\s+/g, ' ');
+
 const toTelHref = (phone) => {
   const clean = String(phone || '').replace(/[^\d+]/g, '');
   return clean ? `tel:${clean}` : '';
@@ -69,6 +96,17 @@ export default function LogisticsPartnerCard({
     .map((v) => VEHICLE_LABELS[v] || v)
     .join(' · ');
 
+  const priceText = formatPriceGuide(partner.priceGuide);
+  const vehiclesAndPrice = [vehiclesText, priceText].filter(Boolean).join(' · ');
+
+  // Hide the office address when it only repeats the location line or the town/LGA/state.
+  const officeNorm = normalizeText(officeAddress);
+  const locationParts = [partner.baseCity, partner.baseLga, partner.baseState].map(normalizeText).filter(Boolean);
+  const showOfficeAddress =
+    Boolean(officeNorm) &&
+    !normalizeText(locationSummary).includes(officeNorm) &&
+    !locationParts.includes(officeNorm);
+
   const containerClasses = flat
     ? `${compact ? 'py-3.5' : 'py-5'} space-y-2.5`
     : `bg-white border border-slate-200 rounded-2xl ${
@@ -83,13 +121,13 @@ export default function LogisticsPartnerCard({
           <div
             className={`${
               compact ? 'w-10 h-10' : 'w-11 h-11'
-            } rounded-xl bg-brand-50 border border-brand-100 text-brand-600 flex items-center justify-center shrink-0 overflow-hidden`}
+            } rounded-xl bg-white border border-brand-100 text-brand-600 flex items-center justify-center shrink-0 overflow-hidden`}
           >
             {avatarSrc ? (
               <img
                 src={avatarSrc}
                 alt={partner.name}
-                className="w-full h-full object-cover"
+                className="w-full h-full object-contain p-1 bg-white"
                 loading="lazy"
                 decoding="async"
               />
@@ -99,13 +137,11 @@ export default function LogisticsPartnerCard({
           </div>
 
           <div className="min-w-0 flex-1">
-            <div className="flex flex-wrap items-baseline justify-between gap-x-2 gap-y-0.5">
-              <h3 className="text-sm font-bold text-slate-900 truncate">{partner.name}</h3>
-              <span className="text-[11px] font-semibold text-slate-500 shrink-0">
-                {scopeLabel}
-                {partner.nationwide ? ' · Nationwide' : ''}
-              </span>
-            </div>
+            <h3 className="text-sm font-bold text-slate-900 break-words">{partner.name}</h3>
+            <p className="text-[11px] font-semibold text-slate-500 mt-0.5">
+              {scopeLabel}
+              {partner.nationwide ? ' · Nationwide' : ''}
+            </p>
 
             {locationSummary && (
               <p className="text-xs text-slate-600 mt-0.5 flex items-center gap-1">
@@ -155,17 +191,22 @@ export default function LogisticsPartnerCard({
             </div>
           )}
 
-          {officeAddress && (
+          {showOfficeAddress && (
             <p className="text-[11px] text-slate-500 flex items-start gap-1.5">
               <Building2 className="w-3.5 h-3.5 text-slate-400 shrink-0 mt-0.5" />
               <span>{officeAddress}</span>
             </p>
           )}
 
-          {(vehiclesText || partner.workingHours || partner.priceGuide) && (
+          {(vehiclesAndPrice || partner.workingHours) && (
             <div className="flex flex-wrap items-center gap-x-3 gap-y-1 text-[11px] text-slate-500 pt-0.5">
-              {vehiclesText && <span className="font-medium text-slate-700">{vehiclesText}</span>}
-              {partner.priceGuide && <span className="font-semibold text-slate-800">{partner.priceGuide}</span>}
+              {vehiclesAndPrice && (
+                <span className="font-medium text-slate-700">
+                  {vehiclesText}
+                  {vehiclesText && priceText ? ' · ' : ''}
+                  {priceText && <span className="font-semibold text-slate-800">{priceText}</span>}
+                </span>
+              )}
               {partner.workingHours && (
                 <span className="inline-flex items-center gap-1">
                   <Clock className="w-3 h-3 text-slate-400" />
