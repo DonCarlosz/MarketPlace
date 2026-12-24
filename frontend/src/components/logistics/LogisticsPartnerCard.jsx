@@ -1,4 +1,3 @@
-import React, { useState } from 'react';
 import API, { resolveMediaUrl } from '../../services/api';
 import {
   Phone,
@@ -6,8 +5,6 @@ import {
   Truck,
   Clock,
   ArrowRight,
-  Copy,
-  Check,
   MessageCircle,
   Send,
   Building2,
@@ -50,8 +47,6 @@ export default function LogisticsPartnerCard({
   onShareToChat = null,
   sharing = false,
 }) {
-  const [copied, setCopied] = useState(false);
-
   if (!partner) return null;
 
   const scopeLabel = SCOPE_LABELS[partner.serviceScope] || SCOPE_LABELS.local;
@@ -64,17 +59,6 @@ export default function LogisticsPartnerCard({
   const trackClick = () => {
     if (!partner._id) return;
     API.post(`/logistics/${partner._id}/click`).catch(() => {});
-  };
-
-  const handleCopyPhone = () => {
-    if (!phone || !navigator.clipboard) return;
-    navigator.clipboard
-      .writeText(phone)
-      .then(() => {
-        setCopied(true);
-        setTimeout(() => setCopied(false), 1800);
-      })
-      .catch(() => {});
   };
 
   const locationSummary = [partner.baseCity, partner.baseLga, partner.baseState]
@@ -208,18 +192,6 @@ export default function LogisticsPartnerCard({
             <Phone className="w-3.5 h-3.5 shrink-0" />
             <span>Call {phone}</span>
           </a>
-        )}
-
-        {phone && (
-          <button
-            type="button"
-            onClick={handleCopyPhone}
-            className="inline-flex items-center justify-center gap-1 px-2.5 py-2 rounded-xl text-slate-600 hover:text-slate-900 hover:bg-slate-50 border border-slate-200 text-xs font-semibold transition cursor-pointer"
-            title="Copy phone number"
-            aria-label="Copy phone number"
-          >
-            {copied ? <Check className="w-3.5 h-3.5 text-emerald-600" /> : <Copy className="w-3.5 h-3.5" />}
-          </button>
         )}
 
         {secondaryPhone && (
