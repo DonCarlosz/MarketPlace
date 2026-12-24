@@ -14,3 +14,6 @@ export const setAudioSessionType = (type) => {
 
 export const AUDIO_SESSION_RECORD = 'play-and-record';
 export const AUDIO_SESSION_PLAYBACK = 'playback';
+// Short sounds: pauses other apps' audio while playing and lets them resume afterwards
+// (the type WhatsApp-style voice note playback wants).
+export const AUDIO_SESSION_TRANSIENT_SOLO = 'transient-solo';

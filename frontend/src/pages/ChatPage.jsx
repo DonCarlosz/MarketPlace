@@ -16,7 +16,8 @@ import {
   mergeServerMessages,
 } from '../utils/chatCache';
 import { formatPrice } from '../utils/format';
-import { setAudioSessionType, AUDIO_SESSION_RECORD, AUDIO_SESSION_PLAYBACK } from '../utils/audioSession';
+import { setAudioSessionType, AUDIO_SESSION_RECORD, AUDIO_SESSION_TRANSIENT_SOLO } from '../utils/audioSession';
+import { createVoiceNotePlayer } from '../utils/voicePlayback';
 import { prefetchVoiceNote, prefetchVoiceMessages } from '../utils/voiceCache';
 import ConfirmModal from '../components/ConfirmModal';
 import VoiceMessageBubble from '../components/VoiceMessageBubble';
@@ -395,6 +396,7 @@ export default function ChatPage() {
   const analyserIntervalRef = useRef(null);
   const allWaveformSamplesRef = useRef([]);
   const previewAudioRef = useRef(null);
+  const previewPlayerRef = useRef(null);
 
   const [isRecording, setIsRecording] = useState(false);
   const [isRecordingPaused, setIsRecordingPaused] = useState(false);
@@ -497,7 +499,7 @@ export default function ChatPage() {
       }
       if (recordingStreamRef.current) {
         recordingStreamRef.current.getTracks().forEach((t) => t.stop());
-        setAudioSessionType(AUDIO_SESSION_PLAYBACK);
+        setAudioSessionType(AUDIO_SESSION_TRANSIENT_SOLO);
       }
     };
   }, []);
@@ -2317,7 +2319,7 @@ export default function ChatPage() {
       recordingStreamRef.current = null;
     }
     // Recording finished: return the iOS audio session to playback so voice notes play out loud
-    setAudioSessionType(AUDIO_SESSION_PLAYBACK);
+    setAudioSessionType(AUDIO_SESSION_TRANSIENT_SOLO);
     const stopConvId = recordingConvIdRef.current || activeConvIdRef.current;
     if (socketRef.current && stopConvId && !isDraftConvId(stopConvId)) {
       socketRef.current.emit('stop_recording_voice', { conversationId: stopConvId });
@@ -2517,7 +2519,7 @@ export default function ChatPage() {
       const stream = await navigator.mediaDevices.getUserMedia({ audio: true });
       if (String(activeConvIdRef.current || '') !== String(targetConvId)) {
         stream.getTracks().forEach((t) => t.stop());
-        setAudioSessionType(AUDIO_SESSION_PLAYBACK);
+        setAudioSessionType(AUDIO_SESSION_TRANSIENT_SOLO);
         return;
       }
       recordingStreamRef.current = stream;
@@ -2771,21 +2773,56 @@ export default function ChatPage() {
   const handleSendRecordedPreview = async () => {
     if (!recordedPreview) return;
     hapticSuccess();
+    previewPlayerRef.current?.pause();
     const pending = recordedPreview;
     setRecordedPreview(null);
     setPreviewPlaying(false);
     await uploadAndSendVoiceBlob(pending);
   };
 
+  // Record preview uses the same dual-engine player as chat voice notes:
+  // Web Audio at 1x on Android (keeps other apps' music and media card), <audio> +
+  // transient-solo audio session on iOS. It also shares the single-active-note rule.
+  const getPreviewPlayer = () => {
+    if (!previewPlayerRef.current) {
+      previewPlayerRef.current = createVoiceNotePlayer({
+        getAudioElement: () => previewAudioRef.current,
+        onPlay: () => setPreviewPlaying(true),
+        onPause: () => setPreviewPlaying(false),
+        onEnded: () => setPreviewPlaying(false),
+        onError: () => setPreviewPlaying(false),
+      });
+    }
+    return previewPlayerRef.current;
+  };
+
+  useEffect(() => {
+    return () => {
+      if (previewPlayerRef.current) {
+        previewPlayerRef.current.destroy();
+        previewPlayerRef.current = null;
+      }
+    };
+  }, []);
+
+  // Load the recorded clip into the preview player (and pre-decode it for Web Audio)
+  useEffect(() => {
+    if (!recordedPreview?.url) {
+      if (previewPlayerRef.current) previewPlayerRef.current.pause();
+      return;
+    }
+    getPreviewPlayer().setSrc(recordedPreview.url);
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [recordedPreview?.url]);
+
   const togglePreviewPlayback = () => {
-    const el = previewAudioRef.current;
-    if (!el) return;
-    if (el.paused) {
-      el.play().catch(() => {});
-      setPreviewPlaying(true);
+    if (!recordedPreview?.url) return;
+    const player = getPreviewPlayer();
+    if (player.getSrc() !== recordedPreview.url) player.setSrc(recordedPreview.url);
+    if (player.isPlaying()) {
+      player.pause();
     } else {
-      el.pause();
-      setPreviewPlaying(false);
+      player.play().catch(() => setPreviewPlaying(false));
     }
   };
 
@@ -5324,18 +5361,16 @@ export default function ChatPage() {
  <div className="flex items-center gap-2 bg-brand-50/90 border border-brand-200 rounded-2xl px-2.5 py-2">
  <audio
  ref={previewAudioRef}
- src={recordedPreview.url}
- onEnded={() => setPreviewPlaying(false)}
- onPause={() => setPreviewPlaying(false)}
  playsInline
  className="hidden"
  />
  <button
  type="button"
  onClick={() => {
+ previewPlayerRef.current?.pause();
  setRecordedPreview(null);
  setPreviewPlaying(false);
- }}
+}}
  aria-label="Discard recorded voice note"
  title="Discard"
  className="p-2 text-rose-600 hover:bg-rose-100 rounded-xl transition cursor-pointer shrink-0"

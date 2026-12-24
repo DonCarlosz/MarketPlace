@@ -1,7 +1,7 @@
-import React, { useState, useRef, useEffect, useLayoutEffect, useMemo } from 'react';
+import React, { useState, useRef, useEffect, useMemo } from 'react';
 import { Play, Pause, Mic, Loader2 } from 'lucide-react';
 import { resolveMediaUrl } from '../services/api';
-import { setAudioSessionType, AUDIO_SESSION_PLAYBACK } from '../utils/audioSession';
+import { createVoiceNotePlayer } from '../utils/voicePlayback';
 import {
   prefetchVoiceNote,
   getVoiceNoteObjectUrl,
@@ -13,8 +13,6 @@ import {
 import MessageTicks from './chat/MessageTicks';
 import { formatVoiceDuration, normalizeWaveformBars } from './chat/chatUtils';
 
-// Global tracker so only ONE voice message can play at a time across the entire chat
-let activeVoiceAudio = null;
 const PLAYBACK_RATES = [1, 1.5, 2];
 
 export default function VoiceMessageBubble({
@@ -30,6 +28,7 @@ export default function VoiceMessageBubble({
   bubbleRadiusClass = '',
 }) {
   const audioRef = useRef(null);
+  const playerRef = useRef(null);
   const playedNotifiedRef = useRef(false);
 
   // Store mutable props in refs so parent re-renders, speed changes, or listened acks NEVER tear down/pause audio
@@ -66,8 +65,6 @@ export default function VoiceMessageBubble({
   const pendingSrcRef = useRef('');
   const wantsPlayRef = useRef(false);
   const retainedRef = useRef('');
-  const appliedSrcRef = useRef('');
-  const restoreTimeRef = useRef(0);
 
   const retainLocal = (blobUrl) => {
     if (retainedRef.current === blobUrl) return;
@@ -76,45 +73,80 @@ export default function VoiceMessageBubble({
     if (blobUrl) retainVoiceObjectUrl(blobUrl);
   };
 
-  // src actually bound to the <audio> element (never swapped while playing)
+  // src currently used for playback (never swapped while playing)
   const [src, setSrc] = useState(() => cachedUrl || remoteSrc);
   const srcRef = useRef(src);
   srcRef.current = src;
 
-  const syncAudioSrc = (audio, nextSrc) => {
-    if (!audio) return;
-    const normalized = nextSrc || '';
-    if (appliedSrcRef.current === normalized) return;
-    appliedSrcRef.current = normalized;
-    if (normalized) {
-      audio.src = normalized;
-    } else {
-      audio.removeAttribute('src');
-      audio.load();
-    }
-  };
+  const getPlayer = () => playerRef.current;
 
   // When a deferred local source is waiting and playback stops, swap to the local blob URL
   // while preserving paused seek position so resuming continues from the exact timestamp.
   const applyPendingSrc = (preservePosition = false) => {
-    if (pendingSrcRef.current) {
-      const next = pendingSrcRef.current;
-      pendingSrcRef.current = '';
-      const audio = audioRef.current;
-      restoreTimeRef.current =
-        preservePosition && audio && Number.isFinite(audio.currentTime) && audio.currentTime > 0
-          ? audio.currentTime
-          : 0;
-      srcRef.current = next;
-      setSrc(next);
-    }
+    if (!pendingSrcRef.current) return;
+    const next = pendingSrcRef.current;
+    pendingSrcRef.current = '';
+    srcRef.current = next;
+    getPlayer()?.setSrc(next, { preservePosition });
+    setSrc(next);
   };
+  const applyPendingSrcRef = useRef(applyPendingSrc);
+  applyPendingSrcRef.current = applyPendingSrc;
+
+  // Create the dual-engine player once; it binds to the hidden <audio> element on demand
+  useEffect(() => {
+    const player = createVoiceNotePlayer({
+      getAudioElement: () => audioRef.current,
+      onPlay: () => {
+        setLoadError(false);
+        setPlaying(true);
+        if (!isMeRef.current && !isPlayedRef.current && !playedNotifiedRef.current) {
+          playedNotifiedRef.current = true;
+          onPlayedRef.current?.(messageIdRef.current);
+        }
+      },
+      onPlaying: () => {
+        setBuffering(false);
+        setWaitingToPlay(false);
+      },
+      onWaiting: () => setBuffering(true),
+      onPause: () => {
+        setPlaying(false);
+        setBuffering(false);
+        applyPendingSrcRef.current(true);
+      },
+      onEnded: () => {
+        setPlaying(false);
+        setBuffering(false);
+        setCurrentTime(0);
+        applyPendingSrcRef.current(false);
+      },
+      onError: () => {
+        setPlaying(false);
+        setBuffering(false);
+        setWaitingToPlay(false);
+        setLoadError(true);
+      },
+      onTime: (t) => {
+        if (Number.isFinite(t)) setCurrentTime(t);
+      },
+      onDuration: (d) => {
+        if (Number.isFinite(d) && d > 0) setDuration(d);
+      },
+    });
+    playerRef.current = player;
+    player.setRate(playbackRateRef.current);
+    if (srcRef.current) player.setSrc(srcRef.current);
+    return () => {
+      player.destroy();
+      playerRef.current = null;
+    };
+  }, []);
 
   // Reset visual/playback state ONLY when switching to a different voice note (rawUrl changes)
   useEffect(() => {
     wantsPlayRef.current = false;
     pendingSrcRef.current = '';
-    restoreTimeRef.current = 0;
     setWaitingToPlay(false);
     setLoadError(false);
     setPlaying(false);
@@ -122,33 +154,33 @@ export default function VoiceMessageBubble({
     setDuration(Number(voice?.duration) || 0);
     playedNotifiedRef.current = false;
 
-    const audio = audioRef.current;
-    if (audio && !audio.paused) {
-      audio.pause();
-      if (activeVoiceAudio === audio) activeVoiceAudio = null;
-    }
+    const player = getPlayer();
+    if (player && player.isPlaying()) player.pause();
+
+    const setPlayerSrc = (next) => {
+      srcRef.current = next;
+      setSrc(next);
+      player?.setSrc(next);
+    };
 
     if (isLocalBlob || !rawUrl) {
       setCachedUrl('');
       setDownloadStatus('ready');
-      srcRef.current = remoteSrc;
-      setSrc(remoteSrc);
+      setPlayerSrc(remoteSrc);
       return undefined;
     }
     const applyReady = (objectUrl) => {
       if (!objectUrl) return;
       retainLocal(objectUrl);
       setCachedUrl(objectUrl);
-      const el = audioRef.current;
-      const busy = el && (!el.paused || wantsPlayRef.current);
+      const busy = player && (player.isPlaying() || player.isLoading() || wantsPlayRef.current);
       if (busy && srcRef.current !== objectUrl) {
         // Already playing (or about to play) the remote URL: switch after playback stops
         pendingSrcRef.current = objectUrl;
       } else if (srcRef.current !== objectUrl) {
         pendingSrcRef.current = '';
-        restoreTimeRef.current =
-          el && Number.isFinite(el.currentTime) && el.currentTime > 0 ? el.currentTime : 0;
         srcRef.current = objectUrl;
+        player?.setSrc(objectUrl, { preservePosition: true });
         setSrc(objectUrl);
       }
     };
@@ -159,8 +191,7 @@ export default function VoiceMessageBubble({
       applyReady(initial);
     } else {
       setCachedUrl('');
-      srcRef.current = remoteSrc;
-      setSrc(remoteSrc);
+      setPlayerSrc(remoteSrc);
       setDownloadStatus(getVoiceNoteState(rawUrl).status);
     }
 
@@ -185,13 +216,8 @@ export default function VoiceMessageBubble({
         retainedRef.current = '';
       }
     };
+    // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [rawUrl]);
-
-  // Apply src changes to <audio> without resetting already-started playback when togglePlay set it imperatively
-  useLayoutEffect(() => {
-    setLoadError(false);
-    syncAudioSrc(audioRef.current, src);
-  }, [src]);
 
   const waveformBars = useMemo(
     () => normalizeWaveformBars(voice?.waveform, `${rawUrl}-${voice?.duration || 0}`, 28),
@@ -206,127 +232,20 @@ export default function VoiceMessageBubble({
     }
   }, [voice?.duration]);
 
-  // Update playback rate smoothly without re-binding listeners or pausing audio
-  useEffect(() => {
-    const audio = audioRef.current;
-    if (!audio) return;
-    try {
-      audio.playbackRate = playbackRate;
-    } catch {
-      // Ignore unsupported rate error
-    }
-  }, [playbackRate]);
+  const handlePlayFailure = () => {
+    setWaitingToPlay(false);
+    setPlaying(false);
+    setBuffering(false);
+  };
 
-  // Bind HTML5 <audio> listeners once for component lifetime so blob URL upgrades never pause playback
-  useEffect(() => {
-    const audio = audioRef.current;
-    if (!audio) return undefined;
-
-    const syncDuration = () => {
-      if (Number.isFinite(audio.duration) && audio.duration > 0) {
-        setDuration(audio.duration);
-      }
-      if (restoreTimeRef.current > 0) {
-        const target = restoreTimeRef.current;
-        restoreTimeRef.current = 0;
-        const clamped =
-          Number.isFinite(audio.duration) && audio.duration > 0
-            ? Math.min(target, Math.max(0, audio.duration - 0.05))
-            : target;
-        try {
-          audio.currentTime = clamped;
-          setCurrentTime(clamped);
-        } catch {
-          // Non-blocking
-        }
-      }
-    };
-    const onTimeUpdate = () => {
-      if (Number.isFinite(audio.currentTime)) {
-        setCurrentTime(audio.currentTime);
-      }
-    };
-    const onEnded = () => {
-      if (activeVoiceAudio === audio) activeVoiceAudio = null;
-      restoreTimeRef.current = 0;
-      setPlaying(false);
-      setBuffering(false);
-      setCurrentTime(0);
-      applyPendingSrc(false);
-    };
-    const onPause = () => {
-      if (activeVoiceAudio === audio) activeVoiceAudio = null;
-      setPlaying(false);
-      setBuffering(false);
-      applyPendingSrc(true);
-    };
-    const onWaiting = () => setBuffering(true);
-    const onPlaying = () => {
-      setBuffering(false);
-      setWaitingToPlay(false);
-    };
-    const onPlay = () => {
-      if (activeVoiceAudio && activeVoiceAudio !== audio) {
-        activeVoiceAudio.pause();
-      }
-      activeVoiceAudio = audio;
-      try {
-        audio.muted = false;
-        audio.volume = 1;
-        audio.playbackRate = playbackRateRef.current;
-      } catch {
-        // Non-blocking
-      }
-      setLoadError(false);
-      setPlaying(true);
-
-      if (!isMeRef.current && !isPlayedRef.current && !playedNotifiedRef.current) {
-        playedNotifiedRef.current = true;
-        onPlayedRef.current?.(messageIdRef.current);
-      }
-    };
-    const onError = () => {
-      if (activeVoiceAudio === audio) activeVoiceAudio = null;
-      setPlaying(false);
-      setBuffering(false);
-      setWaitingToPlay(false);
-      setLoadError(true);
-    };
-
-    audio.addEventListener('loadedmetadata', syncDuration);
-    audio.addEventListener('durationchange', syncDuration);
-    audio.addEventListener('timeupdate', onTimeUpdate);
-    audio.addEventListener('ended', onEnded);
-    audio.addEventListener('pause', onPause);
-    audio.addEventListener('play', onPlay);
-    audio.addEventListener('playing', onPlaying);
-    audio.addEventListener('waiting', onWaiting);
-    audio.addEventListener('error', onError);
-
-    return () => {
-      if (activeVoiceAudio === audio) {
-        audio.pause();
-        activeVoiceAudio = null;
-      }
-      audio.removeEventListener('loadedmetadata', syncDuration);
-      audio.removeEventListener('durationchange', syncDuration);
-      audio.removeEventListener('timeupdate', onTimeUpdate);
-      audio.removeEventListener('ended', onEnded);
-      audio.removeEventListener('pause', onPause);
-      audio.removeEventListener('play', onPlay);
-      audio.removeEventListener('playing', onPlaying);
-      audio.removeEventListener('waiting', onWaiting);
-      audio.removeEventListener('error', onError);
-    };
-  }, []);
-
-  // Keep audio.play() synchronous inside the user tap gesture (mandatory for iOS Safari / PWA)
+  // Keep playback start synchronous inside the user tap gesture (mandatory for iOS Safari / PWA,
+  // and needed to unlock the Web Audio context on Android)
   const togglePlay = () => {
-    const audio = audioRef.current;
-    if (!audio || !src) return;
+    const player = getPlayer();
+    if (!player || !src) return;
 
-    if (!audio.paused) {
-      audio.pause();
+    if (player.isPlaying()) {
+      player.pause();
       return;
     }
 
@@ -337,18 +256,25 @@ export default function VoiceMessageBubble({
       return;
     }
 
+    if (player.isLoading()) {
+      // Tap while the note is being decoded: cancel
+      player.pause();
+      setBuffering(false);
+      return;
+    }
+
     // Not downloaded yet: download with high priority, then play the local copy as soon as it arrives.
     if (!isLocalBlob && !cachedUrl && downloadStatus !== 'ready') {
       wantsPlayRef.current = true;
       setWaitingToPlay(true);
       setLoadError(false);
-      setAudioSessionType(AUDIO_SESSION_PLAYBACK);
+      player.prepare();
       prefetchVoiceNote(rawUrl, { priority: 'high' })
         .then((objectUrl) => {
           if (!wantsPlayRef.current) return;
           wantsPlayRef.current = false;
-          const el = audioRef.current;
-          if (!el || !objectUrl) {
+          const p = getPlayer();
+          if (!p || !objectUrl) {
             setWaitingToPlay(false);
             return;
           }
@@ -356,24 +282,10 @@ export default function VoiceMessageBubble({
           if (srcRef.current !== objectUrl) {
             srcRef.current = objectUrl;
             pendingSrcRef.current = '';
-            restoreTimeRef.current = 0;
-            syncAudioSrc(el, objectUrl);
+            p.setSrc(objectUrl);
             setSrc(objectUrl);
           }
-          try {
-            el.muted = false;
-            el.volume = 1;
-            el.playbackRate = playbackRateRef.current;
-          } catch {
-            // Non-blocking
-          }
-          const p = el.play();
-          if (p && typeof p.catch === 'function') {
-            p.catch(() => {
-              setWaitingToPlay(false);
-              setPlaying(false);
-            });
-          }
+          p.play().catch(handlePlayFailure);
         })
         .catch(() => {
           // Download failed (flaky connection): show retry, next tap tries the download again
@@ -384,64 +296,27 @@ export default function VoiceMessageBubble({
       return;
     }
 
-    if (activeVoiceAudio && activeVoiceAudio !== audio) {
-      activeVoiceAudio.pause();
-    }
-    activeVoiceAudio = audio;
-
     // Recover cleanly if a previous network hiccup or cold start left the audio element errored
-    if (audio.error || loadError) {
+    if (player.hasError() || loadError) {
       setLoadError(false);
-      audio.load();
+      player.reloadElement();
     }
 
-    const effectiveDur =
-      Number.isFinite(audio.duration) && audio.duration > 0 ? audio.duration : duration;
-
-    if (audio.ended || (effectiveDur > 0 && audio.currentTime >= effectiveDur - 0.05)) {
-      audio.currentTime = 0;
-      setCurrentTime(0);
-    }
-
-    try {
-      audio.muted = false;
-      audio.volume = 1;
-      audio.playbackRate = playbackRateRef.current;
-    } catch {
-      // Non-blocking
-    }
-
-    // iOS Safari: make sure the session is in playback mode (not left in record mode after recording)
-    setAudioSessionType(AUDIO_SESSION_PLAYBACK);
-
-    const playPromise = audio.play();
-    if (playPromise && typeof playPromise.catch === 'function') {
-      playPromise.catch(() => {
-        if (activeVoiceAudio === audio) activeVoiceAudio = null;
-        setPlaying(false);
-      });
-    }
+    player.play().catch(handlePlayFailure);
   };
 
   const handleSeek = (e) => {
-    const audio = audioRef.current;
-    if (!audio) return;
-    const effectiveDur =
-      Number.isFinite(audio.duration) && audio.duration > 0 ? audio.duration : duration;
+    const player = getPlayer();
+    if (!player) return;
+    const playerDur = player.getDuration();
+    const effectiveDur = Number.isFinite(playerDur) && playerDur > 0 ? playerDur : duration;
     if (!Number.isFinite(effectiveDur) || effectiveDur <= 0) return;
 
     const rect = e.currentTarget.getBoundingClientRect();
     if (!rect.width) return;
     const ratio = Math.max(0, Math.min(1, (e.clientX - rect.left) / rect.width));
     const targetTime = ratio * effectiveDur;
-    if (Number.isFinite(targetTime)) {
-      try {
-        audio.currentTime = targetTime;
-        setCurrentTime(targetTime);
-      } catch {
-        // Ignore seek before metadata ready
-      }
-    }
+    if (Number.isFinite(targetTime)) player.seek(targetTime);
   };
 
   const cycleSpeed = (e) => {
@@ -450,13 +325,7 @@ export default function VoiceMessageBubble({
     const nextRate = PLAYBACK_RATES[(idx + 1) % PLAYBACK_RATES.length];
     playbackRateRef.current = nextRate;
     setPlaybackRate(nextRate);
-    if (audioRef.current) {
-      try {
-        audioRef.current.playbackRate = nextRate;
-      } catch {
-        // Non-blocking
-      }
-    }
+    getPlayer()?.setRate(nextRate);
   };
 
   const progress = duration > 0 ? Math.min(1, currentTime / duration) : 0;
