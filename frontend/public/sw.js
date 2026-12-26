@@ -143,6 +143,8 @@ self.addEventListener('fetch', (event) => {
   }
 
   if (request.method !== 'GET') return;
+  // Admin broadcast data must always come from the network.
+  if (url.pathname === '/api/admin/broadcasts' || url.pathname.startsWith('/api/admin/broadcasts/')) return;
 
   // CRITICAL: Never intercept HTTP Range requests or audio/video streams (voice notes require native 206 Range handling on iOS/Chrome)
   if (

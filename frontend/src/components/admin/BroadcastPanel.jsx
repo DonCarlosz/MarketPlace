@@ -79,25 +79,66 @@ export default function BroadcastPanel() {
   const [confirmation, setConfirmation] = useState(null);
   const [preview, setPreview] = useState('push');
   const [darkPreview, setDarkPreview] = useState(false);
+  const [refreshing, setRefreshing] = useState(false);
+  const [refreshStatus, setRefreshStatus] = useState('');
+  const refreshRef = useRef(false);
+  const loadSeq = useRef(0);
+  const refreshTimer = useRef(null);
   const busyRef = useRef(false);
   const pendingRef = useRef(null);
   const testPendingRef = useRef(null);
 
   const load = useCallback(async () => {
+    const seq = ++loadSeq.current;
     try {
-      const res = await API.get('/admin/broadcasts', { skipDedupe: true });
-      setData(res.data);
-      setLastResult((prev) => {
-        if (!prev) return prev;
-        return res.data.history?.find((h) => h._id === prev._id) || prev;
+      const res = await API.get('/admin/broadcasts', {
+        skipDedupe: true,
+        params: { _: Date.now() + '-' + seq },
+        headers: { 'Cache-Control': 'no-cache', Pragma: 'no-cache' },
+        adapter: 'fetch',
+        fetchOptions: { cache: 'no-store' },
       });
+      if (!res.data?.success || !res.data.counts || !Array.isArray(res.data.history)) {
+        throw new Error('Invalid broadcast response');
+      }
+      if (seq === loadSeq.current) {
+        setData(res.data);
+        setLastResult((prev) => {
+          if (!prev) return prev;
+          return res.data.history.find((h) => h._id === prev._id) || prev;
+        });
+      }
       return res.data;
     } catch (err) {
-      setError(err.response?.data?.message || 'Could not load broadcast information.');
+      if (seq === loadSeq.current) {
+        setError(err.response?.data?.message || 'Could not load broadcast information. Please try again.');
+      }
       return null;
     } finally {
       setLoading(false);
     }
+  }, []);
+
+  const refresh = async () => {
+    if (refreshRef.current) return;
+    refreshRef.current = true;
+    clearTimeout(refreshTimer.current);
+    setRefreshing(true);
+    setRefreshStatus('');
+    setError('');
+    try {
+      const result = await load();
+      setRefreshStatus(result ? 'Updated' : 'Refresh failed. Please try again.');
+      refreshTimer.current = setTimeout(() => setRefreshStatus(''), 3000);
+    } finally {
+      refreshRef.current = false;
+      setRefreshing(false);
+    }
+  };
+
+  useEffect(() => () => {
+    clearTimeout(refreshTimer.current);
+    loadSeq.current++;
   }, []);
 
   useEffect(() => { load(); }, [load]);
@@ -246,9 +287,15 @@ export default function BroadcastPanel() {
           <h1 className="text-lg sm:text-xl font-black tracking-tight text-slate-900">Broadcasts</h1>
           <p className="text-xs mt-0.5 text-slate-500">Send announcements from oBuy to your users.</p>
         </div>
-        <button type="button" className={secondary} onClick={() => { setError(''); load(); }} disabled={locked}>
-          <RefreshCw className="w-3.5 h-3.5" /> Refresh
-        </button>
+        <div className="flex items-center gap-2">
+          <span role="status" aria-live="polite" className={'text-xs font-medium ' + (refreshStatus === 'Updated' ? 'text-emerald-700' : 'text-rose-600')}>
+            {refreshStatus}
+          </span>
+          <button type="button" className={secondary + ' relative z-10 min-h-10 touch-manipulation'} onClick={refresh} disabled={locked || refreshing} aria-busy={refreshing}>
+            <RefreshCw className={'w-3.5 h-3.5' + (refreshing ? ' animate-spin' : '')} />
+            {refreshing ? 'Refreshing...' : 'Refresh'}
+          </button>
+        </div>
       </div>
 
       <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">

@@ -28,6 +28,8 @@ const handle = (fn) => async (req, res, next) => {
 };
 
 router.get('/', handle(async (req, res) => {
+  res.set('Cache-Control', 'no-store, no-cache, must-revalidate, private');
+  res.set('Pragma', 'no-cache');
   const data = await broadcastService.getOverview(req.user._id);
   res.json({ success: true, ...data });
 }));
