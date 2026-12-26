@@ -48,6 +48,7 @@ const PRECACHE_ASSETS = [
   '/manifest.json',
   '/favicon.svg',
   '/icons/icon-192.png',
+  '/icons/badge-96.png',
   '/icons/icon-512.png',
   '/icons/apple-touch-icon.png',
 ];
@@ -250,7 +251,7 @@ self.addEventListener('push', (event) => {
     url: '/messages',
     tag: 'obuy-notification',
     icon: '/icons/icon-192.png',
-    badge: '/icons/icon-192.png',
+    badge: '/icons/badge-96.png',
   };
 
   if (event.data) {
@@ -294,7 +295,8 @@ self.addEventListener('push', (event) => {
       await self.registration.showNotification(payload.title, {
         body: payload.body,
         icon: payload.icon || '/icons/icon-192.png',
-        badge: payload.badge || '/icons/icon-192.png',
+        // Android renders the status bar badge as an alpha mask.
+        badge: '/icons/badge-96.png',
         tag: payload.tag || 'obuy-notification',
         renotify: true,
         vibrate: [100, 50, 100],

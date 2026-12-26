@@ -84,7 +84,7 @@ export async function sendPushToUser(userId, payload) {
       url: payload.url || '/messages',
       tag: payload.tag || 'obuy-notification',
       icon: payload.icon || '/icons/icon-192.png',
-      badge: payload.badge || '/icons/icon-192.png',
+      badge: payload.badge || '/icons/badge-96.png',
       unreadCount: payload.unreadCount,
     });
 

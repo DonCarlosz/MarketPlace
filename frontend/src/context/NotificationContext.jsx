@@ -297,7 +297,7 @@ export const NotificationProvider = ({ children }) => {
           const notif = new Notification(title, {
             body,
             icon: '/icons/icon-192.png',
-            badge: '/icons/icon-192.png',
+            badge: '/icons/badge-96.png',
             tag: `obuy-chat-${payload.conversationId}`,
           });
           notif.onclick = () => {
