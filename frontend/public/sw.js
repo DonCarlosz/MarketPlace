@@ -290,7 +290,7 @@ self.addEventListener('push', (event) => {
           payload.url &&
           client.url.includes(payload.url)
       );
-      if (hasVisibleMatchingClient) return;
+      if (hasVisibleMatchingClient && !payload.broadcast) return;
 
       await self.registration.showNotification(payload.title, {
         body: payload.body,

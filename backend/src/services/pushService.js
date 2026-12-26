@@ -123,3 +123,24 @@ export async function sendPushToUser(userId, payload) {
     console.warn('[WebPush] Non-blocking push error:', err.message);
   }
 }
+
+// Sends a broadcast to one device and reports the result to the caller.
+export async function sendBroadcastPush(subscription, payload) {
+  await ensureVapidConfigured();
+  return webpush.sendNotification(
+    {
+      endpoint: subscription.endpoint,
+      keys: { p256dh: subscription.keys.p256dh, auth: subscription.keys.auth },
+    },
+    JSON.stringify({
+      title: payload.title,
+      body: payload.body,
+      url: payload.url || '/market',
+      tag: payload.tag,
+      broadcast: true,
+      icon: '/icons/icon-192.png',
+      badge: '/icons/badge-96.png',
+    }),
+    { TTL: 60 * 60 * 12, timeout: 10000 }
+  );
+}

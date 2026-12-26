@@ -9,6 +9,7 @@ import ConfirmModal from '../components/ConfirmModal';
 import ResponsiveSheet from '../components/ResponsiveSheet';
 import PullToRefresh from '../components/PullToRefresh';
 import LogisticsPartnerModal from '../components/admin/LogisticsPartnerModal';
+import BroadcastPanel from '../components/admin/BroadcastPanel';
 import { NIGERIA_STATES } from '../shared/nigeria';
 import { formatPrice } from '../utils/format';
 import {
@@ -18,6 +19,7 @@ import {
   Package,
   Users,
   ScrollText,
+  Megaphone,
   Plus,
   Search,
   Phone,
@@ -46,6 +48,7 @@ const TABS = [
   { id: 'reports', label: 'Safety Reports', icon: Flag },
   { id: 'listings', label: 'Listings', icon: Package },
   { id: 'users', label: 'Users', icon: Users },
+  { id: 'broadcasts', label: 'Broadcasts', icon: Megaphone },
   { id: 'audit', label: 'Audit Log', icon: ScrollText },
 ];
 
@@ -1788,6 +1791,7 @@ export default function AdminDashboardPage() {
               )}
             </div>
           )}
+          {activeTab === 'broadcasts' && <BroadcastPanel />}
         </main>
       </div>
 

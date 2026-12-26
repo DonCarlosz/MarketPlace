@@ -1,6 +1,7 @@
 import dotenv from 'dotenv';
 import path from 'path';
 import { fileURLToPath } from 'url';
+import { renderBroadcastEmail } from './broadcastEmailTemplate.js';
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
@@ -151,7 +152,7 @@ oBuy - Safe, direct neighborhood buying & selling
   });
 };
 
-async function sendViaResend({ apiKey, from, toEmail, toName, subject, textContent, htmlContent, replyTo }) {
+async function sendViaResend({ apiKey, from, toEmail, toName, subject, textContent, htmlContent, replyTo, idempotencyKey }) {
   const payload = {
     from,
     to: [toEmail],
@@ -167,6 +168,7 @@ async function sendViaResend({ apiKey, from, toEmail, toName, subject, textConte
     headers: {
       Authorization: `Bearer ${apiKey}`,
       'content-type': 'application/json',
+      ...(idempotencyKey ? { 'Idempotency-Key': idempotencyKey } : {}),
     },
     body: JSON.stringify(payload),
   });
@@ -226,3 +228,48 @@ async function sendViaBrevo({ apiKey, senderEmail, senderName, toEmail, toName, 
   console.log(`[Brevo Email] OTP sent to ${toEmail} successfully (MessageId: ${data.messageId})`);
   return { success: true, messageId: data.messageId };
 }
+
+export const isBroadcastEmailConfigured = () =>
+  Boolean((process.env.RESEND_API_KEY || '').trim() || (process.env.BREVO_API_KEY || '').trim());
+
+// Sends one individual broadcast email. Recipients are never combined in a single message.
+export const sendBroadcastEmail = async ({ toEmail, toName = 'Member', title, body, url = '', buttonLabel = '', idempotencyKey }) => {
+  const resendKey = (process.env.RESEND_API_KEY || '').trim();
+  const brevoKey = (process.env.BREVO_API_KEY || '').trim();
+  if (!resendKey && !brevoKey) throw new Error('Email delivery service is not configured.');
+
+  const { html, text } = renderBroadcastEmail({ title, body, url, buttonLabel });
+  const cleanName = String(toName || 'Member').replace(/[\r\n]+/g, ' ').trim().slice(0, 60) || 'Member';
+
+  if (resendKey) {
+    try {
+      const result = await sendViaResend({
+        apiKey: resendKey,
+        from: (process.env.RESEND_FROM_EMAIL || '').trim() || DEFAULT_RESEND_FROM,
+        toEmail,
+        toName: cleanName,
+        subject: title,
+        textContent: text,
+        htmlContent: html,
+        replyTo: process.env.RESEND_REPLY_TO || undefined,
+        idempotencyKey,
+      });
+      return { ...result, provider: 'resend' };
+    } catch (err) {
+      if (!brevoKey) throw err;
+      console.warn('[Broadcast Email] Resend failed; falling back to Brevo.');
+    }
+  }
+
+  const result = await sendViaBrevo({
+    apiKey: brevoKey,
+    senderEmail: process.env.BREVO_SENDER_EMAIL || BREVO_VERIFIED_SENDER,
+    senderName: process.env.BREVO_SENDER_NAME || 'oBuy',
+    toEmail,
+    toName: cleanName,
+    subject: title,
+    textContent: text,
+    htmlContent: html,
+  });
+  return { ...result, provider: 'brevo' };
+};

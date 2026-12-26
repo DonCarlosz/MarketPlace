@@ -1,4 +1,5 @@
 import express from 'express';
+import adminBroadcastRoutes from './adminBroadcastRoutes.js';
 import { protect, authorize } from '../middleware/auth.js';
 import { adminLimiter } from '../middleware/rateLimiter.js';
 import {
@@ -56,5 +57,8 @@ router.get('/users', getAdminUsers);
 router.patch('/users/:id/verify', toggleAdminUserVerify);
 router.patch('/users/:id/suspend', toggleAdminUserSuspend);
 router.patch('/users/:id/role', authorize('admin'), updateAdminUserRole);
+
+// Broadcast notifications
+router.use('/broadcasts', authorize('admin'), adminBroadcastRoutes);
 
 export default router;
