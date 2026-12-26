@@ -188,3 +188,19 @@ test('admin broadcast routes reject anonymous, regular, and moderator users', as
     await new Promise((resolve) => server.close(resolve));
   }
 });
+
+test('email starts with a hidden preheader containing only the message body', () => {
+  const { html, text } = renderBroadcastEmail({
+    title: 'Announcement title',
+    body: 'First line <safe>\nSecond line & more',
+    url: '/market',
+    buttonLabel: 'Visit oBuy',
+  });
+  const match = html.match(/<body[^>]*><div class="obuy-preheader" style="([^"]*)">([\s\S]*?)<\/div><table/);
+  assert.ok(match);
+  assert.match(match[1], /display:none/);
+  assert.match(match[1], /mso-hide:all/);
+  assert.equal(match[2], 'First line &lt;safe&gt; Second line &amp; more' + '&#847;&zwnj;&nbsp;'.repeat(150));
+  assert.doesNotMatch(match[2], /Announcement title|oBuy|Visit oBuy/);
+  assert.equal(text, 'Announcement title\n\nFirst line <safe>\nSecond line & more\n\nVisit oBuy: https://obuy.com.ng/market');
+});
